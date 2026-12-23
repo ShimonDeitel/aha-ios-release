@@ -630,8 +630,10 @@ static int global_set(void) {                                 /* $x: type, $x = 
     int ty = expr(), f = fn_find(name,nl);
     if (f<0) { Token t = tk; tk.s = name; tk.n = nl; f = global(ty); tk = t; }
     int to = fns[f].rty;
-    if (ty!=to && (ty==STR || to==STR || (ty==FLOAT && to==INT)))
-        die("'%.*s' holds %s since line %d; declare it first: %.*s: %s", nl, name, type_text(to), fns[f].line, nl, name, ty==STR ? "str" : "float");
+    if (ty!=to && (ty==STR || to==STR || (ty==FLOAT && to==INT))) {
+        if (to==INT) die("'%.*s' holds integers since line %d; declare it first: %.*s: %s", nl, name, fns[f].line, nl, name, ty==STR ? "str" : "float");
+        die("'%.*s' holds %s since line %d, not %s", nl, name, type_text(to), fns[f].line, type_text(ty));
+    }
     coerce(ty,to); to_bits(to); E("\x48\x89\x04\x25"); e32(TAB_BASE + 8*f); return 1;
 }
 static int builtin(int f);

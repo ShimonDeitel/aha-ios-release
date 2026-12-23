@@ -1,7 +1,10 @@
 #!/bin/bash
 # every example must give the same output when run live and when built as a binary
+# ORBIT=path tests another compiler binary
+export ORBIT; ORBIT=$(realpath "${ORBIT:-$(dirname "$0")/../orbit}")
 cd "$(dirname "$0")/.." || exit 1
 tmp=$(mktemp -d); fail=0
+for t in fuzz values rewrite; do python3 tests/$t.py > $tmp/$t.log 2>&1 & done   # looked at below
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got [$2] want [$3]"; fail=1; fi; }
 declare -A want=(
   [hello]="hello world"
@@ -15,13 +18,15 @@ declare -A want=(
   [rewrite]=$'version 1\nversion 2'
 )
 for n in "${!want[@]}"; do
-  check "run $n" "$(./orbit run examples/$n.orb)" "${want[$n]}"
-  [[ $n = rewrite || $n = keep ]] && continue
-  ./orbit build examples/$n.orb -o $tmp/$n && check "build $n" "$($tmp/$n)" "${want[$n]}"
+  check "run $n" "$($ORBIT run examples/$n.orb)" "${want[$n]}"
+  $ORBIT build examples/$n.orb -o $tmp/$n; check "build $n" "$($tmp/$n)" "${want[$n]}"
 done
 printf 'x = y\n' > $tmp/bad.orb
-check "error message" "$(./orbit run $tmp/bad.orb 2>&1)" "orbit: line 1: unknown variable 'y'"
-check "force keeps going" "$(./orbit run --force examples/broken.orb 2>/dev/null)" $'start\nx = 5\n0'
-./orbit run examples/broken.orb >/dev/null 2>&1; check "no force stops" $? 1
-check "random programs match gcc" "$(python3 tests/fuzz.py 2>&1 | tail -1)" "fuzz ok"
+check "error message" "$($ORBIT run $tmp/bad.orb 2>&1)" "orbit: line 1: unknown variable 'y'"
+check "force keeps going" "$($ORBIT run --force examples/broken.orb 2>/dev/null)" $'start\nx = 5\n0'
+$ORBIT run examples/broken.orb >/dev/null 2>&1; check "no force stops" $? 1
+wait
+check "random programs match gcc" "$(tail -1 $tmp/fuzz.log)" "fuzz ok"
+check "strings, globals, float literals" "$(tail -5 $tmp/values.log)" "values ok"
+grep -v '^rewrite tests ok' $tmp/rewrite.log; check "programs that rewrite themselves" "$(tail -1 $tmp/rewrite.log)" "rewrite tests ok"
 rm -rf "$tmp"; exit $fail
