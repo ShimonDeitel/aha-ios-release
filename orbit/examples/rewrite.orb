@@ -1,0 +1,5 @@
+# a running program replaces one of its own functions
+函 greet() { 印"version 1" }
+greet()
+改"函 greet() { 印\"version 2\" }"
+greet()

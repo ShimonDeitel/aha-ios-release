@@ -1,0 +1,6 @@
+# raw memory and raw system calls
+buf = 内(4096)
+存(buf, 72)  存(buf+1, 105)  存(buf+2, 10)
+系(1, 1, buf, 3)          # write(stdout, buf, 3)
+写(buf+8, -12345)
+印 读(buf+8), 取(buf)
