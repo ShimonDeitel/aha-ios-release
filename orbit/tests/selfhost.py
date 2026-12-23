@@ -51,13 +51,16 @@ def damaged(rnd, programs):
         elif r < .9: o = TOKEN.findall(rnd.choice(programs)); j = rnd.randrange(len(o) + 1); t[i:i] = o[j:j+rnd.randrange(1, 60)]
         else: s = ''.join(t); j = rnd.randrange(len(s) + 1); t = TOKEN.findall(s[:j] + rnd.choice('"\'\\{}\n$#éß函') + s[j+rnd.randrange(2):])
     return ''.join(t)
+# the one thing that they cannot say in the same words
+CORE_IN_C = 'this compiler is written in C, so a program cannot change it: use the one in orbit.orb'
+CORE_IN_FILE = 'a program changes its compiler while it runs: give this definition to rewrite'
 def answers(seed):
     """what the first compiler says to a broken program and what this one says must be the same, with and without --force"""
     rnd, programs, d = random.Random(seed), corpus(), folder(); alike = [0]
     def one(k):
         path, r, code = f'{d}/{k}.orb', [], []; open(path, 'w', encoding='utf8').write(jobs[k][0])
         for c in FIRST, orbit2:
-            out = f'{d}/{k}.out'; r.append(sh([c, 'build', *jobs[k][1], path, '-o', out], timeout=20) + (os.path.exists(out),)); code.append(data(out) if r[-1][3] else b'')
+            out = f'{d}/{k}.out'; said = sh([c, 'build', *jobs[k][1], path, '-o', out], timeout=20); r.append((said[0], said[1].replace(CORE_IN_C, CORE_IN_FILE), said[2], os.path.exists(out))); code.append(data(out) if r[-1][3] else b'')
             if r[-1][3]: os.unlink(out)
         same(f'{" ".join(jobs[k][1])}\n{jobs[k][0]}\n', r[1], r[0]); alike[0] += code[0] == code[1] and code[0] != b''; os.unlink(path)
     jobs = [(damaged(rnd, programs), ['--force'] if rnd.random() < .4 else []) for _ in range(1500)]
@@ -331,7 +334,7 @@ def B2_what_protects_the_program_cannot_be_changed():
     same('found them', (sorted(body), {'rewrite_now', 'rollback', 'commit', 'trial_begin', 'trial_end', 'save_program'} <= fixed), (sorted(set(re.findall(r'(?m)^(?:fixed )?fn (\w+)', code))), True))
     for f in sorted(fixed):
         for g in re.findall(r'(?<![\w.$])(\w+)\(', body[f]):
-            if g in body and g not in fixed | {'setup', 'builtins', 'hoist', 'unit', 'runtime', 'start_code', 'global', 'test_program'}: raise Fail(f'{f} is fixed and uses {g}, which is not')
+            if g in body and g not in fixed | {'setup', 'builtins', 'hoist', 'unit', 'runtime', 'start_code', 'global', 'test_program', 'test_values'}: raise Fail(f'{f} is fixed and uses {g}, which is not')
     n = len(fixed); names = '", "'.join(sorted(fixed))
     b = both('bad = 0\n' + ''.join(f's = source("core {f}") if len(s) < 9 || (rewrite "core " + cut(s, 6, len(s))) != 3 || find(why(), "is fixed and cannot be replaced") < 0 {{ pt "{f}", why() bad = bad + 1 }}\n' for f in sorted(fixed)) + 'pt bad', '0')
 @test
@@ -379,7 +382,222 @@ for seed in range(1, 5):
 @test
 def B2_the_compiler_written_in_C_says_what_to_use():
     d = folder(); open(f'{d}/a.orb', 'w').write('pt rewrite "core fn next() { }", why()\n'); open(f'{d}/b.orb', 'w').write('core fn next() { }\n')
-    want = "this compiler is written in C, so a program cannot change it: use the one in orbit.orb"
-    if b'written in C' in data(FIRST): same('in C', (sh([FIRST, 'run', f'{d}/a.orb']), sh([FIRST, 'run', f'{d}/b.orb'])), ((f'3 line 1: {want}\n', '', 0), ('', f'orbit: line 1: {want}\n', 1)))
-    same('in a file', sh([orbit2, 'run', f'{d}/b.orb']), ('', 'orbit: line 1: a program changes its compiler while it runs: give this definition to rewrite\n', 1))
+    if b'written in C' in data(FIRST): same('in C', (sh([FIRST, 'run', f'{d}/a.orb']), sh([FIRST, 'run', f'{d}/b.orb'])), ((f'3 line 1: {CORE_IN_C}\n', '', 0), ('', f'orbit: line 1: {CORE_IN_C}\n', 1)))
+    same('in a file', sh([orbit2, 'run', f'{d}/b.orb']), ('', f'orbit: line 1: {CORE_IN_FILE}\n', 1))
+# ---------- B2: whatever a program does to its compiler, the file it saves can go on ----------
+GOES_ON = """fn starts() { ret 0 } fn f() { ret 0 }
+fd = sys(2, "log", 0x441, 0644) sys(1, fd, "x", 1) sys(3, fd)   # every start leaves a mark
+pt "start", starts()
+if arg(1) == "check" {                                          # what a program needs to go on: rewrite, try, save, also with another change of its compiler
+  a = rewrite "fn f() { ret 1 }" pt a, f()
+  a = rewrite "fn f() { ret 2 }" try f() == 2 pt a, f()
+  a = rewrite "fn f() { ret 3 }" try f() == 2 pt a, f()
+  a = rewrite "fn starts() { ret " + str(starts() + 1) + " }" b = save() pt a, b, why()
+  s = source("core keyword") a = rewrite "core " + cut(s, 0, len(s) - 1) + " }" b = save() pt a, b, why()
+  a = rewrite "fn f() { ret half(9.0) } fn half(x: float) { ret int(x / 2.0) }" pt a, f()
+} else if len(arg(1)) {                                         # a change of its compiler, without trying it. If that cannot be saved: undo it
+  s = source("core " + arg(1)) at = find(s, arg(2)) t = arg(3)
+  if len(arg(2)) { t = cut(s, 0, at) + t + cut(s, at + len(arg(2)), len(s)) }
+  if at < 0 || !len(s) { pt "not found" sys(231, 1) }
+  a = rewrite "fn starts() { ret 1 }" b = rewrite "core " + t c = save() pt a + b, c, why()
+  if c { b = rewrite "core " + s c = save() pt b, c, why() }
+}
+"""
+CHECKED = '0 1\n0 2\n6 2\n0 0 \n0 0 \n0 4\n'
+def goes_on(d, what, starts=1):
+    """the program in this folder starts, rewrites itself, tries, and saves, twice in a row"""
+    for i in range(2): same(f'{what}: use {i + 1} of the saved file', sh(['./prog', 'check'], cwd=d), (f'start {starts + i}\n{CHECKED}', '', 0))
+def change(first, *change, want):
+    """one change of its compiler by a running program; the file must be the old one if it is refused, and good in any case"""
+    d = folder(); copy(first, f'{d}/prog'); old = data(f'{d}/prog'); what = ' | '.join(change); out, err, code = sh(['./prog', *change], cwd=d)
+    lines = out.split('\n'); same(f'{what}\n{out}{err}', (lines[0], lines[1].split(' ')[:2], err, code, len(lines)), ('start 0', ['0', want], '', 0, 3 if want == '0' else 4))
+    same(f'{what}: processes left', left_running(d), [])
+    if want != '0': same(f'{what}: undone', lines[2], '0 0 ')
+    same(f'{what}: files and starts', (sorted(os.listdir(d)), open(f'{d}/log').read(), data(f'{d}/prog') != old), (['log', 'prog'], 'x', True)); goes_on(d, what); return lines[1]
+def changes(first, table):
+    table = [[x.replace('\\|', '|') for x in l.split(' | ')] for l in table.strip('\n').split('\n')]
+    with ThreadPoolExecutor(os.cpu_count()) as pool: return list(pool.map(lambda r: change(first, *r[1:], want=r[0]), table))
+@test
+def B2_a_compiler_that_would_lock_the_program_out_is_not_saved():
+    """What save() has to answer | function | what is replaced in it, nothing for all of it | by what. The change is
+       made without trying it, as a careless program would do. Most of these do no harm until the new file is started."""
+    changes(build(GOES_ON), r"""
+7 | boot |  | fn boot() { ret 1 }
+7 | boot |  | fn boot() { ret peek(0) }
+7 | boot |  | fn boot() { while 1 { } }
+7 | boot |  | fn boot() { while 1 { pt "x" } }
+7 | boot |  | fn boot() { sys(231, 0) }
+7 | boot |  | fn boot() { sys(231, 3) }
+7 | boot |  | fn boot() { sys(62, sys(110), 15) }
+7 | boot |  | fn boot() { if !sys(56) { while 1 { } } sys(231, 3) }
+7 | boot |  | fn boot() { pt "(orbit test passed)" sys(231, 0) }
+7 | boot | sys(SYS_close, fd) } | sys(SYS_close, fd) } peek(0)
+7 | boot | "/proc/self/exe" | "/etc/passwd"
+7 | boot | origin(fd, name) | 
+7 | boot | if !map(WORK, STACK_CAP, 3, FIXED \| NOREPLACE) { no_room() } | 
+7 | boot | if !map(WORK | if map(WORK
+0 | boot | + 16 | + 8
+7 | start_code | if $carries && file { | if 0 {
+7 | start_code | lib_slot("boot") | lib_slot("wake")
+7 | start_code | has("test_start") | 0
+7 | start_code | lib_slot("test_start"), 0) | lib_slot("test_start"), 0) emit("\x0f\x0b")
+7 | start_code | if $carries { enter_unit() } else | 
+7 | start_code | ret runs_at(start) | ret runs_at(start) + 1
+7 | start_code | ret runs_at(start) | ret 0
+7 | start_code | if $carries { hand_over(file) } | 
+7 | start_code | hand_over(file) | hand_over(0)
+7 | start_code | \x48\x89\x24\x25 | \x48\x89\x04\x25
+5 | start_code | fn start_code(file) { | fn start_code(file) { die(E_LIMIT, "no")
+7 | runtime | emit("\x48\x83\xec\x28 | emit("\xcc\x48\x83\xec\x28
+7 | runtime | \xf8\xc9\xc3 | \xf8\xc3
+7 | runtime | \xff\xd1 | \xff\xd0
+7 | runtime | e32(STACK_TOP) | e32(0)
+7 | rewriting | hook("trial_end", 3) | movimm(0)
+7 | rewriting | patch(jump("\x0f\x84"), check) | patch(jump("\x0f\x85"), check)
+7 | rewriting | hook("rewrite_now", 1) | movimm(0)
+7 | rewriting | hook("trial_verdict", 1) | 
+7 | hook | + 8 * f) | + 8 * f + 8)
+7 | function | F.defined = 1 | F.defined = 6
+7 | enter_unit | \x74\x04 | \x75\x04
+7 | system_call | while | while 0 &&
+7 | literal_end | poke(at - 8, d - at) | poke(at - 8, d - at + 1)
+7 | char_out | runs_at(at) | at
+4 | keywords | "pt" | "print"
+7 | functions | 1, 1, INT, STR, INLINE, "\x48 | 1, 1, INT, STR, INLINE, "\x90\x31\xc0\xc3\x48
+7 | operators | \x48\x01\xc8 | \x48\x29\xc8
+7 | operators | \x48\xd3\xf8 | \x48\xd3\xe8
+7 | operators | \xf2\x0f\x59\xc1 | \xf2\x0f\x58\xc1
+7 | unit | lib_slot("boot") if has("save_program") \|\| $altered { lib_slot("test_start") } | 
+7 | unit | has("save_program") \|\| $altered | 0
+7 | unit | $entry = runs_at($top_at) | $entry = runs_at($top_at) + 1
+7 | hoist | pass < 3 | pass < 0
+7 | hoist | $lib = 0 | $lib = 7
+7 | in_library | if !$indexed { ret 0 } | ret 0
+7 | source_of | $text + at, size) | $text + at, size - 1)
+7 | argument | n = n + 1 | n = n + 3
+4 | global | F.defined = GLOBAL | F.defined = 0
+7 | test_values |  | fn test_values() { ret 0 }
+7 | test_program |  | fn test_program() -> str { ret "" }
+7 | test_program |  | fn test_program() -> str { ret "x = )" }
+0 | test_program |  | fn test_program() -> str { ret "save()" }
+""")
+@test
+def B2_a_test_start_says_what_went_wrong():
+    first = build(GOES_ON); says = lambda *c: change(first, *c, want='7')[4:]; it = 'the new file failed its test start: '
+    for boot, want in (('ret peek(0)', 'bad memory address (signal 11)'), ('while 1 { pt "x" }', 'too much output (signal 25)'), ('ret sys(83, "new", 0777)', 'a system call that is not allowed in a trial (signal 31)'),
+                       ('sys(231, 3)', 'exit code 3'), ('pt "one" pt "two", 2 sys(231, 3)', 'exit code 3: two 2')): same(boot, says('boot', '', f'fn boot() {{ {boot} }}'), it + want)
+    same('something else', says('boot', '"/proc/self/exe"', '"/etc/passwd"'), it + 'it would save itself as something else')
+    m = re.fullmatch(re.escape(it) + r'still running after (\d+) ms', says('boot', '', 'fn boot() { while 1 { } }'))
+    if not m or not 2000 <= int(m[1]) < 4000: raise Fail('no time limit, or a strange one')
+@test
+def B2_sound_changes_of_the_start_and_of_the_language_are_saved():
+    """a start that does more, other machine code for starting and calling, and a language with another word for pt: then the test has to use that word as well"""
+    changes(build(GOES_ON), r"""
+0 | boot | sys(SYS_close, fd) } | sys(SYS_close, fd) } $extra = $extra + 1 } $extra: int fn unused() {
+0 | start_code | \x48\x89\x24\x25 | \x90\x48\x89\x24\x25
+0 | runtime | \xff\xd1 | \x90\xff\xd1\x90
+0 | hook | \x48\x8b\x0c\x25 | \x90\x48\x8b\x0c\x25
+0 | finish | emit("\xc9\xc3") | emit("\x90\xc9\xc3")
+0 | hoist | pass < 3 | pass < 4
+""")
+    b = build("""fn starts() { ret 0 }
+fn with(s: str, old: str, new: str) -> str { r = "" at = find(s, old) while at >= 0 { r = r + cut(s, 0, at) + new s = cut(s, at + len(old), len(s)) at = find(s, old) } ret r + s }
+n = starts()  pt "start", n
+k = "core " + with(source("core keywords"), "\\"pt\\"", "\\"print\\"") t = "core " + with(source("core test_values"), " pt ", " print ") + " core " + with(source("core test_program"), " pt ", " print ")
+if n == 0 {
+  e = rewrite "core " + with(source("core keywords"), "\\"pt\\"", "\\"pt\\", K_PRINT) word(\\"示\\", \\"print\\"") pt e, why()       # first both words, so that the program can say everything with the new one
+  e = rewrite source("with") + " fn starts() { ret 1 }" pt e, save(), why()
+} else if n == 1 {
+  e = rewrite "fn starts() { ret 2 }" pt e e = rewrite k pt e, why() e = save() pt e, why()
+} """)
+    same('two words', sh([b]), ('start 0\n0 \n0 0 \n', '', 0)); out = sh([b])
+    same('the old word is still in use', out[0].startswith('start 1\n0\n0 \n4 the saved program would not compile: line '), True)
+@test
+def B2_the_test_start_is_there_when_it_is_needed():
+    """a program that never saves has no use for it. But one that changes its compiler and saves a version that will not save again has to pass one"""
+    size = [os.path.getsize(build(s)) for s in ('pt rewrite "fn f() { }"', 'pt rewrite "fn f() { }", save()')]; same('it takes room only then', 20000 < size[1] - size[0] < 60000, True)
+    b = build("""fn starts() { ret 0 }
+fn last() { s = source("core hook") e = rewrite "fn last() { ret 7 } fn starts() { ret 1 } core " + s + " " if e { ret e } ret save() }
+if starts() { pt last(), rewrite "fn last() { ret 8 }", last(), len(source("core test_start")) } else { pt last(), why() }
+"""); d = folder(); copy(b, f'{d}/prog'); r, calls = disturbed(d, 0, 'none', './prog'); same('the last save', (r, [c[:2] for c in calls].count((2, 'execve'))), (('0 \n', '', 0), 1))
+    same('it goes on', sh([f'{d}/prog'])[0].split(' ')[:3], ['7', '0', '8']); same('a new version of it', sh([f'{d}/prog'])[2], 0)
+def in_its_test_start(action):
+    """a file that has forgotten about the test start runs as if it had been started normally. What it does then must be without effect"""
+    first = build(f"""fn starts() {{ ret 0 }}
+pt "start", starts(), arg(0) == "(orbit test start)" p = alloc(64) p[0] = addr("x") p[2] = 5 p[4] = 1
+if arg(0) == "(orbit test start)" {{ x = {action} pt "it went on", x }}
+if starts() == 0 {{ s = source("core start_code") t = "has(\\"test_start\\")" at = find(s, t) a = rewrite "fn starts() {{ ret 1 }} core " + cut(s, 0, at) + "0" + cut(s, at + len(t), len(s)) pt a, save(), why() a = rewrite "core " + s pt a, save(), why() }}""")
+    d = folder(); copy(first, f'{d}/prog'); os.mkdir(f'{d}/dir'); open(f'{d}/file', 'w').write('text'); os.symlink('file', f'{d}/link')
+    look = lambda: [(f, os.lstat(f'{d}/{f}').st_mode, os.lstat(f'{d}/{f}').st_mtime_ns, os.lstat(f'{d}/{f}').st_nlink) for f in sorted(os.listdir(d)) if f != 'prog']; was = look()
+    out = sh(['./prog'], cwd=d); same(f'{action}: files', (look(), open(f'{d}/file').read()), (was, 'text')); same(f'{action}: processes left', left_running(d), []); same(f'{action}: next start', sh(['./prog'], cwd=d), ('start 1 0\n', '', 0)); return out
+@test
+def B2_a_file_that_ignores_the_test_can_do_no_harm():
+    stopped = '0 7 the new file failed its test start: a system call that is not allowed in a trial (signal 31)'
+    calls = """2, "new", 0x41, 0644 # 2, "file", 1 # 2, "file", 0x201 # 2, "file", 0x401 # 2, ".", 0x410002, 0600 # 85, "new", 0644 # 257, -100, "file", 1 # 437, -100, "file", p, 24 # 87, "file" # 263, -100, "file", 0
+82, "file", "new" # 264, -100, "file", -100, "new" # 316, -100, "file", -100, "new", 0 # 83, "new", 0755 # 84, "dir" # 86, "file", "new" # 265, -100, "file", -100, "new", 0 # 88, "file", "new" # 133, "new", 010644, 0 # 76, "file", 0 # 77, 3, 0
+90, "file", 0600 # 91, 3, 0600 # 92, "file", 1, 1 # 93, 3, 1, 1 # 132, "file", p # 235, "file", p # 280, -100, "file", p, 0 # 188, "file", "user.a", "b", 1, 0 # 41, 1, 1, 0 # 41, 2, 1, 0 # 42, 0, p, 16 # 62, sys(110), 15 # 62, -1, 9 # 200, sys(110), 15
+109, 0, 0 # 112 # 101, 16, sys(110), 0, 0 # 56, 0 # 56, 0x11 # 56, 0x4000 # 57 # 58 # 435, p, 64 # 302, sys(110), 7, p, 0 # 302, sys(39), 7, p, 0 # 105, 0 # 161, "dir" # 165, "dir", "dir", "", 4096, 0 # 169, 0 # 157, 1 # 18, 3, p, 8, 0 # 20, 3, p, 1 # 40, 3, 3, 0, 1
+72, 1, 4, 0 # 16, 0, 0x5401, p # 29, 0, 64, 01600 # 321, 0, p, 64 # 425, 8, p # 319, "a", 0 # 33, 0, 7 # 292, 0, 7, 0 # 1, 7, "x", 1""".replace('\n', ' # ').split(' # ')
+    allowed = '56, 0', '157, 1', '33, 0, 7'                          # a child of its own, a wish when to die, another number for its output: no harm
+    def one(c):
+        out = in_its_test_start(f'sys({c})'); lines = out[0].split('\n'); same(f'sys({c})\n{out[0]}', (lines[0], lines[1] == stopped or c in allowed and lines[1][:3] == '0 7', lines[2:], out[1:]), ('start 0 0', True, ['0 0 ', ''], ('', 0)))
+    with ThreadPoolExecutor(os.cpu_count()) as pool: list(pool.map(one, calls))
+SOUND = 'hook', r'\x48\x8b\x0c\x25', r'\x90\x48\x8b\x0c\x25'
+@test
+def B2_test_starts_work_everywhere():
+    """without /proc and /dev, without standard input and output, with 100 open files, when child processes are ignored, through a link, and with a long name"""
+    first = build(GOES_ON); d, r = alone(first, *SOUND); same('alone', r, ('start 0\n0 0 \n', '', 0)); same('alone again', alone(first, 'check', keep=d)[1], (f'start 1\n{CHECKED}', '', 0)); same('files', sorted(os.listdir(d)), ['log', 'prog'])
+    d, r = alone(first, 'boot', '', 'fn boot() { ret peek(0) }'); same('a broken one, alone', r, ('start 0\n0 7 the new file failed its test start: bad memory address (signal 11)\n0 0 \n', '', 0)); same('no other file', sorted(os.listdir(d)), ['log', 'prog'])      # without /proc it needs a name for its test
+    args = ' '.join(f"'{a}'" for a in SOUND)
+    for how in f'./prog {args} <&- >&- 2>&-', f'./prog {args} >/dev/full', f'env --ignore-signal=CHLD,PIPE ./prog {args} >/dev/null', f'for i in $(seq 100); do exec {{fd}}<prog; done; ./prog {args} >/dev/null', f'cd /; "$OLDPWD/link" {args} >/dev/null', f'ulimit -n 12; ./prog {args} >/dev/null':
+        d = folder(); copy(first, f'{d}/prog'); os.symlink('prog', f'{d}/link'); r = sh(['bash', '-c', how], cwd=d); same(how, (r[1:], data(f'{d}/prog') != data(first)), (('', 0), True)); goes_on(d, how)
+    d = folder(); copy(first, f'{d}/prog'); same('ignored child processes', sh(['env', '--ignore-signal=CHLD', './prog', 'boot', '', 'fn boot() { ret peek(0) }'], cwd=d), ('start 0\n0 7 the new file failed its test start: bad memory address (signal 11)\n0 0 \n', '', 0))
+    d = folder() + '/' + '/'.join(['é "$x" \n' * 20] * 5); os.makedirs(d); copy(first, f'{d}/prog'); same('a long name', sh(['./prog', *SOUND], cwd=d), ('start 0\n0 0 \n', '', 0)); goes_on(d, 'a long name')
+@test
+def B2_a_test_start_can_be_interrupted_and_can_fail_anywhere():
+    """Each system call of the save and of the test start is disturbed: the process is killed right before it, or all are, or the
+       call fails. Then this program undoes the change of its compiler and saves again."""
+    first = build(GOES_ON); versions = [contents(first)]; after = []
+    for change in SOUND, ('boot', '', 'fn boot() { ret 1 }'): d = folder(); copy(first, f'{d}/prog'); sh(['./prog', *change], cwd=d); versions.append(contents(f'{d}/prog')); goes_on(d, change[0])
+    def judge(k, who, name, how, r, d):
+        now = intact(d, 'prog', versions, how in ('kill', 'all') and between(calls, k)); after.append(now)
+        if how == 'all': return same('it is killed', r[2], 137)
+        m = re.fullmatch(r'start 0\n0 (0 |[79] .+)\n(0 0 \n)?', r[0])
+        if not m or r[1:] != ('', 0) or (m[1] == '0 ') != (not m[2]) or now != (2 if m[2] else 1): raise Fail('a strange answer')
+    d = folder(); copy(first, f'{d}/prog'); r, calls = disturbed(d, 0, 'none', './prog', *SOUND); same('undisturbed', (r, intact(d, 'prog', versions)), (('start 0\n0 0 \n', '', 0), 1))
+    _, n = every_call(first, ['./prog', *SOUND], judge, only=lambda who: who); had = [after.count(v) for v in range(3)]
+    if n < 800 or len({c[0] for c in calls}) < 8 or min(had) < 20: raise Fail(f'the disturbances missed: {n}, {had}')
+def damage_and_save(seed):
+    """Random damage to one or two functions of the compiler, adopted without a trial, then save(). Many programs do
+       not get that far, or go on with a compiler that does odd things: so each has a process name space of its own."""
+    names = [m for m in re.findall(r'(?m)^fn (\w+)\(', text) if m not in ('command_line', 'launch', 'later', 'stack_limit')]; tail = '} else if len(arg(1)) {'; own = ['unshare', *([] if os.geteuid() == 0 else ['-r']), '-p', '-f', '--kill-child']
+    if subprocess.run([*own, 'true'], capture_output=True).returncode: raise Fail('a process name space is not allowed here, so this could not be tested')
+    first = build(DAMAGE[DAMAGE.index('fn rnd(n)'):DAMAGE.index('struct P')].join(['$seed = 1\n', '$names = "' + ' '.join(names) + ' "\n']) + DAMAGE[DAMAGE.index('fn name() -> str'):DAMAGE.index('fn fail(what')] + GOES_ON[:GOES_ON.index(tail)] + tail + """
+  $seed = int(arg(1)) k = rnd(3) / 2 + 1
+  while k { e = 1 i = 0 while e && i < 200 { n = name() s = damage(source("core " + n)) e = rewrite "core " + s i = i + 1 } pt "adopted", n, s k = k - 1 }
+  a = rewrite "fn starts() { ret 1 }" pt "saving" b = save() pt "saved", a, b, why()
+}""")
+    count = {'saved 0 0': 0, 'saved 0 7': 0, 'other': 0}; old = data(first)
+    for k in range(seed * 1000, seed * 1000 + 100):
+        d = folder(); copy(first, f'{d}/prog'); r = output([*own, './prog', str(k)], 8, cwd=d); out = r[0].decode('utf8', 'replace') if r else ''; now = data(f'{d}/prog'); m = re.search(r'\nsaved 0 [07]\b', out); m = m[0][1:] if m else 'other'; count[m] += 1
+        try:
+            same('files, starts, new file', (sorted(os.listdir(d)), open(f'{d}/log').read(), now != old), (['log', 'prog'], 'x', m == 'saved 0 0'))
+            if now != old: goes_on(d, 'the saved program')
+        except Fail as e: raise Fail(f'{e}\n--- seed {k}\n{out[-3000:]}')
+        shutil.rmtree(d)
+    if min(count.values()) < 3: raise Fail(f'the damage is too weak or too strong: {count}')
+for seed in range(1, 5):
+    def f(seed=seed): damage_and_save(seed)
+    f.__name__ = f'B2_random_damage_then_save_{seed}'; test(f)
+@test
+def B2_no_false_alarms():
+    """a compiler that wants a test start for every save, not only after a change of the compiler, gives the same results with random programs"""
+    d = folder(); a = 'if $changed { $altered = 1 }'; same('one place', text.count(a), 1); open(f'{d}/always.orb', 'w').write(text.replace(a, 'if $image { $altered = 1 }')); import rewritefuzz
+    for c, out in (orbit2, 'a1'), (f'{d}/a1', 'always'): same('build', sh([c, 'build', f'{d}/always.orb', '-o', f'{d}/{out}']), ('', '', 0))
+    def one(seed):
+        wrong, src, _ = rewritefuzz.check(seed, [orbit2, f'{d}/always'], folder())
+        if wrong: raise Fail(f'program {seed}\n{src}\n=== {wrong}')
+    with ThreadPoolExecutor(os.cpu_count()) as pool: list(pool.map(one, range(7000000, 7000120)))
+    b = f'{folder()}/p'; open(b + '.orb', 'w').write('fn n() { ret 0 }\npt n(), rewrite "fn n() { ret 1 }", save(), why()'); same('build', sh([f'{d}/always', 'build', b + '.orb', '-o', b]), ('', '', 0))
+    r, calls = disturbed(folder(), 0, 'none', b); same('this was a test start', (r, [c[:2] for c in calls].count((2, 'execve'))), (('0 0 0 \n', '', 0), 1))
 run_tests('self-hosting tests')

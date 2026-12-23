@@ -566,6 +566,24 @@ pt h(), f(), rewrite "fn f() { ret 5 }", f()''')
     sh([ORBIT, 'build', '--force', f'{d}/a.orb', '-o', f'{d}/a'])
     for how in [ORBIT, 'run', '--force', f'{d}/a.orb'], [f'{d}/a']: r = sh(how); same(how[0], (r[0], r[2]), ('0 4 0 5\n', 0))
 # ---------- A6: saving ----------
+@test
+def A4_disturbed_at_every_system_call():
+    """whatever fails or is killed in a trial: nothing gets out of it, the program goes on, what it is told is true, and the next trial works"""
+    b = build('''fn v() { ret 0 }
+fn outside() { fd = sys(2, "made", 0x41, 0644) ret 2 }
+e = rewrite "fn v() { pt \\"inside\\" ret 1 }" try v() == 1
+e2 = rewrite "fn v() { pt \\"inside\\" ret outside() }" try v() == 2
+e3 = rewrite "fn v() { pt \\"inside\\" ret 3 }" try v() == 3
+pt e, e2, e3, source("v")
+'''); told = []
+    def judge(k, who, name, how, r, d):
+        same('files', os.listdir(d), ['prog'])
+        if how == 'kill' and not who: return same('exit code', r[2], 137)
+        if not who and (r[2] == 70 or r[2] == 1 and r[1] and not r[0] or name in ('write', '25')): return                      # it ends because there is no memory, or its own printing failed
+        m = re.fullmatch(r'(\d) (\d) (\d) fn v\(\) \{ (.*) \}\n', r[0]); told.append(m and m[1] + m[2] + m[3])
+        if not m or r[1:] != ('', 0) or sum(a != b for a, b in zip(told[-1], '070')) > 1 or not set(told[-1]) <= set('079') or m[2] == '0' or m[4] != ('pt "inside" ret 3' if m[3] == '0' else 'pt "inside" ret 1' if m[1] == '0' else 'ret 0'): raise Fail('a strange answer')
+    calls, n = every_call(b, ['./prog'], judge, ways=('kill',))
+    if n < 150 or {c[0] for c in calls} != {0, 1, 2, 3} or not {'070', '770', '077'} <= set(told): raise Fail(f'the disturbances missed: {n}, {set(told)}')
 COUNTER = '''# counts its own starts
 fn starts() { ret 0 }
 n = starts() + 1
@@ -602,6 +620,18 @@ pt runs, use(P(6)), note(), save(), why()
     for i in range(4):
         for how in ([b], [ORBIT, 'run', b + '.orb']): same(how, sh(how), (f'{i} 1 firstn6 0 \n', '', 0))
     text = open(b + '.orb').read(); same('type of $note declared once', text.count('$note: str'), 1)
+@test
+def A6_saves_what_build_makes_of_the_source():
+    """byte for byte, whatever the program did before: rewrites of many lines, refused ones, trials"""
+    b = build('''fn f(a) { ret a }  fn g(s: str) -> str { ret s }
+
+
+e = rewrite "\\n\\n\\nfn f(a) {\\n  ret g(\\"x\\") +\\n1 }"
+e2 = rewrite "fn f(a) {\\n  ret a + 1 }\\n\\n\\nfn h(x: float) -> float { ret x * 2.5 }\\n\\n"
+e3 = (rewrite "fn g(s: str) -> str {\\n\\n\\n ret s + s }" try len(g("ab")) == 4)
+if arg(1) == "source" { pt source() } else { pt e, e2, e3, save(), why() }
+'''); src = sh([b, 'source'])[0]; same('the program', sh([b]), ('2 0 0 0 \n', '', 0)); same('build', sh([ORBIT, 'run', '--force', '/dev/null'])[2], 0)
+    open(f'{b}2.orb', 'w').write(src[:-1]); same('build', sh([ORBIT, 'build', f'{b}2.orb', '-o', f'{b}2']), ('', '', 0)); same('the same file', contents(b) == contents(f'{b}2'), True)
 @test
 def A6_refuses_to_overwrite_what_it_did_not_load():
     b = build(COUNTER.replace('pt n', 'pt "ready" t = alloc(8) sys(0, 0, t, 1) pt n'))
@@ -640,69 +670,48 @@ def A6_can_be_started_while_another_copy_saves():
     same('failed starts', busy, 0); same('files', sorted(os.listdir(path)), ['prog', 'prog.orb'])
     if not answers <= {('', 0, '0 \n'), ('', 0, '9 the file has changed since this program started\n')}: raise Fail(str(answers))
     if not 41 <= int(sh([b])[0].split()[0]) <= 161: raise Fail('lost count')
-def intact(b, old, news, what):
-    """the program's file is the old or the new version, complete, and it starts"""
-    data = open(b, 'rb').read()
-    if data != old and data not in news: raise Fail(f'{what}: the file is neither the old nor the new version ({len(data)} bytes)')
-    for f in os.listdir(os.path.dirname(b)):                       # what a kill between naming and renaming can leave is a complete copy
-        if f.endswith('.tmp') and open(f'{os.path.dirname(b)}/{f}', 'rb').read() not in news: raise Fail(f'{what}: left a broken {f}')
-    return data != old
 def stages(src=COUNTER):
     return build(src), build(src.replace('ret 0 }', 'ret 1 }'))
+def saves_disturbed(cmd, first, second, file):
+    """COUNTER, disturbed at each system call of its own and of the process that saves it"""
+    versions = [contents(first), contents(second)]; after = []
+    def judge(k, who, name, how, r, d):
+        now = intact(d, file, versions, how in ('kill', 'all') and between(calls, k)); m = re.fullmatch(r'1 (\d) (\d) (.*)\n', r[0]); after.append(now)
+        if how == 'all' or how == 'kill' and not who: same('exit code', r[2], 137)
+        elif not who and (name == 'write' or name == '25'): pass                                                   # its own printing failed, or orbit.orb could not move the program to its place (mremap)
+        elif not who and not r[0] and (r[2] == 70 or r[2] == 1 and r[1]): same('the file', now, 0)                  # it ends at once: no memory, or the source cannot be read
+        else:
+            if not m or r[1:] != ('', 0): raise Fail('no answer')
+            e, s, why = int(m[1]), int(m[2]), m[3]
+            if s not in (0, 9) or (s == 0) != (why == '') or e not in ((0,) if who else (0, 9)) or e and s and name == 'mmap': raise Fail('a strange answer')
+            if not s and now != (not e): raise Fail('save() says 0, but the file is not the current version')
+            if s and now and k < rename: raise Fail('save() says 9, but the file is the new one')                    # after that call it can be
+        same('the next start', sh(cmd, cwd=d), (f'{now + 1} 0 0 \n', '', 0))
+    d = folder(); copy(first, f'{d}/{file}'); r, calls = disturbed(d, 0, 'none', *cmd); same('undisturbed', r, ('1 0 0 \n', '', 0)); rename = [c[:2] for c in calls].index((1, 'rename')) + 1
+    _, n = every_call(first, cmd, judge, file)
+    if n < 150 or {c[0] for c in calls} != {0, 1} or not 5 < sum(after) < n - 5: raise Fail(f'the disturbances missed: {n}, {sum(after)} new files')
 @test
-def A6_killed_at_every_system_call():
-    """strace kills program and saver at their 1st, 2nd, 3rd... system call"""
-    if not shutil.which('strace'): return print('     (strace is not installed: only the kills at random moments were tested)')
-    first, second = stages(); old, new = open(first, 'rb').read(), open(second, 'rb').read()
-    def run(job):
-        call, k = job; d = folder(); b = f'{d}/prog'; shutil.copy(first, b); what = f'a kill at {call} number {k}'
-        sh(['strace', '-f', '-o', f'{d}/trace', '-e', f'inject={call}:signal=KILL:when={k}', b])
-        changed = intact(b, old, (new,), what)
-        same(f'start after {what}', sh([b])[0], '2 0 0 \n' if changed else '1 0 0 \n')
-        if 'killed by SIGKILL' not in open(f'{d}/trace').read(): raise Fail(f'{what} missed')
-        return changed
-    b = f'{folder()}/prog'; shutil.copy(first, b); sh(['strace', '-f', '-o', b + '.trace', b]); calls = {}
-    for pid, call in re.findall(r'^(\d+) +(\w+)\(', open(b + '.trace').read(), re.M): calls[pid, call] = calls.get((pid, call), 0) + 1
-    most = {c: max(n for (_, c2), n in calls.items() if c2 == c) for _, c in calls if c not in ('execve', 'nanosleep', 'clock_gettime', 'wait4')}
-    with ThreadPoolExecutor(4) as pool: r = list(pool.map(run, [(c, k) for c, n in most.items() for k in range(1, n + 1)]))   # strace counts each call by itself
-    if len(r) < 40 or not any(r) or all(r): raise Fail(f'the kills missed: {len(r)} {sum(r)}')
+def A6_disturbed_at_every_system_call():
+    """the process is killed right before the call, or all are, or the call fails"""
+    saves_disturbed(['./prog'], *stages(), 'prog')
+@test
+def A6_disturbed_at_every_system_call_live():
+    """the same for `orbit run`, which saves source text"""
+    first, second = stages(); saves_disturbed([ORBIT, 'run', 'prog.orb'], first + '.orb', second + '.orb', 'prog.orb')
 @test
 def A6_goes_on_saving_after_an_interrupted_save():
-    if not shutil.which('strace'): return
-    for call, k in ('write', 3), ('fsync', 1), ('linkat', 1), ('rename', 1), ('fsync', 2), ('mprotect', 1):
-        b = build('''fn v() { ret 0 }  t = alloc(8)
-rewrite "fn v() { ret " + str(v() + 1) + " }"
-sys(1, 1, "a", 1) sys(0, 0, t, 1)  e = save() m = why()
-sys(1, 1, "b", 1) sys(0, 0, t, 1)  e2 = save()  pt e, m, e2, why()''')
-        p = subprocess.Popen([b], stdin=subprocess.PIPE, stdout=subprocess.PIPE); p.stdout.read(1)
-        s = subprocess.Popen(['strace', '-f', '-o', '/dev/null', '-e', f'inject={call}:signal=KILL:when={k}', '-p', str(p.pid)], stderr=subprocess.PIPE)
-        s.stderr.readline(); p.stdin.write(b'x'); p.stdin.flush(); p.stdout.read(1)               # attached: the first save loses its child
-        s.send_signal(signal.SIGINT); s.communicate(); out = p.communicate(b'x')[0].decode()      # detached: the second one does not
-        same(f'child killed at {call} {k}', (out, open(b, 'rb').read().count(b'fn v() { ret 1 }')), ('9 saving was interrupted 0 \n', 1))
-        same('the next start', (sh([b], input='xx')[0], open(b, 'rb').read().count(b'fn v() { ret 2 }')), ('ab0  0 \n', 1))
-@test
-def A6_every_system_call_of_a_save_can_fail():
-    if not shutil.which('strace'): return
-    first, second = stages('fn starts() { ret 0 }\nrewrite "fn starts() { ret " + str(starts() + 1) + " }"\nsys(60, save())\n')
-    old, new = open(first, 'rb').read(), open(second, 'rb').read()
-    calls = [('open', 13, 2), ('open', 95, 3), ('open', 28, 3), ('write', 28, 1), ('write', 28, 2), ('write', 5, 3), ('write', 4, 2), ('fsync', 5, 1), ('linkat', 2, 1), ('rename', 1, 1),
-             ('fchown', 1, 1), ('mmap', 12, 9), ('fsync', 5, 2), ('getrandom', 38, 1)]
-    names = {1: 'EPERM', 2: 'ENOENT', 4: 'EINTR', 5: 'EIO', 12: 'ENOMEM', 13: 'EACCES', 28: 'ENOSPC', 38: 'ENOSYS', 95: 'EOPNOTSUPP'}
-    def run(job):
-        call, err, k = job; d = folder(); b = f'{d}/prog'; shutil.copy(first, b); what = f'{names[err]} from {call} number {k}'
-        r = sh(['strace', '-f', '-o', f'{d}.trace', '-e', f'inject={call}:error={names[err]}:when={k}', b])
-        changed = intact(b, old, (new,), what); same(f'files after {what}', os.listdir(d), ['prog'])
-        if 'INJECTED' not in open(f'{d}.trace').read(): raise Fail(f'{what} missed')
-        if r[0] or (r[1] and not re.fullmatch('orbit: rewrite refused: cannot reserve memory.*\n', r[1])) or r[2] not in (0, 9) or (r[2] == 0 and not changed): raise Fail(f'{what}: answer {r}, changed: {changed}')
-        return r[2]
-    with ThreadPoolExecutor(4) as pool: r = list(pool.map(run, calls))
-    if 0 not in r or 9 not in r: raise Fail(f'all the same: {r}')
+    """the process that saves is disturbed at each of its calls; after that the program saves again"""
+    b = build('fn v() { ret 0 }\nrewrite "fn v() { ret " + str(v() + 1) + " }" e = save() m = why() e2 = save() pt v(), e, m, e2, why()\n'); told = []
+    def judge(k, who, name, how, r, d):
+        if not re.fullmatch('1 (0 |9 .+) 0 \n', r[0]) or r[1:] != ('', 0): raise Fail('no such answer')
+        told.append(r[0][2]); same('the next start', (sh(['./prog'], cwd=d), contents(f'{d}/prog').count(b'fn v() { ret 2 }')), (('2 0  0 \n', '', 0), 1))
+    every_call(b, ['./prog'], judge, only=lambda who: who == 1, ways=('kill',))
+    if told.count('9') < 40 or told.count('0') < 3: raise Fail(f'the disturbances missed: {told}')
 @test
 def A6_is_on_disk_before_it_replaces_the_old_file():
-    if not shutil.which('strace'): return
-    first, _ = stages(); trace = first + '.trace'; sh(['strace', '-f', '-o', trace, first])
-    order = [m for m in re.findall(r'\b(write|fsync|linkat|rename)\(', open(trace).read())]
-    i = order.index('rename'); same('order', (order[i-2:i+2], 'fsync' in order[:i-2] or 'rename' in order[i+1:]), (['fsync', 'linkat', 'rename', 'fsync'], False))
+    first, _ = stages(); d = folder(); copy(first, f'{d}/prog'); saver = [c for c in disturbed(d, 0, 'none', './prog')[1] if c[0] == 1]; names = [c[1] for c in saver]
+    i = names.index('rename'); disk = [n for n in names if n in ('write', 'fsync', 'linkat', 'rename')]; j = disk.index('rename'); same('order', (disk[j-2:j+2], disk.count('fsync'), disk.count('rename')), (['fsync', 'linkat', 'rename', 'fsync'], 2, 1))
+    wrote = {c[2][0] for c in saver if c[1] == 'write'}; same('the same file', (len(wrote), {c[2][0] for c in saver[:i] if c[1] in ('fsync', 'linkat')}), (1, wrote))
 def kill_at_random(seed):
     """saves as fast as it can and is killed at some moment, many times over"""
     rnd = random.Random(seed); src = 'fn v() { ret 0 }\nn = v()\nwhile 1 { n = n + 1 rewrite "fn v() { ret " + str(n) + " }" if save() { pt why() } }\n'

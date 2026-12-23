@@ -419,13 +419,13 @@ static void runtime(void) {
     rt_istr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_int); sink(rt_str); eb(0xc3);
     rt_fstr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_flt); sink(rt_str); eb(0xc3);
     tab[SINK] = CODE_BASE+rt_str;
-    /* rt_ccall: call the C function in rax(rdi, rsi, rdx) on the compiler's own stack. C may change
-       xmm8-xmm13, which Orbit code relies on. */
+    /* rt_ccall: call the C function in rcx(rdi, rsi, rdx) on the compiler's own stack. C may change
+       xmm8-xmm13, which Orbit code relies on. The two pushes are for orbit.orb, which has the same routine. */
     rt_ccall = len;
     E("\x55\x48\x89\xe5\x48\x83\xec\x30"                     /* push rbp; mov rbp,rsp; sub rsp,48 */
       "\xf2\x44\x0f\x11\x45\xd0\xf2\x44\x0f\x11\x4d\xd8\xf2\x44\x0f\x11\x55\xe0"
       "\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8\xbc"); e32(STACK_TOP);   /* mov esp,imm32 */
-    E("\xff\xd0"                                             /* call rax */
+    E("\xff\x75\x18\xff\x75\x10\xff\xd1"                     /* push [rbp+24]; push [rbp+16]; call rcx */
       "\xf2\x44\x0f\x10\x45\xd0\xf2\x44\x0f\x10\x4d\xd8\xf2\x44\x0f\x10\x55\xe0"
       "\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8\xc9\xc3");
 }
@@ -1384,11 +1384,11 @@ static int main_fns, main_structs, main_consts;               /* what existed af
 
 /* The file this program came from: the source for `run`, the executable for a built binary. */
 typedef struct { char path[4000]; int64_t id[5]; int mode, uid, gid; } Origin; static Origin own;
-static void identify(int fd, int64_t *id) {                   /* tells two versions of a file apart */
-    int64_t st[18] = {0}; S3(SYS_fstat,fd,st,0);
-    id[0] = st[0]; id[1] = st[1]; id[2] = st[6]; id[3] = st[11]; id[4] = st[12];   /* device, inode, size, time of last change */
+static long identify(int fd, volatile int64_t *id) {          /* tells two versions of a file apart. 0, or a negative error number */
+    int64_t st[18] = {0}; long e = S3(SYS_fstat,fd,st,0);
+    id[0] = st[0]; id[1] = st[1]; id[2] = st[6]; id[3] = st[11]; id[4] = st[12]; return e;     /* device, inode, size, time of last change */
 }
-static int regular(int fd) { int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); return (st[6] & 0170000) == 0100000; }
+static int mode(int fd) { int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); return st[6]; }
 static void origin(int fd, const char *name) {                /* full path without symbolic links, so a later chdir does not matter */
     char link[32]; snprintf(link,sizeof link,"/proc/self/fd/%d",fd);
     long n = S3(SYS_readlink,link,own.path,sizeof own.path-1);
@@ -1400,7 +1400,7 @@ static void origin(int fd, const char *name) {                /* full path witho
     own.path[n] = 0; identify(fd,own.id);
     if (n>10 && same(own.path+n-10," (deleted)",10) && S3(SYS_access,own.path,0,0)<0) own.path[n-10] = 0;   /* another copy has replaced the file since */
     int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); own.mode = st[6] & 0777; own.uid = st[7]; own.gid = st[8];
-    if (!regular(fd)) own.path[0] = 0;                        /* nothing else can be replaced */
+    if ((st[6] & 0170000)!=0100000) own.path[0] = 0;          /* only a regular file can be replaced */
 }
 /* The first thing a built binary that carries the compiler does, on the process's own stack. */
 static void boot(long *sp) {
@@ -1413,7 +1413,10 @@ static void boot(long *sp) {
    make room behind them and rebuild the name index. */
 static int wake(void) {
     if (awake) return 1;
-    for (int r=0;r<R_STACK;r++) if (!map(r,PAGE(used(r)),FIXED|NOREPLACE)) { refuse(0,"cannot reserve memory for a rewrite"); return 0; }
+    for (int r=0;r<R_STACK;r++) if (!map(r,PAGE(used(r)),FIXED|NOREPLACE)) {
+        while (r--) S3(SYS_munmap,region[r].at+PAGE(used(r)),region[r].cap-PAGE(used(r)),0);   /* another time there may be room for all */
+        refuse(0,"cannot reserve memory for a rewrite"); return 0;
+    }
     len = PAGE(len); nlit = PAGE(nlit);                       /* code came in pages that cannot be written */
     for (int f=FIRSTFN;f<nfn;f++) enter(fns[f].name,fns[f].nlen,f+1);
     for (int c=0;c<nconst;c++) enter(consts[c].name,consts[c].nlen,-1-c);
@@ -1456,7 +1459,7 @@ static int await(long pid, long ms, int *status) {            /* 1 if it had to 
 /* A trial may compute, allocate and read files. A system call that could reach outside of it ends it. */
 static int isolate(void) {
     long fd = S3(SYS_open,"/dev/null",2,0);
-    for (int i=0;i<3;i++) if (fd<0) S1(SYS_close,i); else S3(SYS_dup2,fd,i,0);
+    for (int i=0;i<3;i++) if (fd<0 || S3(SYS_dup2,fd,i,0)<0) S1(SYS_close,i);
     if (S3(SYS_close_range,3,~0U,0)<0) for (int i=3;i<4096;i++) S1(SYS_close,i);
     /* 1 GB more memory than now: find the limit that just allows that */
     int64_t old[2], lim[2], lo = 0, hi; S4(SYS_prlimit,0,9,0,old); lim[1] = old[1]; hi = old[0]<0 || old[0]>1L<<46 ? 1L<<46 : old[0];
@@ -1564,7 +1567,7 @@ static long codesize(void) { wake(); return len-HEADER; }
 /* A whole program from scratch: what `run`, `build` and save() all begin with. */
 static void builtins(void);
 static int program(const char *text, size_t *at) {
-    keywords(); len = HEADER; nfn = FIRSTFN; builtins(); runtime(); awake = 1;
+    line = errline = prevline = 1; keywords(); len = HEADER; nfn = FIRSTFN; builtins(); runtime(); awake = 1;
     main_text = text; first = 1; int e = compile(text,at); first = 0; if (e) return e;
     main_fns = nfn; main_structs = nstruct; main_consts = nconst; return 0;
 }
@@ -1593,13 +1596,14 @@ static long replace_file(const char *t, size_t n, size_t start) {
     for (int named=0;named<2;named++) {                       /* with a name only where the file system knows no other way */
         long fd = named ? S3(SYS_open,tmp,0xa00c1,0600) : S3(SYS_open,dir,0x490001,0600);   /* O_WRONLY|O_CLOEXEC, O_CREAT|O_EXCL|O_NOFOLLOW or O_TMPFILE */
         if (fd<0) { e = fd; continue; }
-        S3(SYS_fchown,fd,own.uid,own.gid); S3(SYS_fchmod,fd,own.mode,0);
+        S3(SYS_fchown,fd,own.uid,own.gid); long m = S3(SYS_fchmod,fd,own.mode,0);
         e = t ? put(fd,t,n) : write_elf(fd,start); own = me; verdict = v; if (!e) e = S1(SYS_fsync,fd);
+        if (!e) e = identify(fd,v->id);                       /* how the program will know its new file */
+        if (!e && m && (mode(fd) & 07777)!=own.mode) e = m;   /* without this it might not be allowed to start */
         if (!e && !named) {
             snprintf(link,sizeof link,"/proc/self/fd/%d",(int)fd);
             if (sys(SYS_linkat,fd,(long)"",-100,(long)tmp,0x1000,0)<0 && sys(SYS_linkat,-100,(long)link,-100,(long)tmp,0x400,0)<0) { S1(SYS_close,fd); continue; }
         }
-        identify(fd,id); for (int i=0;i<5;i++) verdict->id[i] = id[i];   /* how the program will know its new file */
         S1(SYS_close,fd);                                     /* first: a file that is open for writing cannot be started */
         if (!e) e = S3(SYS_rename,tmp,own.path,0);
         if (e) { S1(SYS_unlink,tmp); return e; }
@@ -1626,18 +1630,17 @@ static long save(void) {
     long pid = split(); if (!pid) save_child();
     if (pid<0) return refuse(E_SYSTEM,"cannot save: %s", errtext(pid)).code;
     int st = 0; await(pid,-1,&st);
-    long fd = S3(SYS_open,own.path,0xa0000,0); int64_t id[5] = {0};       /* the new file can be in place even if something failed after that */
-    if (fd>=0) { identify(fd,id); S1(SYS_close,fd); }
-    int same_file = 1; for (int i=0;i<5;i++) same_file &= id[i]==verdict->id[i];
-    if (same_file) memcpy(own.id,id,sizeof id);
-    if (verdict->state==V_PASSED) { msg[0] = 0; return 0; }
+    int64_t id[5]; int same_file = 1, ok = verdict->state==V_PASSED; long fd = ok ? -1 : S3(SYS_open,own.path,0xa0000,0);
+    if (fd>=0) { identify(fd,id); S1(SYS_close,fd); for (int i=0;i<5;i++) same_file &= id[i]==verdict->id[i]; }
+    if (ok || (fd>=0 && same_file)) for (int i=0;i<5;i++) own.id[i] = verdict->id[i];    /* the new file can be in place even if something failed after that */
+    if (ok) { msg[0] = 0; return 0; }
     if (verdict->state!=V_REFUSED) return refuse(E_SYSTEM,"saving was interrupted").code;
     for (size_t i=0;i<sizeof msg;i++) msg[i] = verdict->msg[i];
     return verdict->code;
 }
 
 /* ---------- code that calls the compiler ---------- */
-static void hook(void *fn) { carries = 1; calls++; eb(0xb8); e32((uint32_t)(uintptr_t)fn); patch(jmp32("\xe8",1), rt_ccall); }
+static void hook(void *fn) { carries = 1; calls++; eb(0xb9); e32((uint32_t)(uintptr_t)fn); patch(jmp32("\xe8",1), rt_ccall); }
 static void enter_unit(void) { E("\x48\x85\xd2\x74\x04\x50\xff\xd2\x58"); }   /* test rdx,rdx; jz end; push rax; call rdx; pop rax */
 /* rewrite SOURCE [try CHECK [within MS]]: 0 if the new source is in place, else an error code */
 static int rewrite(void) {
@@ -1700,7 +1703,7 @@ static uint64_t compile_file(long argc, char **argv) {        /* returns the cod
     fd = S3(SYS_open,out,0x80241,0755); long e = fd;          /* O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC */
     if (fd>=0) e = write_elf(fd,start_code(at,1));
     if (e<0) { complain("%s: %s\n", out, errtext(e)); quit(1); }
-    if (regular(fd)) S3(SYS_fchmod,fd,0755,0);
+    if ((mode(fd) & 0170000)==0100000) S3(SYS_fchmod,fd,0755,0);     /* not for /dev/stdout */
     quit(0);
 }
 __attribute__((used)) static void main_(long *sp) {

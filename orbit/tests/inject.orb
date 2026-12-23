@@ -1,0 +1,38 @@
+# Disturbs one system call of a program. For the tests: what if it is killed right there, or if the call fails?
+#   inject LOG N HOW PROGRAM [ARGUMENT...]
+# The calls are counted over all processes that the program starts, in the order in which they are made. Which one:
+# N, 0 for none. Not counted: nanosleep, wait4 and clock_gettime. How often a program makes those while it waits for
+# another process depends on the speed of the computer. HOW: "kill" ends the process that makes the call, "all" ends
+# all of them, and a number is the error with which the call fails. It is not made then, in any case.
+# LOG: a line for each call: the process (0: the first one), the number of the call, its arguments.
+# The exit code is that of the program, or 128 + the signal that ended it.
+const PTRACE = 101, FORK = 57, EXECVE = 59, WAIT4 = 61, KILL = 62, EXIT = 231, ANY = 0x40000000, STOPPED = 0x7f, AT_CALL = 0x85
+const GO_ON = 24, SET = 6, RAX = 80, ORIG_RAX = 120, OPTIONS = 0x4200, CALL_INFO = 0x420e, FOLLOW = 0x10001f      # end with me, tell exec, clone, fork
+fn number(p) {                                         # of a process: in the order in which they appear
+  i = 0 while i < $many && $all[i] != p { i = i + 1 } if i == $many { $all[i] = p $many = i + 1 } ret i
+}
+fn note(s: str) { ret sys(1, $log, addr(s), len(s)) }
+fn before_call(p) {
+  nr = $info[3] if nr == 35 || nr == 61 || nr == 228 || nr == 219 || nr == EXECVE && !$count { ret 0 } $count = $count + 1
+  s = str(number(p)) + " " + str(nr) i = 4 while i < 10 { s = s + " " + str($info[i]) i = i + 1 } note(s + "\n")
+  if $count != int(arg(2)) { ret 0 }
+  if arg(3) == "kill" { sys(KILL, p, 9) } else if arg(3) == "all" { $end = 1 } else { sys(PTRACE, SET, p, ORIG_RAX, -1) $fails = p }
+  ret 0
+}
+$all = alloc(1000) $many = 0 $info = alloc(16) $count = 0 $fails = 0 $end = 0 $log = sys(2, addr(arg(1)), 0x80241, 0644)
+state = alloc(1) argv = alloc(100) i = 4 while len(arg(i)) { argv[i - 4] = addr(arg(i)) i = i + 1 }
+first = sys(FORK) if !first { if sys(PTRACE, 0) { sys(EXIT, 126) } sys(KILL, sys(39), 19) sys(EXECVE, argv[0], argv, argv + 792) sys(EXIT, 127) }
+number(first) sys(WAIT4, first, state, ANY, 0) sys(PTRACE, OPTIONS, first, 0, FOLLOW) p = first signal = 0 code = 0
+while p > 0 {
+  if p { sys(PTRACE, GO_ON, p, 0, signal) }
+  p = sys(WAIT4, -1, state, ANY, 0) w = state[0] & 0xffffffff signal = 0
+  if p > 0 && (w & 0xff) == STOPPED {
+    number(p) how = w >> 8
+    if how == AT_CALL {
+      sys(PTRACE, CALL_INFO, p, 128, $info)
+      if ($info[0] & 255) == 1 { before_call(p) } else if p == $fails { sys(PTRACE, SET, p, RAX, -int(arg(3))) $fails = 0 }
+    } else if how < 256 && how != 19 { signal = how }  # 19: a new process begins with a stop
+    if $end { i = 0 while i < $many { sys(KILL, $all[i], 9) i = i + 1 } }
+  } else if p == first { code = w >> 8 & 255 if w & 127 { code = 128 + (w & 127) } }
+}
+sys(EXIT, code)
