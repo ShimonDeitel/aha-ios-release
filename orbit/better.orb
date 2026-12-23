@@ -222,10 +222,11 @@ fixed fn cost(x) {                                     # of doing this once: loo
 }
 
 # When only the work counts, it is counted more closely: every block pays for what is in it, about a quarter of a nanosecond for 1.
+fixed fn constant(x) { if x[0] == NUM { ret x[1] } if x[0] == NAME { ret $_constants[x[1]] } ret 0 }      # the number that is always there, 3 if it is hard to tell, 0 if there is none
 fixed fn effort_one(x) {
   k = x[0]
   if k == BIN {
-    o = x[1] n = "\x02\x02\x01\x01\x01\x03\x03\x03\x03\x03\x03\x01\x01\x01\x01\x03\x10\x12"[o] if o >= OVER && peek(x[3]) == NUM { v = peek(x[3] + 8) n = 10 if (v & v - 1) == 0 { n = 5 } }
+    o = x[1] n = "\x02\x02\x01\x01\x01\x03\x03\x03\x03\x03\x03\x01\x01\x01\x01\x03\x10\x12"[o] if o >= OVER { v = constant(x[3]) if v { n = 10 if (v & v - 1) == 0 { n = 5 } } }
     if $_float && o > 12 && n == 1 { n = 2 } ret n + effort(x[2]) + effort(x[3])
   }
   if k == AT { ret 2 + effort(x[2]) + effort(x[3]) } if k == NEG || k == DOT { ret 1 + effort(x[2]) } if k == NOT { ret 3 + effort(x[2]) } if k == CALL { ret 6 + effort(x[2]) }
@@ -364,7 +365,11 @@ fixed fn one_part(home) {                              # the function that start
 fixed fn find_parts(text) {                            # the open functions in it, as trees
   use_pool(0) $_p = text $_a = text $_l = 0 $_np = 0 k = 0 token()
   while $_t != T_END {
-    if is("fn") || is("函") { H = $_homes + k * 32 k = k + 1 if k <= $_nhomes && (H[3] || $_all) { one_part(k - 1) } else { past('{', '}') } } else { token() }
+    if is("fn") || is("函") { H = $_homes + k * 32 k = k + 1 if k <= $_nhomes && (H[3] || $_all) { one_part(k - 1) } else { past('{', '}') } }
+    else if is("const") || is("恒") {
+      more = 1 token() while more && $_t == T_NAME { i = name_of($_a, $_l) token() want_op('=') x = tree(1) $_constants[i] = 3 if x[0] == NUM && x[1] { $_constants[i] = x[1] } more = eat_op(',') }
+    }
+    else { token() }
   }
   i = 0 while i < $_np { P = part(i) $_at[i] = P.root i = i + 1 }
 }
@@ -444,15 +449,15 @@ fixed fn make_goal() {
   $_nautos = n find_users() $_calls = sys(9, 0, n * CALLS + 4096 + 96 * MOSTAUTO, 3, 0x21, -1, 0) $_note = $_calls + n * CALLS $_limits = $_note + 4096    # from 0 to the largest number that was asked for, and to the smallest
   k = 0 while k < n { P = part($_autos[k]) $_kinds[k] = P.args | P.reals << 8 k = k + 1 } $_o = alloc(1 << 23) from = $_o k = 0
   while k < n { P = part($_autos[k]) i = P.name say("fn ") out_name(i) out(P.after, P.head + P.nhead - P.after) say(" { ret 0 } ") k = k + 1 } stubs = str(from, $_o - from)
-  $_program = str(text, end - text) $_spans = alloc(16 * n) $_o = from at = text k = 0
-  while k < n { P = part($_autos[k]) S = $_spans + k * 16 S[0] = P.head - text + addr($_program) S[1] = P.end - text + addr($_program) out(at, P.after - at) say("__was") out(P.after, P.end - P.after) P.odd = k + 2 say_wrapper(P) P.odd = 0 at = P.end k = k + 1 }
+  $_program = str(text, end - text) $_o = from at = text k = 0
+  while k < n { P = part($_autos[k]) out(at, P.after - at) say("__was") out(P.after, P.end - P.after) P.odd = k + 2 say_wrapper(P) P.odd = 0 at = P.end k = k + 1 }
   out(at, end - at) t = now_ns() most = int(arg(2)) * 1000 if most < 1 || most > 10000 { most = 10000 } if rewrite stubs { stop($_home_name + ", " + why()) } wrong = run_once("", str(from, $_o - from), most) t = now_ns() - t
   if wrong != "" { stop($_home_name + ", " + wrong) }
   # the program without what it does: its constants, these functions, the same once more as they were, and questions
-  $_o = alloc(1 << 23) from = $_o $_nhomes = 0 use_pool(1) survey(2) use_pool(0) s = "" k = 0 $_guard = 1 $_was = 1
+  $_o = alloc(1 << 23) from = $_o $_nhomes = 0 use_pool(1) survey(2) say("\n") use_pool(0) s = "" k = 0 $_guard = 1 $_was = 1
   while k < n {
-    P = part($_autos[k]) out(P.head, P.end - P.head) say("\n") H = $_homes + P.home * 32 N = $_homes + k * 32 R = calls(k) open = H[3] && R[0] && P.args if open && $_wanted != "" { q = H[0] + 2 while peek8(q) <= ' ' || peek8(q) == 0x87 || peek8(q) == 0xbd { q = q + 1 } i = 0 while letter(peek8(q + i)) { i = i + 1 } open = wanted(q, i) }
-    N[0] = H[0] N[1] = H[1] N[2] = H[2] N[3] = open if open { i = P.name $_plain = 1 at = $_o out_name(i) $_plain = 0 s = s + " " + str(at, $_o - at) + " (" + grouped(R[0]) + ")" $_o = at } R[2] = open k = k + 1
+    P = part($_autos[k]) out(P.head, P.end - P.head) say("\n") H = $_homes + P.home * 32 N = $_homes + k * 32 R = calls(k) open = H[3] && R[0] && P.args if open && $_wanted != "" { w = name_there(H[0]) open = wanted(addr(w), len(w)) }
+    N[0] = H[0] N[1] = H[1] N[2] = H[2] N[3] = open if open { s = s + " " + plain_name(P) + " (" + grouped(R[0]) + ")" } R[2] = open k = k + 1
   }
   $_nhomes = n if s == "" { stop("no function that only computes was asked for anything") } pt "better:", $_home_name, "ran for", seconds(t) + ". Functions that only compute, and how often they were called:" + s if $_ran < 0 { word = "It did not end in this time" if $_ran == -2 { word = "It crashed" } pt word + ", so its output will not be compared" }
   k = 0 while k < n { P = part($_autos[k]) i = P.name say("fixed fn ") out_name(i) say("__was") out(P.after, P.head + P.nhead - P.after) say(" ") $_float = P.real write_body(P, P.root) say("\n") k = k + 1 } $_guard = 0 $_was = 0
@@ -578,10 +583,8 @@ fixed fn checked_line(P: Part) -> str {                # what was compared: f(0.
 # The whole program before and after: does it say the same, and how long does it take?
 $_program: str
 $_said: str
-fixed fn new_program() -> str {                        # with the functions as they are in $_at now
-  $_o = alloc(1 << 23) from = $_o at = addr($_program) i = 0 $_guard = 0
-  while i < $_np { P = part(i) k = P.home * 16 if $_dirty[i] { out(at, peek($_spans + k) - at) write_one(i) at = peek($_spans + k + 8) } i = i + 1 }
-  out(at, addr($_program) + len($_program) - at) ret str(from, $_o - from)
+fixed fn new_program() -> str {                        # the very text that will be written, with the names that it has in here
+  s = new_text() $_o = alloc(1 << 23) from = $_o apart(addr(s), addr(s) + len(s), 1) ret str(from, $_o - from)
 }
 fixed fn run_program(text: str, limit) {               # what it says goes to $_said, and how it ends. The time in ns, -1 if it does not
   fd = sys(319, "said", 0) t = now_ns() pid = sys(57)
@@ -737,7 +740,7 @@ fixed fn judge(size) {
   $_mine[HEART] = $_mine[HEART] + 1 if rewrite str_at($_text) { ret REFUSED }
   tank = $_tank if rnd(16) { tank = $_used * 2 + 100000 if tank > $_tank { tank = $_tank } } if $_exact { tank = most_work() }     # most get twice what the version before took: loops without an end are common
   $need = need $size = size $fuel = tank r = safe(reward(), crashed()) if $fuel <= 0 { r = REFUSED } $_took = tank - $fuel
-  if $_checks && (r > $_shared[REWARD] || r == $_shared[REWARD] && size < $_shared[SIZE]) {      # the best of all, if it has not just learned the cases by heart
+  $_checked = REFUSED if $_checks && (r > $_shared[REWARD] || r == $_shared[REWARD] && size < $_shared[SIZE]) {      # the best of all, if it has not just learned the cases by heart
     m = $_mask $_mask = -1 $_checked = asked() $_mask = m if $_checked < $_shared[CHECKED] { r = REFUSED $_mine[LEARNED] = $_mine[LEARNED] + 1 if $_exact { remember() } }
   }
   n = undo() if !$_crash && n { $_depth = n ret r }                            # a goal may rewrite things itself. If it crashed halfway, some of that is still in place
@@ -782,22 +785,22 @@ fixed fn lock_in(w) {
   rule(6, 0x80000000, 0, 0) prog = alloc(16) prog[0] = ($_o - p) / 8 prog[1] = p
   if sys(157, 38, 1, 0, 0, 0) || sys(157, 22, 2, prog) { sys(60, 3) }
 }
-fixed fn publish(kind, r, size) {                      # a worker reports to the first process; 0 if it has not read the last one yet
+fixed fn publish(kind, r, size, c) {                      # a worker reports to the first process; 0 if it has not read the last one yet
   if $_mine[FULL] { ret 0 } write_parts(1, 0) n = $_o - $_text if n > MOST - TEXT - 16 { ret 1 }
-  copy8($_mine + TEXT, $_text, n / 8 + 1) $_mine[LENGTH] = n $_mine[REWARD] = r $_mine[SIZE] = size $_mine[CHECKED] = $_checked $_mine[KIND] = kind $_mine[FULL] = 1 ret 1
+  copy8($_mine + TEXT, $_text, n / 8 + 1) $_mine[LENGTH] = n $_mine[REWARD] = r $_mine[SIZE] = size $_mine[CHECKED] = c $_mine[KIND] = kind $_mine[FULL] = 1 ret 1
 }
 fixed fn set_best(text, n, r, size, c) {
   $_shared[VERSION] = $_shared[VERSION] + 1 copy8($_shared + TEXT, text, n / 8 + 1)
   $_shared[REWARD] = r $_shared[SIZE] = size $_shared[CHECKED] = c $_shared[LENGTH] = n $_shared[VERSION] = $_shared[VERSION] + 1
 }
 fixed fn lucky(k, r) { if r > $_shared[REWARD] && k >= 0 && k < KINDS { $_luck[k] = $_luck[k] + 1 } }      # what helped once may help again
-fixed fn report(kind, r, size) {
-  if $_alone { write_parts(1, 0) lucky(kind, r) ret set_best($_text, $_o - $_text, r, size, $_checked) }
-  while !publish(kind, r, size) { sys(35, $_nap, 0) }
+fixed fn report(kind, r, size, c) {                    # c: what check() said about this version, and not about one that was tried after it
+  if $_alone { write_parts(1, 0) lucky(kind, r) ret set_best($_text, $_o - $_text, r, size, c) }
+  while !publish(kind, r, size, c) { sys(35, $_nap, 0) }
 }
 fixed fn take_best() {                                 # start from the best version of all; 0 if it is being written right now
   v = $_shared[VERSION] if v & 1 { ret 0 } n = $_shared[LENGTH] copy8($_copy, $_shared + TEXT, n / 8 + 1) r = $_shared[REWARD] if $_shared[VERSION] != v { ret 0 }
-  poke8($_copy + n, 0) load($_copy) $_r = r $_low = $_size $_known = v $_steps = $_steps + 1 if $_exact { still_right() } ret 1
+  poke8($_copy + n, 0) load($_copy) $_r = r $_passed = REFUSED $_low = $_size $_known = v $_steps = $_steps + 1 if $_exact { still_right() } ret 1
 }
 
 # ---------- a worker: change, judge, keep or take back ----------
@@ -810,7 +813,7 @@ const SHORTER = 1, ANYTHING = 2, CHEAPER = 3
 fixed fn settle(how) {                                 # what is the changed version worth? 2: better, 1: no worse and kept, 0: taken back
   $_how = how i = $_which was = $_dirty[i] P = part(i) $_mask = $_users[P.home] if $_bare { $_mask = 1 << P.home } $_dirty[i] = 1 r = REFUSED size = $_size
   if !$_bad { size = size - $_sizes[i] + weigh($_at[i]) r = judge(size) }
-  if $_firm > 1 { if r > $_shared[REWARD] { report($_kind, r, size) } $_dirty[i] = was revert() ret 0 }
+  if $_firm > 1 { if r > $_shared[REWARD] { report($_kind, r, size, $_checked) } $_dirty[i] = was revert() ret 0 }
   keep = r > $_r || r == $_r && !$_firm && size <= $_low + $_slack
   if keep && $_strict && size > $_size && r > $_first {                        # what makes it longer has to pay for that
     keep = (r - $_r) / 64 * $_size * 20 >= (r - $_first) / 64 * (size - $_size) || r - $_first < 6400 && (r - $_r) * $_size * 20 >= (r - $_first) * (size - $_size)
@@ -819,7 +822,7 @@ fixed fn settle(how) {                                 # what is the changed ver
   if how == CHEAPER { keep = r > REFUSED && size < $_size && ($_r - r) / 64 * $_size * 8 <= ($_r - $_first) / 64 * ($_size - size) }
   if !keep { $_dirty[i] = was revert() ret 0 }
   better = r > $_r || r == $_r && size < $_low if better || how { $_low = size } if $_exact { keep_work() }
-  $_sizes[i] = $_sizes[i] + size - $_size $_size = size $_r = r $_used = $_took $_steps = $_steps + 1 $_moved = $_top > $_pool + NODES * NODE / 2 if $_moved { tidy() }
+  $_sizes[i] = $_sizes[i] + size - $_size $_size = size $_r = r $_passed = $_checked $_used = $_took $_steps = $_steps + 1 $_moved = $_top > $_pool + NODES * NODE / 2 if $_moved { tidy() }
   ret 1 + better
 }
 fixed fn step(how) {                                   # one to three changes at random places
@@ -856,7 +859,7 @@ fixed fn shorten(how) {                                # try to do without every
 # the dark or without the pieces that bring little. It ends when it is stuck, or used up its share of tries.
 # Both are kept in the worker's part of the shared memory: a version that crashes takes the worker with it, and
 # the next one goes on from there.
-struct Line { text, long, reward, low, clean, since, patience, slack, strict, tries, share, firm, only, bare }
+struct Line { text, long, reward, low, clean, since, patience, slack, strict, tries, share, firm, only, bare, passed }
 fixed fn line(k) -> Line { L = $_mine + (LINES + 16 * k) * 8 L[0] = $_mine + (k + 1) * MOST ret L }
 fixed fn manners(L: Line) { L.slack = "\x00\x04\x10\x24"[rnd(4)] L.strict = rnd(2) L.since = 0 L.clean = scope() $_slack = L.slack $_strict = L.strict leave(L) }
 # What a program does wrong is often one change away from what is right, but it looks useless until then, and what
@@ -892,13 +895,13 @@ fixed fn graft() {
     if $_todo[i] { find_body($_graft, i) settle(0) $_mine[TRIED] = $_mine[TRIED] + 1 } i = i + 1
   }
 }
-fixed fn leave(L: Line) { write_parts(1, 0) n = $_o - $_text L.long = 0 if n < MOST - 16 { copy8(L.text, $_text, n / 8 + 1) L.long = n } L.reward = $_r L.low = $_low }
-fixed fn enter(L: Line) { if !L.long { ret 0 } load(L.text) $_r = L.reward $_low = L.low $_slack = L.slack $_strict = L.strict $_only = L.only $_bare = L.bare $_steps = $_steps + 1 ret 1 }
+fixed fn leave(L: Line) { write_parts(1, 0) n = $_o - $_text L.long = 0 if n < MOST - 16 { copy8(L.text, $_text, n / 8 + 1) L.long = n } L.reward = $_r L.passed = $_passed L.low = $_low }
+fixed fn enter(L: Line) { if !L.long { ret 0 } load(L.text) $_r = L.reward $_passed = L.passed $_low = L.low $_slack = L.slack $_strict = L.strict $_only = L.only $_bare = L.bare $_steps = $_steps + 1 ret 1 }
 # A version may also have spoiled the memory of this worker without a crash: then what is here does not get its reward any more.
 fixed fn still_right() { i = rnd($_np) was = $_dirty[i] $_dirty[i] = 1 $_steps = $_steps + 1 $_how = 0 $_used = $_tank $_mask = -1 r = judge($_size) keep_work() $_used = $_took $_dirty[i] = was if r != $_r { if !$_exact { sys(60, 4) } $_r = r } }     # what only computes spoils nothing, but there may be a new case that it gets wrong
 fixed fn clean() {                                     # the time is up: the best version without what it does not need
   while !take_best() { } $_only = -1 $_bare = 0 $_firm = 0 $_slack = 0 $_strict = 0 r = REFUSED size = 0 while r != $_r || size != $_size { r = $_r size = $_size shorten(SHORTER) }
-  if r > $_shared[REWARD] || r == $_shared[REWARD] && size < $_shared[SIZE] { report(-1, r, size) } sys(60, 0)
+  if r > $_shared[REWARD] || r == $_shared[REWARD] && size < $_shared[SIZE] { report(-1, r, size, $_passed) } sys(60, 0)
 }
 fixed fn search(most) {                                # tries versions until `most` have been tried, 0: for ever
   M = line(0) X = line(1) sent = REFUSED sent_size = 0 if !M.patience { M.patience = 40 X.patience = 20 X.share = 2000 }
@@ -912,14 +915,16 @@ fixed fn search(most) {                                # tries versions until `m
         if gain == 2 { L.since = 0 } else { L.since = L.since + 1 } $_mine[TRIED] = $_mine[TRIED] + 1 n = n + 1
         if scope() > L.clean + L.clean / 2 + 16 { shorten(SHORTER) L.clean = scope() gain = 1 }
         stuck = L.since > L.patience * (scope() + 10) if stuck { shorten(SHORTER) L.clean = scope() gain = 1 } if gain { leave(L) }
-        best = $_shared[REWARD]
+        heard = !$_mine[FULL] best = $_shared[REWARD]                                  # in this order: it writes down the best before it says that it is ready
         if $_r > best || $_r == best && $_size < $_shared[SIZE] {
-          if $_r > sent || $_r == sent && $_size < sent_size { report($_kind, $_r, $_size) sent = $_r sent_size = $_size } if side { stuck = 1 }
+          if $_r > sent || $_r == sent && $_size < sent_size { report($_kind, $_r, $_size, $_passed) sent = $_r sent_size = $_size }
+          else if heard { sent = REFUSED if !side { main_line(L) stuck = 0 } }         # it was not taken: go on from the best
+          if side { stuck = 1 }
         }
         else if side { L.tries = L.tries + 1 stuck = stuck || L.tries > L.share }
         else if best > $_r && !$_firm { main_line(L) stuck = 0 }
         if most && ($_shared[REWARD] >= enough() || $_mine[TRIED] >= most) { ret $_mine[TRIED] }
-        if stuck { if side { if L.firm < 1 { graft() if $_r > $_shared[REWARD] { report(-1, $_r, $_size) } } side_line(L) } else { main_line(L) } }
+        if stuck { if side { if L.firm < 1 { graft() if $_r > $_shared[REWARD] { report(-1, $_r, $_size, $_passed) } } side_line(L) } else { main_line(L) } }
       }
       side = side + 1 if side < 2 { L = X if enter(X) { $_firm = X.firm > 0 } else { side_line(X) } }
     }
@@ -953,10 +958,13 @@ fixed fn body(i, before) -> str {                      # an open function the wa
 fixed fn head(i) -> str { P = part(i) H = $_homes + P.home * 32 ret str(H[0], H[1] - H[0]) }
 $_old_name: str
 $_written_text: str
-fixed fn write_file(name: str) {                       # the file with the new functions in the place of the old ones
-  s = "" from = addr($_home) i = 0 st = alloc(144)
+fixed fn new_text() -> str {                           # the file with the new functions in the place of the old ones
+  s = "" from = addr($_home) i = 0
   while i < $_np { P = part(i) H = $_homes + P.home * 32 if $_dirty[i] { s = s + str(from, H[1] - from) + body(i, H[1] - H[0]) from = H[2] } i = i + 1 }
-  s = s + str(from, addr($_home) + len($_home) - from) new = name + ".new"
+  ret s + str(from, addr($_home) + len($_home) - from)
+}
+fixed fn write_file(name: str) {
+  s = new_text() new = name + ".new" st = alloc(144)
   old = $_written_text if old == "" { old = $_home }
   sys(4, name, st) fd = sys(2, new, 0xa0241, 0600) if fd < 0 { stop("cannot write " + new) }
   n = 0 while n < len(s) { r = sys(1, fd, addr(s) + n, len(s) - n) if r <= 0 { sys(87, new) stop("cannot write " + new) } n = n + r }
@@ -979,14 +987,16 @@ fixed fn tell_now(r, text: str) {
 }
 fixed fn news() -> str { i = 0 while i < $_np { if $_dirty[i] { $_plain = 1 $_o = $_text $_guard = 0 P = part(i) $_float = P.real show_block($_at[i]) $_plain = 0 ret head(i) + str($_text, $_o - $_text) } i = i + 1 } ret "" }
 fixed fn right() {                                     # does the version do what its worker says?
-  $fuel = $_tank if reward() < $_claim || $fuel <= 0 { ret 0 } if $_checks && asked() < $_shared[CHECKED] { ret 0 } ret !$_exact || another_check($_deep)
+  $fuel = $_tank if reward() < $_claim || $fuel <= 0 { ret 0 } if $_checks { $_passed = asked() if $_passed < $_shared[CHECKED] { ret 0 } } ret !$_exact || another_check($_deep)
 }
 fixed fn hear(w) {                                     # a worker has something better, it says
   s = slot(w) r = s[REWARD] n = s[LENGTH] best = $_shared[REWARD]
   if n > 0 && n < MOST - TEXT && (r > best || r == best && s[SIZE] < $_shared[SIZE]) && s[CHECKED] >= $_shared[CHECKED] {
-    text = str(s + TEXT, n) load(addr(text)) what = news() $_claim = r $need = r $size = $_size
-    write_parts(1, 1) if rewrite str_at($_text) try right() within $_slow { $_doubt = $_doubt + 1 kill(w) }     # not again: too slow, luck, or its memory is spoiled
-    else { $_best = text $_history[$_gains & 1023] = addr(text) $_gains = $_gains + 1 $_when = now_ns() if r > best { $_hit = $_when } lucky(s[KIND], r) set_base(addr(text)) set_best(addr(text), n, r, $_size, s[CHECKED]) tell(r, what) }
+    text = str(s + TEXT, n) load(addr(text)) what = news() $_claim = r $_passed = s[CHECKED] $need = r $size = $_size
+    write_parts(1, 1) if rewrite str_at($_text) try right() within $_slow {     # too slow, luck, or its memory is spoiled. If it comes back with this at once, it has to forget it
+      $_doubt = $_doubt + 1 if s[TRIED] - $_reached[w] < 1000 { $_reached[w] = -1 } kill(w)
+    }
+    else { $_best = text $_history[$_gains & 1023] = addr(text) $_gains = $_gains + 1 $_when = now_ns() if r > best { $_hit = $_when } lucky(s[KIND], r) set_base(addr(text)) set_best(addr(text), n, r, $_size, $_passed) tell(r, what) }
   }
   s[FULL] = 0
 }
@@ -1057,8 +1067,13 @@ fixed fn told(what, limit) {                           # check(), test(), no_mis
   ms = 0 while !sys(61, pid, 0, 1) { sys(35, $_nap, 0) sys(35, $_nap, 0) ms = ms + 1 if ms > limit * 4 { sys(62, pid, 9) sys(61, pid, 0, 0) ret SLOW } } ret $_shared[TOLD]
 }
 fixed fn verdict(c) -> str { if c == CRASHED { ret "a crash" } if c == SLOW { ret "no end" } if c == REFUSED { ret "nothing" } ret str(c) }
+fixed fn name_there(p) -> str {                        # the name of the function that starts at p in the file
+  p = p + 2 while peek8(p) <= ' ' || peek8(p) == 0x87 || peek8(p) == 0xbd { p = p + 1 } i = 0 while letter(peek8(p + i)) { i = i + 1 } ret str(p, i)
+}
+fixed fn plain_name(P: Part) -> str { was = $_o $_o = $_text $_plain = 1 out_name(P.name) $_plain = 0 s = str($_text, $_o - $_text) $_o = was ret s }
 fixed fn begin(text) {                                 # the functions in this text, which is part of the running program, are the first version. Its reward
   find_parts(text) if $_np > MAXPART { stop("more than " + str(MAXPART) + " open functions. Name some of them in the first line of the goal") }
+  i = 0 while i < $_np { P = part(i) H = $_homes + P.home * 32 if name_there(H[0]) != plain_name(P) { stop("mixed up " + plain_name(P) + " and " + name_there(H[0]) + ". Nothing has been changed") } i = i + 1 }
   write_parts(1, 0) n = $_o - $_text if n > MOST - TEXT - 16 { stop("too much text for one run. Name some functions in the first line of the goal") } $_origin = $_first_text copy8($_origin, $_text, n / 8 + 1) poke8($_origin + n, 0) if put($_origin) { ret REFUSED } set_base($_origin)
   $_mine = slot(0) i = 0 while i < $_np { $_dirty[i] = 1 i = i + 1 } $_checks = 0 $_shared[REWARD] = 1 << 62 $_tank = 1 << 50 $_used = $_tank $_r = REFUSED $_how = 0 $_depth = 0 $_crash = 0 $_steps = $_steps + 1
   d = $_mine + LINES * 8 d[0] = REFUSED
@@ -1114,7 +1129,7 @@ fixed fn main() {
   }
 }
 $_history = alloc(8192) $_deep = 1 << 23 $_box = alloc(8) $_call = alloc(CASE) $_autos = alloc(8 * MOSTAUTO) $_kinds = alloc(8 * MOSTAUTO) $_sets = alloc(88 * MOSTAUTO) $_users = alloc(8 * MOSTAUTO) $_dear = alloc(8 * MOSTAUTO) $_never = alloc(64) $_floats = alloc(32) forget_names()
-$_status = alloc(16) $_clock = alloc(16) $_nap = alloc(16) $_nap[1] = 100000 $_seed = now_ns() | 1 $_hash = alloc(8 * HASHES) $_names = alloc(32 * MAXNAME + 32)
+$_status = alloc(16) $_clock = alloc(16) $_nap = alloc(16) $_nap[1] = 100000 $_seed = now_ns() | 1 $_hash = alloc(8 * HASHES) $_names = alloc(32 * MAXNAME + 32) $_constants = alloc(8 * MAXNAME + 8)
 $_parts = alloc(PART * MAXPART + 2 * PART) $_part_vars = alloc(512 * MAXPART + 1024) $_pool_of_numbers = alloc(8 * 64) $_log = alloc(16 * 4096) $_E = alloc(8 * 4001) $_W = alloc(8 * 4001) $_live = alloc(512) $_S = alloc(8 * 4001) $_T = alloc(8 * 4001)
 $_pools = alloc(2 * (NODES + 64) * NODE) $_text = alloc(1 << 20) + 8 $_copy = alloc(MOST) $_own = alloc(MOST) $_graft = alloc(MOST) $_todo = alloc(8 * MAXPART + 8) $_first_text = alloc(MOST) $_letters = alloc(LETTERS) $_letters_end = $_letters + LETTERS - 16 $_seen = alloc(8 << 16)
 $_homes = alloc(32 * MAXHOMES + 32) $_ops = alloc(16 * NOPS) $_at = alloc(8 * MAXPART + 8) $_dirty = alloc(8 * MAXPART + 8) $_sizes = alloc(8 * MAXPART + 8) $_base = alloc(16 * MAXPART + 16) $_pids = alloc(8 * MAXWORK) $_beat = alloc(8 * MAXWORK) $_reached = alloc(8 * MAXWORK) $_last = alloc(8 * MAXWORK)

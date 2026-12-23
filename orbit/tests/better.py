@@ -64,6 +64,17 @@ fixed fn test() { ret -off(-90, 90) }
     same('the rest', re.sub(r'^fn f\(x\) \{.*\}  ', 'fn f(x) { ret 0 }  ', new, flags=re.M), old)
     put(d, use=new + 'pt f(1000), f(-77)\n'); same('the function', sh([ORBIT, 'run', f'{d}/use.orb']), ('4997 -388\n', '', 0))
 @test
+def no_find_gets_lost():
+    """the last step is to double a number. The number that it tries right after that looks good too, but check() is against it, and that must not count against the step itself"""
+    def one(_):
+        d = folder(); put(d, lost='''const A = 5000004
+fn f() { ret 0 }
+fixed fn reward() { v = f() ret (v == A) * 10 + (v == A * 2) * 20 + (v == A * 4) * 19 }
+fixed fn enough() { ret 20 }
+fixed fn check() { ret -(f() == A * 4) }
+'''); r = improve(d, 'lost', 3); same('ends', r[1:], ('', 0)); has('what it says', r[0], '^reward 0 -> 20 ')
+    with ThreadPoolExecutor(4) as pool: list(pool.map(one, range(4)))
+@test
 def improves_functions_of_another_file():
     """only the one that it was told, and the old versions stay under names of their own"""
     d = folder(); lib = '''# a library
@@ -80,7 +91,7 @@ pt far(1)
 def improves_a_program_without_a_goal():
     """the same answers with less work, and nothing else changes: not what it prints, not the other functions, not the comments"""
     prog = '''# all in the simplest way
-const STEP = 2, NAME = "abc"
+const NAME = "abc", STEP = 2
 fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }   # a loop
 fixed fn slow(n) { i = 0 while i < n { i = i + 1 } ret i }
 fn cube(x) { r = 0 i = 0 while i < x { j = 0 while j < x { r = r + x j = j + 1 } i = i + 1 } ret r }
