@@ -186,6 +186,22 @@ def A3_every_name_is_found_in_files_of_all_sizes():
         want = sum(1 + (0 if i % 3 else i) for i in used); path = f'{folder()}/a.orb'; open(path, 'w').write(''.join(what))
         for more in [], ['--force']: same(f'{n} {more}', sh([ORBIT, 'run', *more, path]), (f'{want}\n', '', 0))
 @test
+def A3_every_part_of_the_compiler_is_found_however_many_names_there_are():
+    """the same for programs that carry the compiler: while they are compiled and while they run, the table of names grows"""
+    def prog(n, m): return ''.join(f'fn f{i}(a{i}, b{i}) {{ v{i} = a{i} + $g{i % 7} w{i} = b{i} ret v{i} * w{i} }}\n' for i in range(n)) + ''.join(f'const C{i} = {i}\n' for i in range(m)) + 's = 0\n' + ''.join(f's = s + f{i}({i % 5}, C{i % m})\n' for i in range(n)) + 'pt s, rewrite "fn f0(x, y) { ret C1 + 41 }", f0(1, 1), why()\n'
+    def one(size):
+        n, m = size; d = folder(); open(f'{d}/x.orb', 'w').write(prog(n, m)); same(f'{n} functions, {m} constants', sh([ORBIT, 'run', f'{d}/x.orb']), (f'{sum(i % 5 * (i % m) for i in range(n))} 0 42 \n', '', 0))
+    with ThreadPoolExecutor(os.cpu_count()) as pool: list(pool.map(one, [(n, m) for n in range(5, 1300, 68) for m in (2, 60, 240)] + [(5000, 5000), (17000, 300)]))
+    both("""
+fn first(x) { ret x + 1 } fn last(x) { ret 0 } const ONE = 1
+fn use(k) -> str { ret "s = \\"a,b\\" pt cut(s, find(s, \\",\\") + 1, len(s)) + str(" + str(k) + ") + str(float(" + str(k) + ") / 2), int(\\"12\\"), arg(1), len(source()) > 9" }
+i = 0 bad = 0
+while i < 20000 {
+  n = str(i) e = rewrite "fn n" + n + "(x) { ret first(x) * " + n + " + ONE } const N" + n + " = " + n + " fn last(x) { ret n" + n + "(x) + N" + n + " + n" + str(i / 2) + "(1) }"
+  if e { bad = bad + 1 } if last(2) != i * 3 + 1 + i + i / 2 * 2 + 1 { bad = bad + 1 } if i % 2500 == 77 { rewrite use(i) } i = i + 1
+}
+e = rewrite "pt n0(1), n19999(1), N19999" pt bad, e""", ''.join(f'b{i}{i / 2:.6f} 12  1\n' for i in range(77, 20000, 2500)) + '1 39999 19999\n0 0')
+@test
 def A3_refused_rewrites_change_nothing():
     cases = [   # (new source, code, message); f and g are fine in all of them, the mistake comes later
         ('fn h(x) { ret x + }', 1, "line 3: expected a value"),

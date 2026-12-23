@@ -527,14 +527,15 @@ fn runtime() {
 
 # ---------- symbols ----------
 # Open addressing. The table begins small, so that a small program touches only a few pages of it.
+# The index of the library, further down, uses the same hash and has a size of its own.
 $hashes: int                                           # places in use, a power of 2; 1 if it is empty
 fixed fn hash(s, n) {                                  # n > 0
   h = n
   while n > 8 { h = (h ^ peek(s)) * 0x9e3779b97f4a7c15 h = h ^ h >> 32 s = s + 8 n = n - 8 }
-  ret (h ^ peek(s) << 64 - n * 8) * 0x9e3779b97f4a7c15 >> 44 & $hashes - 1
+  ret (h ^ peek(s) << 64 - n * 8) * 0x9e3779b97f4a7c15 >> 44 & HASHES - 1
 }
 fixed fn first_place(id) {                             # f + 1 for a function, -1 - k for constant k
-  if id > 0 { F = fnp(id - 1) ret hash($text + F.name, F.nlen) } C = constp(-1 - id) ret hash($text + C.name, C.nlen)
+  if id > 0 { F = fnp(id - 1) ret hash($text + F.name, F.nlen) & $hashes - 1 } C = constp(-1 - id) ret hash($text + C.name, C.nlen) & $hashes - 1
 }
 fixed fn take_place(id) { i = first_place(id) while $hash[i] { i = i + 1 & $hashes - 1 } $hash[i] = id }
 fixed fn enter_all() {
@@ -555,7 +556,7 @@ fn kept(s, n) {                                        # a name as its distance 
   at = room(n) copy($text + at, s, n) ret at
 }
 fn fn_find(s, n) {                                     # functions, and global variables as "$name"; -1 if unknown
-  i = hash(s, n) f = $hash[i]
+  i = hash(s, n) & $hashes - 1 f = $hash[i]
   while f {
     if f > 0 { F = fnp(f - 1) if F.nlen == n && (F.lib == $lib || F.builtin) && same($text + F.name, s, n) { ret f - 1 } }
     i = i + 1 & $hashes - 1 f = $hash[i]
@@ -563,7 +564,7 @@ fn fn_find(s, n) {                                     # functions, and global v
   ret -1
 }
 fn const_known(s, n) {                                 # its number, -1 if unknown
-  i = hash(s, n) k = $hash[i]
+  i = hash(s, n) & $hashes - 1 k = $hash[i]
   while k {
     if k < 0 { C = constp(-1 - k) if C.nlen == n && C.lib == $lib && same($text + C.name, s, n) { ret -1 - k } }
     i = i + 1 & $hashes - 1 k = $hash[i]
