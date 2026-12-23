@@ -339,6 +339,17 @@ def A3_force_skips_what_does_not_fit():
     d = folder(); open(f'{d}/a.orb', 'w').write('fn f(x) { ret x + 1 }\nfn g(x) { pt 1' + ',1' * 15500000 + ' }\ng(1) pt f(41)\n')
     same('run', sh([ORBIT, 'run', '--force', f'{d}/a.orb']), ('42\n', 'orbit: line 2: program too large\norbit: 1 problem(s) reported above; the rest was compiled\norbit: skipped a broken statement (line 2)\n', 0))
 @test
+def A3_force_a_skipped_statement_leaves_nothing_behind():
+    """The compiler remembers what its last instruction did, and where that ended. After a skipped statement the next code can end in
+       just the same place: so here are skipped statements of all lengths. The terms to fill them take 3 and 4 bytes"""
+    exprs = {'g(v) - g(w)': '6', 'g(v) * g(w)': '55', 'g(v) < g(w)': '0', '!g(v)': '0', '-g(v)': '-11', 'h(x) - h(y)': '4.000000', '-h(x)': '-2.500000', 'h(x) < h(y)': '0', 'g(v) + w': '16'}
+    for end in '-5', 'v', '300', '(v < w)', '1.5', 'x', '(x < y)', '-1.5':
+        f = '.' in end or 'x' in end; first, a, b = ('b = x', ' + y', ' * 0.5') if f else ('c = v', ' + w', ' + 5'); d = folder()
+        skipped = [first + a * i + b * j + f' + ({end} + ~' for i in range(4) for j in range(60)]
+        open(f'{d}/a.orb', 'w').write('fn g(x) { ret x } fn h(x: float) -> float { ret x }\nfn f(v, w, x: float, y: float) { c = 0 b = 0.0\n' + '\n'.join(f'{s}\npt {e}' for e in exprs for s in skipped) + '\n}\nf(11, 5, 2.5, -1.5)\n')
+        out, err, code = sh([ORBIT, 'run', '--force', f'{d}/a.orb']); same(f'skipped after ({end}', (code, err.count('skipped a broken statement')), (0, len(exprs) * len(skipped)))
+        got = out.split('\n')[:-1]; same(f'after ({end}', {(e, g) for e, g in zip([e for e in exprs for _ in skipped], got)}, set(exprs.items())); same('lines', len(got), len(exprs) * len(skipped))
+@test
 def A3_force_and_a_broken_constant_that_calls_the_compiler():
     """the code for that call is written, then dropped with the constant: nothing may go on using it"""
     d = folder(); open(f'{d}/a.orb', 'w').write('''fn a() { ret 1 }

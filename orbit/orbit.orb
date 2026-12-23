@@ -1182,10 +1182,10 @@ fn rewriting() {                                       # rewrite SOURCE [try CHE
   next() if expr() != STR { ret die(E_TYPE, "rewrite needs a string of Orbit source") }
   if $t != K_TRY { hook("rewrite_now", 1) enter_unit() forget() ret INT }
   next() eb(0x50) limit = jump("\xe9") check = $here unguard()          # push rax; the check is written first but runs last
-  enter_unit() forget() int_expr() hook("trial_verdict", 1)
+  eb(0x50) enter_unit() forget() int_expr() hook("trial_verdict", 2)    # push rax: the secret
   label(limit) if $t == K_WITHIN { next() int_expr() } else { movimm(1000) }
   emit("\x50\x48\x8b\x44\x24\x08") hook("trial_begin", 1)               # push rax; mov rax,[rsp+8]
-  emit("\x48\x85\xc0") patch(jump("\x0f\x84"), check)                   # test rax,rax; jz check: this is the copy
+  emit("\x48\x85\xc0") patch(jump("\x0f\x88"), check)                   # test rax,rax; js check: this is the copy
   hook("trial_end", 3) enter_unit() forget() ret INT
 }
 
@@ -1729,7 +1729,7 @@ fn source_of(name: str) -> str {                       # source("name"), or sour
 # A child process, a copy of the whole program, installs the candidate and evaluates the check.
 # Whatever it does to memory is lost with it. A page shared with it brings back the verdict: the
 # state, an error code, how the program will know its saved file, and a message.
-const V_NONE = 0, V_REFUSED = 1, V_TRYING = 2, V_PASSED = 3, V_FAILED = 4
+const V_NONE = 0, V_REFUSED = 1, V_TRYING = 2, V_PASSED = 3, V_FAILED = 4, SECRET = 136
 fixed fn now() { sys(SYS_time, 1, BUF) ret peek(BUF) * 1000000000 + peek(BUF + 8) }
 # The child has no exit signal, so the program itself never sees it: not in a SIGCHLD handler, not in wait().
 fixed fn offspring() {
@@ -1737,11 +1737,17 @@ fixed fn offspring() {
   if !pid { sys(SYS_prctl, 1, 9) if sys(SYS_getppid) != me { quit(0) } }   # die together with the parent
   ret pid
 }
+# A child that answers. An answer only counts with the secret, which the child takes away first: it
+# goes from there to the right end of the work, and nowhere else. So a wrong candidate that happens
+# to call report_back() or to jump there has said nothing.
+$secret: int                                           # negative
 fixed fn split() {
   me = sys(SYS_getpid)                                 # if the program itself has forked, each process needs a page of its own
   if !$verdict || $verdict_of != me { p = sys(SYS_mmap, 0, 4096, 3, 0x21, -1) if p < 0 && p > -4096 { ret p } $verdict = p $verdict_of = me }
-  $verdict[0] = V_NONE $verdict[3] = 0 ret offspring()
+  $verdict[0] = V_NONE $verdict[3] = 0 $secret = now() | 1 << 63 ret offspring()
 }
+fixed fn take_secret() { s = $secret $secret = 0 ret s }
+fixed fn answer() { s = $verdict[0] if s != V_NONE && $verdict[SECRET] != $secret { s = V_TRYING } ret s }
 fixed fn await(pid, ms) {                              # 1 if it had to be killed for being late; ms < 0: no limit. $status: how it ended
   how = 0x40000001 if ms < 0 { how = 0x40000000 } if ms > 1000000000 { ms = 1000000000 }     # __WALL, WNOHANG
   end = now() + ms * 1000000 nap = 40000 late = 0 poke(BUF + 32, 0)
@@ -1793,30 +1799,31 @@ fixed fn isolate(file, out, size) {
   poke(BUF, ($rule - SCRATCH) / 8) poke(BUF + 8, SCRATCH)
   ret sys(SYS_prctl, 38, 1) == 0 && sys(SYS_prctl, 22, 2, BUF) == 0
 }
-fixed fn report_back(state, code) {                    # the last thing a child does
-  v = $verdict sys(SYS_mprotect, v, 4096, 3) v[1] = code v[7] = $nmsg copy(v + 64, MSG, 1024) v[0] = state quit(0)
+fixed fn report_back(secret, state, code) {            # the last thing a child does
+  v = $verdict sys(SYS_mprotect, v, 4096, 3) v[1] = code v[7] = $nmsg copy(v + 64, MSG, 1024) v[SECRET] = secret v[0] = state quit(0)
 }
 fixed fn hear() { n = $verdict[7] & 1023 copy(MSG, $verdict + 64, n) $nmsg = n ret $verdict[1] }     # what the child had to say
-fixed fn trial_begin(s: str) {                         # 0 in the child; in the parent the child's number for trial_end
-  $entry = 0 if $trying { ret refuse(-1, "a trial cannot start another trial", 0, 0, 0) }
-  if !wake() { ret -1 }
-  pid = split() if pid < 0 { ret refuse(-1, "cannot start a trial: %s", addr(errtext(pid)), 0, 0) }
+fixed fn trial_begin(s: str) {                         # the secret in the child; in the parent the child's number for trial_end, or 0
+  $entry = 0 if $trying { ret refuse(0, "a trial cannot start another trial", 0, 0, 0) }
+  if !wake() { ret 0 }
+  pid = split() if pid < 0 { ret refuse(0, "cannot start a trial: %s", addr(errtext(pid)), 0, 0) }
   if pid { ret pid }
-  $trying = 1 if !isolate(0, 0, 0) { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot isolate a trial: this system has no seccomp filters", 0, 0, 0)) }
-  e = rewrite_now(s) if e { report_back(V_REFUSED, e) }
+  secret = take_secret() $trying = 1
+  if !isolate(0, 0, 0) { report_back(secret, V_REFUSED, refuse(E_SYSTEM, "cannot isolate a trial: this system has no seccomp filters", 0, 0, 0)) }
+  e = rewrite_now(s) if e { report_back(secret, V_REFUSED, e) }
   $undo_floor = $nundo $floor_depth = $depth           # the candidate itself stays
   $verdict[0] = V_TRYING sys(SYS_mprotect, $verdict, 4096, 1)           # a stray write must not look like a verdict
-  ret 0
+  ret secret
 }
-fixed fn trial_verdict(ok) { if ok { report_back(V_PASSED, 0) } report_back(V_FAILED, 0) }
+fixed fn trial_verdict(secret, ok) { if ok { report_back(secret, V_PASSED, 0) } report_back(secret, V_FAILED, 0) }
 fixed fn signal_text(n) -> str {
   if n == 4 { ret "illegal instruction" } if n == 7 || n == 11 { ret "bad memory address" } if n == 8 { ret "division by zero or overflow" }
   if n == 9 { ret "killed by the system" } if n == 25 { ret "too much output" } if n == 31 { ret "a system call that is not allowed in a trial" }
   ret "signal"
 }
 fixed fn trial_end(s: str, ms, pid) {
-  $entry = 0 if pid < 0 { ret E_SYSTEM }
-  limit = ms if limit < 0 { limit = 0 } late = await(pid, limit) state = $verdict[0] n = $status & 0x7f code = $status >> 8 & 255
+  $entry = 0 if !pid { ret E_SYSTEM }
+  limit = ms if limit < 0 { limit = 0 } late = await(pid, limit) state = answer() n = $status & 0x7f code = $status >> 8 & 255
   if state == V_PASSED { ret rewrite_now(s) }          # the same source in the same state gives the same code
   if state == V_REFUSED { ret hear() }
   if state == V_FAILED { ret refuse(E_WRONG, "the check did not hold", 0, 0, 0) }
@@ -1919,7 +1926,7 @@ fixed fn test_file(file, named, since) {               # 0, or an error code and
 # The new file is written without a name, so an interrupted save leaves nothing behind, and it is
 # complete on the disk before it takes the place of the old one in a single step.
 # 0, a negative error number, 1: the file is not the one this program came from, or an error code of test_file().
-# since: when the save began, if the new file has to pass a test start, otherwise 0.
+# since: when the save began, which gives the time limit of the test start.
 fixed fn replace_file(text, n, start, since) {
   id = BUF + 512 if $testing == 2 { ret 0 }
   if !$testing {                                       # at its test start, a file has no name yet
@@ -1936,7 +1943,7 @@ fixed fn replace_file(text, n, start, since) {
       if text { e = put(fd, text, n) } else { e = write_elf(fd, start) } if !e { e = sys(SYS_fsync, fd) }
       if !e { e = identify(fd, id) copy($verdict + 16, id, ID) }                             # how the program will know its new file
       if !e && m && (peek(SCRATCH + 24) & 07777) != peek(OWN_MODE) { e = m }                 # without this it might not be allowed to start
-      if since && !e {                                 # it cannot be started while it is open for writing
+      if $altered && !$testing && !e {                 # whoever called this. It cannot be started while it is open for writing
         path = TMP if !named { path = BUF compose(BUF, 0, "/proc/self/fd/%d", fd, 0, 0, 0, 0, 0) } file = sys(SYS_open, path, 0x80000)
         if file >= 0 {
           sys(SYS_close, fd) fd = file r = test_file(fd, named, since)
@@ -1959,22 +1966,23 @@ fixed fn replace_file(text, n, start, since) {
 }
 const PATIENCE = 30                                    # seconds. Compiling the largest program takes less
 fixed fn save_child() {                                # works on a copy, so the running program is not touched
+  secret = take_secret()
   if $altered && !$testing {                           # a compiler that has been changed may never come to an end
     clear(BUF, 32) sys(SYS_sigaction, 14, BUF, 0, 8) poke(BUF, 1 << 13) sys(SYS_sigprocmask, 1, BUF, 0, 8) sys(SYS_alarm, PATIENCE)
   }
   since = now() main = $text + $ntext n = whole(0) $ntext = $ntext + n + 1 own = $text + $ntext m = -1 if n >= 0 { m = whole(1) }
-  if m < 0 { report_back(V_REFUSED, refuse(E_LIMIT, "the program is too large", 0, 0, 0)) }
-  if $altered && !$image { report_back(V_REFUSED, refuse(E_SYSTEM, "a program that has changed its compiler can only be saved as a built one", 0, 0, 0)) }
-  if !empty_image() { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot reserve memory to save", 0, 0, 0)) }
+  if m < 0 { report_back(secret, V_REFUSED, refuse(E_LIMIT, "the program is too large", 0, 0, 0)) }
+  if $altered && !$image { report_back(secret, V_REFUSED, refuse(E_SYSTEM, "a program that has changed its compiler can only be saved as a built one", 0, 0, 0)) }
+  if !empty_image() { report_back(secret, V_REFUSED, refuse(E_SYSTEM, "cannot reserve memory to save", 0, 0, 0)) }
   place_texts(own, m, main, n) $quiet = 1 e = program() start = 0    # what is saved is what `build` would make of the source
   if $image && !e { start = start_code(1) e = $failed }
-  if e { copy(OUT, MSG, 1024) report_back(V_REFUSED, refuse(e, "the saved program would not compile: %.", OUT, $nmsg, 0)) }
-  if !$altered || $testing { since = 0 } else { sys(SYS_alarm, 0) }
-  if $image { r = replace_file(0, 0, start, since) } else { r = replace_file($text + $main, n, 0, 0) }
-  if r > 1 { report_back(V_REFUSED, r) }
+  if e { copy(OUT, MSG, 1024) report_back(secret, V_REFUSED, refuse(e, "the saved program would not compile: %.", OUT, $nmsg, 0)) }
+  if $altered && !$testing { sys(SYS_alarm, 0) }
+  if $image { r = replace_file(0, 0, start, since) } else { r = replace_file($text + $main, n, 0, since) }
+  if r > 1 { report_back(secret, V_REFUSED, r) }
   if r > 0 { refuse(0, "the file has changed since this program started", 0, 0, 0) } else if r { refuse(0, "cannot save: %s", addr(errtext(r)), 0, 0) }
-  if r { report_back(V_REFUSED, E_SYSTEM) }
-  $nmsg = 0 report_back(V_PASSED, 0)
+  if r { report_back(secret, V_REFUSED, E_SYSTEM) }
+  $nmsg = 0 report_back(secret, V_PASSED, 0)
 }
 fixed fn place_texts(own, nown, main, nmain) {               # into an empty image: the source of the compiler, then that of the program
   $core = 0 $ncore = nown $main = nown + 1 $nmain = nmain $ntext = $main + nmain + 1
@@ -1984,11 +1992,11 @@ fixed fn save_program() {                              # 0, or an error code
   if $trying { ret refuse(E_SYSTEM, "a trial cannot save", 0, 0, 0) } if !wake() { ret E_SYSTEM }
   if peek8(OWN) != '/' { ret refuse(E_SYSTEM, "cannot tell which file this program came from", 0, 0, 0) }
   pid = split() if !pid { save_child() } if pid < 0 { ret refuse(E_SYSTEM, "cannot save: %s", addr(errtext(pid)), 0, 0) }
-  await(pid, -1) id = BUF + 512 ok = $verdict[0] == V_PASSED found = ok
+  await(pid, -1) id = BUF + 512 state = answer() ok = state == V_PASSED found = ok
   if !ok { fd = sys(SYS_open, OWN, 0xa0000) if fd >= 0 { identify(fd, id) sys(SYS_close, fd) found = same(id, $verdict + 16, ID) } }
   if found { copy(OWN_ID, $verdict + 16, ID) }         # the new file can be in place even if something failed after that
   if ok { $nmsg = 0 if $testing == 1 { put(1, addr(PASSED), len(PASSED)) } ret 0 }
-  if $verdict[0] == V_REFUSED { ret hear() }
+  if state == V_REFUSED { ret hear() }
   if ($status & 0x7f) == 14 { ret refuse(E_SLOW, "compiling the program to save it takes more than %d s", PATIENCE, 0, 0) }
   ret refuse(E_SYSTEM, "saving was interrupted", 0, 0, 0)
 }
