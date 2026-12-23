@@ -31,7 +31,8 @@ WORDS = '''fn if else while ret pt rewrite sys alloc peek8 poke8 peek poke struc
 函 若 否 当 返 印 改 系 内 取 存 读 写 型 浮 整 文 试 限 固 恒 长 段 寻 址 源 误 保 码 参 串 len cut find addr source why save codesize arg str_at
 + - * / % & | ^ < > <= >= == != && || << >> -> = ! ( ) { } [ ] , : . ; " ' \\ # $ $x $y a b c x y n s f g P S -- ** => := -> float) -> str { } $s: str $f: float
 0 1 2 7 10 100 255 4096 0x7f 0x 08 017 1.5 0.25 1e5 3.0e400 1.0e-320 2147483647 2147483648 4294967296 9223372036854775807 18446744073709551615 18446744073709551616
-"text" "a\\n\\x41" "" 'a' '\\n' '\\'' '\\x41' '' 'ab' \t \r \n é 世 \x80'''.replace('\n', ' \n ').split(' ')
+"text" "a\\n\\x41" "" 'a' '\\n' '\\'' '\\x41' '' 'ab' 'a'} {'}' '{'} '"'} '\\'} '\\ '\\' '# \t \r \n é 世 \x80'''.replace('\n', ' \n ').split(' ')
+WORDS += [f'const Q{i} = {v} const Q{i} = {v}' for i, v in enumerate(('str_at(5)', 'addr("a")', 'str_at(addr("a"))', '"a" + "b"', 'rewrite "fn f(x) { }"', '(rewrite "" try 1)', 'source()', "'}'", 'len("a")', 'peek(1)', 'arg(0)', 'f(1)', '- -1'))]
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|\w+|\s+|[^\w\s]')
 def corpus():
     c = [open(f).read() for f in sorted(glob.glob(f'{here}/../examples/*.orb'))]
@@ -309,7 +310,7 @@ def B2_the_index_of_the_library():
     b = build(LEARN + '''
 fn starts() { ret 0 }
 fn f() { ret 0 }
-fn grow(from, to) { s = "" i = from while i < to { s = s + "core fn more" + str(i) + "() { ret " + str(i) + " } " i = i + 1 } ret rewrite s }
+fn grow(from, to) { s = "" i = from while i < to { t = "" while i < to && len(t) < 3000 { t = t + ("core fn more" + str(i) + "() { ret " + str(i) + " } ") i = i + 1 } s = s + t } ret rewrite s }
 runs = starts() pt runs
 if runs == 0 {
   pt grow(0, 3000), rewrite before(source("core functions"), "built(", "built(\\"乙\\", \\"more\\", 0, 0, INT, 0, LIBRARY, \\"told\\")") + "\\ncore const NOTE = \\"\\nfn keywords( {\\nconst K_FN = 5\\n\\", LAST2 = 77  core fn told() { ret more2999() + NOTE[1] + LAST2 }", why()

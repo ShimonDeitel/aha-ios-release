@@ -276,6 +276,49 @@ pt full > 5000, fits > 0, bad, find(why(), "program too large") > 0''' % len(par
 def A3_force_skips_what_does_not_fit():
     d = folder(); open(f'{d}/a.orb', 'w').write('fn f(x) { ret x + 1 }\nfn g(x) { pt 1' + ',1' * 15500000 + ' }\ng(1) pt f(41)\n')
     same('run', sh([ORBIT, 'run', '--force', f'{d}/a.orb']), ('42\n', 'orbit: line 2: program too large\norbit: 1 problem(s) reported above; the rest was compiled\norbit: skipped a broken statement (line 2)\n', 0))
+@test
+def A3_force_and_a_broken_constant_that_calls_the_compiler():
+    """the code for that call is written, then dropped with the constant: nothing may go on using it"""
+    d = folder(); open(f'{d}/a.orb', 'w').write('''fn a() { ret 1 }
+fn b() { ret 2 }
+fn c() { ret later(3) }
+const X = rewrite "fn a() { ret 2 }"
+fn later(x) { ret x * 2 }
+e = rewrite "fn a() { ret 5 }"
+pt e, a(), b(), c()
+''')
+    said = "orbit: line 4: 'X' needs a value that is known when it is compiled\norbit: 1 problem(s) reported above; the rest was compiled\n"
+    same('build', sh([ORBIT, 'build', '--force', f'{d}/a.orb', '-o', f'{d}/a']), ('', said, 0))
+    skipped = 'orbit: skipped a broken statement (line 4)\n'
+    same('run', sh([ORBIT, 'run', '--force', f'{d}/a.orb']), ('0 5 2 6\n', said + skipped, 0)); same('built', sh([f'{d}/a']), ('0 5 2 6\n', skipped, 0))
+@test
+def A3_constants_are_values_that_are_known():
+    """No code is needed for some values that nobody knows yet, like an address. Every constant is given twice, because the second value is compared with the first."""
+    unknown = ['str_at(5)', 'str_at(addr("ab") + 1)', 'str(str_at(5))', 'str_at(5) + "a"', 'addr("ab")', '-addr("ab")', '(addr("ab"))', 'addr(5)', 'len("ab")', 'str(5)', 'int("5")', 'float(5)', 'int(1.5)', 'peek(K)', 'alloc(8)', 'arg(0)', 'source()', 'source("f")',
+               'f(1)', '$n', 'find("ab", "b")', 'cut("ab", 0, 1)', 'T + T', 'T < T', 'rewrite T', '(rewrite T try 1)', 'save()', 'why()', 'codesize()', 'sys(39)', 'P()', 'P(1)', '5 / 2', '1 && 1', '!0', '1.5 + 1.5']
+    known = [('5', '5'), ("'a'", '97'), ('"ab"', 'ab'), ('1.5', '1.500000'), ('-1.5', '-1.500000'), ('- - 5', '5'), ('K', '5'), ('T', 'text'), ('H', '0.500000'), ('-H', '-0.500000'), ('(5)', '5'), ('int(5)', '5'), ('float(H)', '0.500000'), ('str("ab")', 'ab'), ('str(T)', 'text'),
+             ('K * 2 + 1', '11'), ('(K < 6)', '1'), ('""', ''), ('0x7fffffffffffffff', '9223372036854775807')]
+    q = lambda s: s.replace('"', '\\"')
+    both('''struct P { a }  $n = 5  const K = 5, T = "text", H = 0.5
+fn f(x) { ret x }
+fn attempt(s: str) { size = codesize() all = source() e = rewrite "const C = " + s + " const C = " + s m = why() pt e, m, codesize() == size && source() == all }
+''' + ''.join(f'attempt("{q(s)}")\n' for s in unknown) + ''.join(f'pt rewrite "const C{i} = {q(s)}, C{i} = {q(s)}", why(), rewrite "pt C{i} const C{i} = {q(s)}"\n' for i, (s, _) in enumerate(known)),
+        "2 line 1: 'C' needs a value that is known when it is compiled 1\n" * len(unknown) + ''.join(f'0  {v}\n0\n' for _, v in known))
+@test
+def A3_a_text_ends_where_it_ends():
+    """what was in memory before must not matter: every beginning of a text gets the same answer, whatever was refused just before"""
+    both(r'''
+fn f(x) { ret 0 }
+t = "fn f(x) { s = \"a\\x41\\\"b\" c = 'a' + '\\'' + '\\x41' + '\\\\' y = 1.5e+3 z = 0x7f if x >= 1 && c != 5 { $g = c } 返 x << 2 } # note\n const A = 'b', B = \"\\n\" struct S { a: str } 函 g() -> str { ret \"\" }"
+fn times(s: str) -> str { while len(s) < 1000 { s = s + s } ret s }
+fn answer(s: str, junk: str) -> str { if rewrite junk { $refused = $refused + 1 } e = rewrite s try 0 within 9999 ret str(e) + why() }
+i = 0 bad = 0 kinds = 0 last = "" quotes = times("'") mixed = times("a'") slashes = "'" + times("\\") digits = "1.5e" + times("4") + "'" strings = times("\"' ")
+while i <= len(t) {
+  s = cut(t, 0, i) a = answer(s, "") if a != last { kinds = kinds + 1 last = a }        # an empty text is accepted, so behind it the memory is fresh
+  if answer(s, quotes) != a || answer(s, mixed) != a || answer(s, slashes) != a || answer(s, digits) != a || answer(s, strings) != a { bad = bad + 1 pt "depends on what was there before:", s }
+  i = i + 1
+}
+pt a, bad, kinds > 50, $refused == 5 * i''', '6the check did not hold 0 1 1')
 FILL = '''
 fn f(x) { ret x }  $b: int = alloc(1 << 20)  $n: int  $e: int  $i: int
 fn w(s: str) { i = 0 while i < len(s) { poke8($b + $n, s[i]) $n = $n + 1 i = i + 1 } }
@@ -482,6 +525,28 @@ pt why() + ".", rewrite "fn f() { ret 2 }"
 s = later() + "b"
 pt s, f(), rewrite "fn f() { ret 4 }", f()
 fn later() -> str { ret "a" }''', '. 0\nab 2 0 4')
+@test
+def A5_which_braces_the_first_of_two_passes_counts():
+    """it steps over the bodies of functions to find what is defined behind them; braces in characters, strings and comments are none"""
+    for c in "'a'", "'{'", "'}'", r"'\''", "'\"'", "'#'", r"'\\'", r"'\x7b'", r"'\{'", 'len("{")', r'len("\"}\\")', '1 # }\n':
+        want = len(eval(c[4:-1])) if c[0] == 'l' else 1 if c[0] == '1' else ord(eval(c.replace(r'\{', '{'))); q = c.replace('\\', '\\\\').replace('"', '\\"')
+        for brace in '}', ' }': both(f"""fn f() {{ ret {c}{brace}
+pt later() + str(f()), rewrite "fn f() {{ ret 1 + {q}{brace} fn g(x: S) {{ ret len(new() + x.a) }} struct S {{ a: str }} fn new() -> str {{ ret \\"ab\\" }}", why(), f()
+fn later() -> str {{ ret "got " }}""", f'got {want} 0  {want + 1}')
+@test
+def A5_constants_leave_no_traces_in_a_second_pass():
+    """the first of two passes works out constants before it knows any names, and more than once"""
+    both("""pt later() + "b", X, D
+const X = 5, C = X + 1, D = C
+$s: str = "s"  fn later() -> str { ret $s }  fn f() { ret 1 }""", 'b 5 6')
+    for broken in 'rewrite "fn f() { ret 2 }"', '$s', 'len($s)', 'later()', 'later(1, 2)', 'why() + $t', 'source()', 'arg(0)', '(rewrite "" try f() == 1)':
+        d = folder(); open(f'{d}/a.orb', 'w').write(f'$s: str = "s"\nconst X = {broken}\npt later() + $s\nfn later() -> str {{ ret "a" }}\nfn f() {{ ret 1 }}\npt rewrite "fn f() {{ ret 7 }}", f(), $s\n')
+        problems = "orbit: line 2: 'X' needs a value that is known when it is compiled\n"; skipped = 'orbit: skipped a broken statement (line 2)\n'
+        if broken == 'later(1, 2)': problems = "orbit: line 2: 'later' takes 0 argument(s)\n"
+        if broken == 'why() + $t': problems = "orbit: line 2: '+' needs a string on both sides; convert with str(x)\n"
+        same(broken, sh([ORBIT, 'run', f'{d}/a.orb']), ('', problems, 1)); said = problems + 'orbit: 1 problem(s) reported above; the rest was compiled\n'
+        same(broken, sh([ORBIT, 'build', '--force', f'{d}/a.orb', '-o', f'{d}/a']), ('', said, 0))
+        same(broken, sh([ORBIT, 'run', '--force', f'{d}/a.orb']), ('as\n0 7 s\n', said + skipped, 0)); same(broken, sh([f'{d}/a']), ('as\n0 7 s\n', skipped, 0))
 @test
 def A5_when_force_skips_the_first_rewrite():
     d = folder(); open(f'{d}/a.orb', 'w').write('''fn f() { ret 1 }

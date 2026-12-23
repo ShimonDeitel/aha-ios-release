@@ -5,12 +5,16 @@
    4) constants, characters, the command line"""
 import os, random, shutil, struct, subprocess, sys, tempfile
 from fractions import Fraction
+from tools import output
 rnd = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
 ORBIT = os.path.abspath(os.environ.get('ORBIT', './orbit'))
 d = tempfile.mkdtemp(); bad = 0
 def orbit(src, *more):
     open(d+'/t.orb', 'wb').write(src if isinstance(src, bytes) else src.encode())
-    r = subprocess.run([ORBIT, 'run', *more, d+'/t.orb'], capture_output=True, timeout=60); return r.stdout, r.stderr.decode(errors='replace')
+    r = output([ORBIT, 'run', *more, d+'/t.orb'], 60); return (r[0], r[1].decode(errors='replace')) if r else (b'', 'runs or prints without end')
+def mistake(src, message, line=0):                             # in the last line unless `line` says where, and that must not depend on what comes after it
+    want = f'orbit: line {line or 1 + src.count(chr(10))}: {message}\n' if message else ''; check(src, orbit(src)[1], want)
+    if not (message or '').startswith('expected'): check(src + ' <and one more line>', orbit(src + '\nx9 = 1\n')[1], want)
 def check(name, got, want):
     global bad
     if got == want: return
@@ -86,11 +90,18 @@ for src, message in {
     '$a = 1 $a = "x"': "'$a' holds integers since line 1; declare it first: $a: str",
     '$a = "x" $a = 1': "'$a' holds strings since line 1, not integers", '$a = 1 $a = 1.5': "'$a' holds integers since line 1; declare it first: $a: float",
     'fn f() -> str { ret $a } $a: str': None, 'fn f() { ret $a } $a: str': 'this is a string, not a number', '$a = 1.5 $a = "x"': "'$a' holds floats since line 1, not strings",
-    '$a = 1\n$a: str': "'$a' holds strings since line 2, not integers",
+    '$a = 1\n$b = 2\n$a = "x"': "'$a' holds integers since line 1; declare it first: $a: str", '$a: str\n$b = 1\n$a: int': "'$a' holds strings since line 1; declare it before it is used",
+    'struct P { a }\nx = 1\nstruct P { b }': "struct 'P' already exists with other fields", 'fn f() {\n  x = 1 ret x +\n    "a" }': "'+' needs a string on both sides; convert with str(x)", 'fn f(a) { ret a }\nx = f(1, 2)': "'f' takes 1 argument(s)",
+    'fn f(x: float) { ret 1 }\nf(\n"a")': 'this is a string, not a number', 'pt 1\nx = nope(1)': "function 'nope' is never defined", 'pt 1\nret': 'ret outside a function', 'x = 5\nx.y = 1': "'.' needs a struct value", 'struct P { a }\nx = P(1, 2)': "'P' takes 0 or 1 values",
+    'x = 1.5\nx = x % 2': "'%' needs integers", 'pt 1\nrewrite 5': 'rewrite needs a string of Orbit source',
     'pt "a" - "b"': "'-' needs numbers, not strings", 'pt "a" && 1': 'this is a string, not a number', 'x = "a" x = 5': 'this needs a string; convert with str(x)',
     'pt cut("abc", 1)': 'cut takes 3 argument(s)', 'pt len(5)': 'this needs a string; convert with str(x)', 'fn len(x) { }': "'len' is built in", 'if "a" { }': 'this is a string, not a number',
+    's = "a\\\nb\n\\\\"\npt nowhere': "unknown variable 'nowhere'", 'fn f() { s = "\\\n{\n" ret \'"\'}\nconst A = 1\npt later() + "a"\nfn later() -> str { ret "b" }\nconst A = 2': "'A' has another value since line 4",
+    '$s: str = "s"\npt $s\nconst C = len($s)': "'C' needs a value that is known when it is compiled", '$s: str = "s" $f: float fn f() -> str { ret $s }\npt f() + str(later($f)) + $later\nfn later(x: float) -> str { ret "l" } $later: str\nconst A = 1, B = later($f), C = $later.x': "'B' needs a value that is known when it is compiled",
     'rewrite 5': 'rewrite needs a string of Orbit source', 'pt "abc"["x"]': 'this is a string, not a number', '$x.y = 5': "'.' needs a struct value"}.items():
-    err = orbit(src)[1]; check(src, err, f'orbit: line {1 + src.count(chr(10))}: {message}\n' if message else '')
+    mistake(src, message)
+mistake('$a = 1\n$a: str', "'$a' holds strings since line 2, not integers", 1); mistake('pt 1\nif "a" {\n}', 'this is a string, not a number', 2)
+mistake('fn f(a) { ret 1 }\nx = f(1)\nfn f(a, b)\n{ ret 1 }', "'f' has a different argument count elsewhere", 3)
 # ---------- 4) constants, characters, the command line ----------
 check('constants', orbit('''
 pt SIZE, HALF, TEXT, LETTER, MORE, twice(SIZE)               # they count from the start of the file
@@ -107,9 +118,9 @@ for src, message in {
     'const A = 1.5 * 2.0': "'A' needs a value that is known when it is compiled", 'const A = "a" + "b"\nx = 1': "'A' needs a value that is known when it is compiled", 'const A = B\nx = 1': "unknown variable 'B'",
     'const A = 7 / 2\nx = 1': "'A' needs a value that is known when it is compiled", 'const A = f()\nfn f() { ret 1 }': "'A' needs a value that is known when it is compiled", 'const A = 1 const A = 2\nx = 1': "'A' has another value since line 1", 'const A = 1 const A = 1.0': "'A' has another value since line 1",
     'const A = "x" const A = "y"': "'A' has another value since line 1", 'const A = "x" const A = "x"': None, 'const 5 = 1': 'expected a name for the constant', 'const A = 5,': 'expected a name for the constant', 'const A 5': "expected '='",
-    'fn f() { const A = 1 }': 'definitions go at the top level', "pt ''": "expected one character between quotes, like 'a'", "pt 'ab'": "expected one character between quotes, like 'a'", "pt 'é'": "expected one character between quotes, like 'a'",
+    'fn f() { const A = 1 }': 'definitions go at the top level', "pt ''": "expected one character between quotes, like 'a'", "pt 'ab'": "expected one character between quotes, like 'a'", "pt 'é'": "expected one character between quotes, like 'a'", "pt '\\\n'": "expected one character between quotes, like 'a'",
     'pt arg()': 'arg takes 1 argument(s)', 'pt arg("a")': 'this is a string, not a number', 'pt str_at("a")': 'this is a string, not a number', 'fn arg(n) { }': "'arg' is built in"}.items():
-    check(src, orbit(src)[1], f'orbit: line 1: {message}\n' if message else '')
+    mistake(src, message, 1)
 prog = 'i = 0 while arg(i) != "" { pt i, 参(i), len(arg(i)) i = i + 1 } pt arg(-1) + "|" + arg(9999999) + "|"\n'; open(d+'/t.orb', 'w').write(prog)
 subprocess.run([ORBIT, 'build', d+'/t.orb', '-o', d+'/t'])
 for name, how in ('run', [ORBIT, 'run', d+'/t.orb']), ('built', [d+'/t']):

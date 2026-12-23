@@ -130,7 +130,8 @@ static void report(const char *fmt, va_list ap) {
 static void show(void) { if (!quiet) { complain("orbit: %s\n", msg); problems++; } }
 static void warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap); show(); }
 __attribute__((noreturn)) static void die(const char *fmt, ...) {   /* whoever catches it decides whether to show() */
-    va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap); errcode = kind_of(fmt);
+    errcode = kind_of(fmt); if (errcode==E_TYPE || errcode==E_CHANGED) errline = prevline;   /* it is about what has just been read, not about what comes next */
+    va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap);
     if (recover) __builtin_longjmp(recover, 1);
     show(); quit(1);
 }
@@ -238,12 +239,16 @@ static double decimal(const char *s, const char **end) {
 static int hex(char c) { return isdigit(c) ? c-'0' : (c|32)>='a' && (c|32)<='f' ? (c|32)-'a'+10 : -1; }
 static int character(const char **p, const char *end) {       /* one character of a string, or what a backslash stands for */
     const char *s = *p; int c = (uint8_t)*s++;
-    if (c=='\\' && s<end) {
+    if (c=='\\' && s<end && *s) {
         c = (uint8_t)*s++;
         if (c=='x' && s+1<end && hex(s[0])>=0 && hex(s[1])>=0) { c = hex(s[0])<<4 | hex(s[1]); s += 2; }
         else c = c=='n' ? '\n' : c=='t' ? '\t' : c;
     }
     *p = s; return c;
+}
+static const char *quoted(const char *s, int *c) {            /* 'a' at s: what is behind it, and the code of the character; NULL if it is not that */
+    const char *p = s+1; if (!*p || *p=='\n' || *p=='\'' || (*p=='\\' && p[1]=='\n')) return NULL;
+    *c = character(&p,p+4); return *p=='\'' ? p+1 : NULL;
 }
 /* 123, 0x7b, 0173 like in C; too big a number becomes the biggest one */
 static void number(void) {
@@ -276,7 +281,7 @@ again:
     if (isdigit(*src)) number();
     else if (*src=='"') {
         const char *p = ++src;
-        while (*p && *p!='"') { if (*p=='\n') line++; p += (*p=='\\' && p[1]) ? 2 : 1; }
+        for (;*p && *p!='"';p++) { if (*p=='\\' && p[1]) p++; if (*p=='\n') line++; }
         if (!*p) {
             if (!force) die("unterminated string");
             line = errline; for (p = src; *p && *p!='\n'; p++) ;
@@ -285,8 +290,8 @@ again:
         }
         tk.t = T_STR; tk.s = src; tk.n = p-src; src = p+1; return;
     } else if (*src=='\'') {                                  /* 'a': the code of a character */
-        const char *p = src+1; int c = *p && *p!='\n' && *p!='\'' ? character(&p,p+4) : -1;
-        if (c>=0 && *p=='\'') { tk.num = c; tk.t = T_NUM; src = p+1; }
+        int c; const char *p = quoted(src,&c);
+        if (p) { tk.num = c; tk.t = T_NUM; src = p; }
         else if (!force) die("expected one character between quotes, like 'a'");
         else { warn("repaired: ignored a quote"); src++; goto again; }
     } else if (isid(*src)) {
@@ -512,6 +517,7 @@ static struct { size_t at, end; int cc; } cm;                   /* setcc+movzx a
 static struct { size_t at, end; int elem, d, ty; } lm;
 static void forget(void) { lc.end = lv.end = lf.end = fc.end = cm.end = lm.end = 0; }
 static void rewind_to(size_t at) { len = at; forget(); }
+static void drop_code(size_t at) { rewind_to(at); if (rt_ccall>=at) rt_ccall = 0; }   /* for good: what is written next is something else */
 static void label(size_t jump) { patch(jump, len); forget(); }  /* code before a jump target is final */
 
 static void constant(int64_t v) { lc.at = len; movimm(v); lc.end = len; lc.val = v; }
@@ -631,29 +637,29 @@ static int to_str(void) {                                     /* str(x), or str(
 }
 /* A global variable is a slot in the call table that holds a value instead of a code
    address. Its type is fixed by "$x: type" or by its first assignment; until then it is 0. */
-static int global(int ty) {                                   /* the token is $name; ty<0: an integer unless known */
+static int global(int ty, int at) {                           /* the token is $name, in line `at`; ty<0: an integer unless known */
     int f = fn_slot(tk.s,tk.n); Fn *F = &fns[f];
-    if (!F->defined) { F->defined = GLOBAL; F->rty = ty<0 ? INT : ty; F->line = errline; }
+    if (!F->defined) { F->defined = GLOBAL; F->rty = ty<0 ? INT : ty; F->line = at; }
     return f;
 }
 static int global_value(void) {
-    int f = global(-1); next();
+    int f = global(-1,errline); next();
     E("\x48\x8b\x04\x25"); e32(TAB_BASE + 8*f); from_bits(fns[f].rty); return fns[f].rty;
 }
 static const char *type_text(int ty) { return ty==INT ? "integers" : ty==FLOAT ? "floats" : ty==STR ? "strings" : "structs"; }
 static int global_set(void) {                                 /* $x: type, $x = value, $x: type = value; 0 if it is neither */
-    const char *name = tk.s, *p = src; int nl = tk.n;
+    const char *name = tk.s, *p = src; int nl = tk.n, at = errline;
     while (*p==' ' || *p=='\t') p++;
     if (*p!=':' && (*p!='=' || p[1]=='=')) return 0;
     if (*p==':') {
         Token t = tk; next(); next(); int ty = type_name(); Token after = tk;
-        tk = t; int f = global(ty); tk = after;
+        tk = t; int f = global(ty,at); tk = after;
         if (fns[f].rty!=ty) die("'%.*s' holds %s since line %d; declare it before it is used", nl, name, type_text(fns[f].rty), fns[f].line);
         if (first) fns[f].fixed = 1;
         if (!eat("=")) return 1;
     } else { next(); next(); }
     int ty = expr(), f = fn_find(name,nl);
-    if (f<0) { Token t = tk; tk.s = name; tk.n = nl; f = global(ty); tk = t; }
+    if (f<0) { Token t = tk; tk.s = name; tk.n = nl; f = global(ty,at); tk = t; }
     int to = fns[f].rty;
     if (ty!=to && (ty==STR || to==STR || (ty==FLOAT && to==INT))) {
         if (to==INT) die("'%.*s' holds integers since line %d; declare it first: %.*s: %s", nl, name, fns[f].line, nl, name, ty==STR ? "str" : "float");
@@ -930,7 +936,8 @@ static void statement(void) {
         size_t out = jump_false(); block();
         patch(jmp32("\xe9",1), top); label(out);
     } else if (t==K_RET) {
-        next(); if (sc->rty<0) die("ret outside a function");
+        if (sc->rty<0) die("ret outside a function");
+        next();
         coerce(expr(), sc->rty);
         size_t j = jmp32("\xe9",1); uint32_t prev = sc->rets; memcpy(code+j,&prev,4); sc->rets = j;   /* chained, patched in finish() */
     } else if (t==K_REWRITE) {                                /* nobody looks at the answer: complain if it is refused */
@@ -1014,11 +1021,12 @@ typedef struct { int f; uint64_t at; Fn old; } Undo;
 static Undo *const undo = (Undo*)UNDO_BASE; static int nundo;
 static struct { size_t len, nlit; int nfn, nstruct, nconst; } base;
 _Static_assert(MAXFN*sizeof(Undo) <= TEXT_BASE-UNDO_BASE, "tables overlap");
+static void drop_names(int n) { while (nfn > n) { nfn--; leave(fns[nfn].name,fns[nfn].nlen,nfn+1); } }   /* older names never depend on newer ones */
 static void rollback(void) {
     while (nundo) { Undo *u = &undo[--nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
-    while (nfn > base.nfn) { nfn--; leave(fns[nfn].name,fns[nfn].nlen,nfn+1); }   /* older names never depend on newer ones */
+    drop_names(base.nfn);
     while (nconst > base.nconst) { nconst--; leave(consts[nconst].name,consts[nconst].nlen,-1-nconst); }
-    len = base.len; nlit = base.nlit; nstruct = base.nstruct; if (rt_ccall>=len) rt_ccall = 0;
+    drop_code(base.len); nlit = base.nlit; nstruct = base.nstruct;
 }
 
 static int same_text(int64_t a, int64_t b) {                 /* two string constants */
@@ -1127,7 +1135,7 @@ static void start_top(void) { if (!top_at) { top_at = len; top_frame = prologue(
 static void item(int top) {
     if (tk.t==K_FN || tk.t==K_FIXED || tk.t==K_STRUCT || tk.t==K_CONST || tk.t==K_CORE) {
         if (!top) die("definitions go at the top level");
-        if (tk.t==K_CORE) die("this compiler is written in C, so a program cannot change it: use the one in orbit.orb");
+        if (tk.t==K_CORE) { next(); die("this compiler is written in C, so a program cannot change it: use the one in orbit.orb"); }
         if (tk.t==K_CONST) constants();
         else if (tk.t==K_STRUCT) structure();
         else { size_t over = top_at ? jmp32("\xe9",1) : 0; function(); if (over) patch(over,len); }
@@ -1144,7 +1152,7 @@ static void guarded(int top) {
     if (!__builtin_setjmp(here)) { item(top); recover = outer; return; }
     show();
     recover = outer; sc = scope; sc->n = vars0; sc->ni = ni0; sc->nf = nf0; sc->nest = nest0; sc->rets = rets0;
-    waiting[0] = waiting[1] = 0; rewind_to(len0); if (rt_ccall>=len) rt_ccall = 0; top_at = top0;
+    waiting[0] = waiting[1] = 0; drop_code(len0); top_at = top0;
     src = s0; tk = t0; line = line0; errline = err0; prevline = prev0;
     int depth = 0, was = problems;
     do {                                                      /* skip the line and any block it opens */
@@ -1253,9 +1261,9 @@ static void skip_block(void) {
         else if (*src=='{') depth++;
         else if (*src=='}') depth--;
         else if (*src=='#') { while (src[1] && src[1]!='\n') src++; }
-        else if (*src=='\'' && src[1]) { src++; if (*src=='\\' && src[1]) src++; if (*src=='\n') line++; }   /* '{' is not a brace */
+        else if (*src=='\'') { int c; const char *p = quoted(src,&c); if (p) src = p-1; }   /* '{' is not a brace */
         else if (*src=='"') {
-            for (src++;*src && *src!='"';src++) { if (*src=='\n') line++; else if (*src=='\\' && src[1]) src++; }
+            for (src++;*src && *src!='"';src++) { if (*src=='\\' && src[1]) src++; if (*src=='\n') line++; }
             if (!*src) return;
         }
     }
@@ -1274,8 +1282,8 @@ static void learn(int pass) {
         if (F->arity<0 && !F->defined) { F->arity = p.count; F->rty = p.rty; memcpy(F->pty,p.ty,sizeof p.ty); }
     } else if (tk.t==K_CONST) constants();                    /* one may be made of another: three passes, three chances */
     else if (tk.t==T_GLO && pass==2) {
-        Token name = tk; next(); if (!isop(":")) return;
-        next(); int ty = type_name(); tk = name; global(ty);
+        Token name = tk; int at = errline; next(); if (!isop(":")) return;
+        next(); int ty = type_name(); tk = name; global(ty,at);
     }
 }
 static void hoist(const char *text) {
@@ -1283,9 +1291,10 @@ static void hoist(const char *text) {
     for (int pass=0;pass<3;pass++) {
         src = text; line = errline = 1; next();
         while (tk.t!=T_EOF) {
-            void *here[5]; const char *s = src; int l = line, el = errline; Token t = tk;
+            void *here[5]; const char *s = src; int l = line, el = errline, had = nfn; Token t = tk;
             recover = here; if (!__builtin_setjmp(here)) learn(pass);
-            recover = outer; src = s; line = l; errline = el; tk = t; len = base.len; waiting[0] = waiting[1] = 0;
+            if (t.t==K_CONST) drop_names(had);                /* its value may mention names that nothing is known about yet */
+            recover = outer; src = s; line = l; errline = el; tk = t; drop_code(base.len); waiting[0] = waiting[1] = 0;
             if (isop("{")) skip_block();
             next();
         }
@@ -1655,7 +1664,7 @@ static void source_hook(void) { E("\x31\xff\x31\xf6"); hook(source); }   /* xor 
 static void builtins(void) { for (size_t i=0;i<sizeof bi/sizeof *bi;i++) { Fn *F = &fns[fn_slot(bi[i].name,strlen(bi[i].name))]; F->builtin = i+1; F->defined = 1; } }
 static int builtin(int f) {
     int i = fns[f].builtin-1; int16_t ty[MAXARG] = {0}; for (int k=0;k<3;k++) ty[k] = bi[i].ty[k];
-    if (i==1) { next(); int t = expr(); want(")"); if (t==FLOAT) die("addr needs a string or a struct"); return INT; }
+    if (i==1) { next(); int t = expr(); want(")"); if (t==FLOAT) die("addr needs a string or a struct"); lc.end = 0; return INT; }   /* not a constant: the text could be anywhere */
     int n = args(ty,1);
     if (n<bi[i].min || n>bi[i].max) die("%s takes %d argument(s)", bi[i].name, bi[i].min);
     if (i==0) E("\x48\x85\xc0\x74\x04\x48\x8b\x40\xf8");      /* test rax,rax; jz end; mov rax,[rax-8]: a string never set is empty */
@@ -1663,7 +1672,7 @@ static int builtin(int f) {
     else if (i==3) { if (n==2) E("\x50\x31\xc0"); libcall("search",3); }   /* push rax; xor eax,eax */
     else if (i==4 && !n) libcall("own_source",0);
     else if (i==8) { uses_args = 1; libcall("argument",1); }
-    else if (i==9) ;                                          /* str_at(p): what is at p is a string already */
+    else if (i==9) lc.end = 0;                                /* str_at(p): what is at p is a string already, but not one that is known now */
     else { E("\x48\x89\xc7\xbe"); e32(n); hook(bi[i].fn); }  /* mov rdi,rax; mov esi,n */
     return bi[i].rty;
 }
