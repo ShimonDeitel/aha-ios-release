@@ -288,6 +288,15 @@ def A3_with_force_a_rewrite_is_still_all_or_nothing():
         out, err, code = sh(how); same(name, (out, code), (f'1 line 1: expected a value {1 if name == "run" else 3}\n0 3 0\n', 0))
         same(name, err.split('\n')[-2], 'orbit: skipped a broken statement (line 2)')
 
+@test
+def A3_a_struct_skipped_by_force_stays_as_it_is():
+    d = folder(); open(f'{d}/a.orb', 'w').write('''struct X { a, b: Nope }
+before = source("X")
+pt rewrite "struct X { z } fn g() { ret + }", source("X") == before
+pt rewrite "struct X { z }", source("X") == before, rewrite "fn g(x: X) { ret 5 }", rewrite "fn h(x: X) { ret x.z }", why()
+''')
+    same('run', sh([ORBIT, 'run', '--force', f'{d}/a.orb'])[0], "3 1\n3 1 0 4 line 1: 'X' has no field 'z'\n")
+
 # ---------- A4: try before adopting ----------
 HOSTILE = [   # (new f, code, message)
     ('ret x + x', 6, 'the check did not hold'),
@@ -337,6 +346,25 @@ e = rewrite "fn f(x) { y = x ret y * y }" try check() within 9999  pt e, why() +
     want = ''.join(f'{c[1]} {c[2]}\n' for c in HOSTILE) + 'ious 8 1\n0 | 144 fn f(x) { y = x ret y * y }'
     both(src.replace('FILE', f), want)
     same('file', (open(f).read(), sorted(os.listdir(d))), ('precious contents', ['file']))
+@test
+def A4_a_candidate_cannot_forge_the_verdict():
+    """it finds the page the answer comes back through and writes "passed" (3) there, then dies or gives a wrong answer"""
+    both('''
+fn f(x) { ret x }
+fn page() {                                          # address of the shared page, from /proc/self/maps
+  fd = sys(2, "/proc/self/maps") b = alloc(100000) n = 0 k = 1
+  while k > 0 { k = sys(0, fd, b + n, 4000) n = n + k }
+  m = str(b, n) i = find(m, "s 00000000 00:") v = 0
+  while i > 0 && m[i - 1] != 10 { i = i - 1 }
+  while m[i] != 45 { c = m[i] v = v * 16 + c - 48 - 39 * (c >= 97) i = i + 1 }
+  ret v
+}
+fn attempt(body: str) { e = rewrite "fn f(x) { " + body + " }" try f(2) == 4 within 9999  pt e, why(), f(2) }
+attempt("ret peek(page()) & 255")                    # it can be found and read: 2, being tried
+attempt("poke(page(), 3) ret 1")
+attempt("poke(page(), 3) sys(60, 0)")
+attempt("poke8(page(), 3) while 1 { }")''', '''6 the check did not hold 2
+''' + '7 the candidate crashed: bad memory address (signal 11) 2\n' * 3)
 @test
 def A4_output_of_a_trial_is_not_shown():
     both('''
@@ -476,6 +504,19 @@ def A6_keeps_name_mode_and_links():
 def A6_twice_in_one_run():
     b = build(COUNTER + 'rewrite "fn starts() { ret 50 }" pt save()\n')
     same('first', sh([b])[0], '1 0 0 \n0\n'); same('second', sh([b])[0], '51 0 0 \n0\n')
+@test
+def A6_can_be_started_while_another_copy_saves():
+    b = build(COUNTER); path = os.path.dirname(b); busy = 0; answers = set()
+    for i in range(40):
+        ps = []
+        while len(ps) < 4:
+            try: ps.append(subprocess.Popen([b], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+            except OSError as e: busy += 1; time.sleep(.001)       # "Text file busy": somebody has it open for writing
+            if busy > 20: break
+        for p in ps: out, err = p.communicate(timeout=60); answers.add((err, p.returncode, out.split(' ', 2)[2]))
+    same('failed starts', busy, 0); same('files', sorted(os.listdir(path)), ['prog', 'prog.orb'])
+    if not answers <= {('', 0, '0 \n'), ('', 0, '9 the file has changed since this program started\n')}: raise Fail(str(answers))
+    if not 41 <= int(sh([b])[0].split()[0]) <= 161: raise Fail('lost count')
 def intact(b, old, news, what):
     """the program's file is the old or the new version, complete, and it starts"""
     data = open(b, 'rb').read()

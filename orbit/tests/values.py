@@ -70,6 +70,7 @@ if got != want:
 check('a string printed as it is', orbit('pt "a\\"b\\\\c\\td\\x41\\x00z" + "é"')[0], b'a"b\\c\tdA\x00z\xc3\xa9\n')
 
 # ---------- 3) globals and mistakes ----------
+check('sys: arguments left out are 0', orbit('fn junk(a, b, c, d, e, f, g) { ret (a+b)*((c+d)*((e+f)*((g+a)*((b+c)*((d+e)*((f+g)*(a+c))))))) }\njunk(1,2,3,4,5,6,7) pt sys(61, -1), sys(61, -1, 0), sys(61, -1, 0, 0), sys(9, 0, 4096, 3, 34) > 0'), (b'-10 -10 -10 1\n', ''))
 check('globals', orbit('''
 fn bump() { $n = $n + 1 $f = $f * 2 $s = $s + "." ret $n }
 $f: float  $list: Node  $s: str  $never: str                 # declarations count from the start of the file

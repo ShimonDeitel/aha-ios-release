@@ -1,4 +1,4 @@
-# Orbit (v0.3)
+# Orbit (v0.4)
 
 A small compiled language meant to be written by AI agents. Orbit source goes
 straight to x86-64 machine code: no LLVM, no assembler, no linker, no libc.
@@ -25,7 +25,7 @@ Each keyword has a one-character form and an ASCII form.
 | 内 | alloc(n) | get n bytes of memory |
 | 取 / 存 | peek8 / poke8 | read / write a byte |
 | 读 / 写 | peek / poke | read / write 8 bytes |
-| 系 | sys(nr, ...) | any Linux system call |
+| 系 | sys(nr, ...) | any Linux system call; arguments left out are 0 |
 | 型 | struct | declare a struct |
 | 浮 / 整 / 文 | float(x) / int(x) / str(x) | convert a value; also the type names |
 | 长 / 段 | len(s) / cut(s, from, to) | length of a string / bytes from..to-1 of it |
@@ -85,20 +85,20 @@ algorithm in each language, best of 3 runs (1 for Python), start-up included, an
 every language must print the same answer:
 
     run, ms         Orbit    C -O2    C -O0  Rust -O       Go     Java     Node   Python
-    fib                71       22       65       26       41       86       99      906
-    sieve              62       58      127       56       55      147      134      895
-    collatz            86       55      102       43       69      109      345     1703
-    mandelbrot         27       22       55       22       23       73       56      636
-    particles         9.4      7.9       15      8.2      9.6       67       47      281
-    compile, ms       1.7     51.7     34.4    134.7    161.6    484.4        -        -
+    fib                64       15       64       24       40       64       93     1258
+    sieve              58       60       70       49       46       95       94      807
+    collatz            86       57       99       41       66      101      304     2554
+    mandelbrot         26       21       48       22       23       75       48      867
+    particles         9.2      7.6       11      8.0       11       53       51      292
+    compile, ms       0.7     43.0     29.7    103.3    130.3    401.6        -        -
 
-Orbit compiles 20 to 300 times faster than the other compilers here. Its programs run
+Orbit compiles 40 to 500 times faster than the other compilers here. Its programs run
 about as fast as C, Rust and Go on `sieve`, `mandelbrot` and `particles`; timings move
 by up to a third between runs, so small gaps mean nothing. C, Rust and Go are clearly
-ahead on `fib` (function calls), and C and Rust on `collatz` (integer loops).
+ahead on `fib` (function calls) and `collatz` (integer loops).
 
 A generated file of about 1 million lines (166k small functions) compiles and runs in
-0.35 s. `gcc -O0` took 99.5 s to compile the C version of it (measured once).
+0.13 s. `gcc -O0` took 99.5 s to compile the C version of it (measured once).
 
 ## How it is tested
 
