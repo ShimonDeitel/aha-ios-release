@@ -357,6 +357,49 @@ while i <= 1000 {
 fn hex(n) -> str { ret cut("0123456789abcdef", n / 16, n / 16 + 1) + cut("0123456789abcdef", n % 16, n % 16 + 1) }
 pt i, bad, f(1), (codesize() - size) / 1000 < 4000, len(source("core operators")) < 6000''', '1001 0 3000 1 1')
 @test
+def B2_only_the_check_can_say_yes():
+    """a candidate does not pass by calling what reports the result, nor by calling any other function of the compiler instead of the right one"""
+    both("""fn f(n) { ret n } fn g(n) -> str { ret "" }
+fixed fn counts() { ret int("5") == 5 && sys(60, 3) }                                   # neither of these can ever say yes: at the end they leave the trial
+fixed fn compiles() { ret (rewrite "fn g(n) -> str { ret str(f(n) + 1) }") == 0 && g(4) == "5" && sys(60, 3) }
+fn num_does(what: str) { e = rewrite "core fn num(s: str) { " + what + " }" try counts() pt e, why() }
+num_does("ret 5") num_does("report_back(0, V_PASSED, 0)") num_does("report_back(5, V_REFUSED, 0)") num_does("trial_verdict(0, 1)") num_does("trial_verdict(1, 0)") num_does("report_back(take_secret(), V_PASSED, 0)")
+$n = alloc(80) $first: str
+fn calls(slot: str) {                                                                    # instead of the right one, 8 * f
+  s = source("core call_slot") at = find(s, "8 * f") e = rewrite "core " + cut(s, 0, at) + slot + cut(s, at + 5, len(s)) try compiles() within 100
+  $n[e] = $n[e] + 1 if e < 6 || e > 8 { pt "slot", slot, e, why() }
+}
+calls("8 * f") pt why()
+d = 0 - 320 while d < 320 { calls("8 * f + " + str(8 * d)) d = d + 1 }                   # each function that comes d places after the right one
+k = 0 while k < 40 { calls(str(k) + " * f") k = k + 1 }
+pt $n[6] + $n[7] + $n[8], $n[7] > 300, g(4) + "", rewrite "fn g(n) -> str { ret str(f(n) + 1) }", g(4)""", """7 the candidate ended the process with exit code 3
+7 the candidate ended the process with exit code 0
+7 the candidate ended the process with exit code 0
+7 the candidate ended the process with exit code 0
+7 the candidate ended the process with exit code 0
+7 the candidate ended the process with exit code 0
+the candidate ended the process with exit code 3
+681 1  0 5""")
+@test
+def B2_no_call_by_mistake_gets_past_the_test_start():
+    """A program has changed its compiler without trying it, and that now calls a wrong function: here each of its functions once, and those
+       that write files with many arguments. What becomes of the running program is not defined, but its file is the old one or a good one"""
+    first = build("""fn f() { ret 1 }
+if arg(1) == "check" { a = rewrite "fn f() { ret 2 }" try f() == 2 pt a, f(), save() }
+else { a = rewrite "fn f() { ret 3 }" try f() == 3 a = rewrite "core fn num(s: str) { " + arg(1) + " }" pt a a = int("5") }"""); old = data(first); calls = []
+    for name, params, ret in re.findall(r'(?m)^(?:fixed )?fn (\w+)\(([^)]*)\)( -> \w+)?', text):
+        types = [p.partition(': ')[2] for p in params.split(', ') if p]; sets = [[{'str': '""', 'float': '0.0'}.get(t, '0') for t in types]]
+        if name in ('replace_file', 'write_elf', 'test_file', 'identify'):
+            some = '0', '1', 'addr("junk")', '$here', 'CODE_BASE', '4'; sets += [[some[(i * 7 + k * (i // 6 + 1)) % 6] for k in range(len(types))] for i in range(36)] if types else []
+        calls += [(f'x = {name}({", ".join(a)}) ret 0' if ret else f'ret {name}({", ".join(a)})') for a in sets]
+    def run(call):
+        d = folder(); copy(first, f'{d}/prog'); out = sh(['timeout', '-s', 'KILL', '5', './prog', call], cwd=d)[0]; same(f'{call}: adopted', out[:1], '0')
+        if data(f'{d}/prog') != old:
+            for i in range(2): same(f'{call}: use {i + 1} of the file', sh(['./prog', 'check'], cwd=d), ('0 2 0\n', '', 0))
+        shutil.rmtree(d)
+    with ThreadPoolExecutor(os.cpu_count()) as pool: list(pool.map(run, calls))
+    same('calls', len(calls) > 400, True)
+@test
 def B2_the_saved_program_keeps_its_compiler():
     src = LEARN + '''
 fn starts() { ret 0 }
@@ -405,7 +448,7 @@ if arg(1) == "check" {                                          # what a program
   if len(arg(2)) { t = cut(s, 0, at) + t + cut(s, at + len(arg(2)), len(s)) }
   if at < 0 || !len(s) { pt "not found" sys(231, 1) }
   a = rewrite "fn starts() { ret 1 }" b = rewrite "core " + t c = save() pt a + b, c, why()
-  if c { b = rewrite "core " + s c = save() pt b, c, why() }
+  if c && !len(arg(4)) { b = rewrite "core " + s c = save() pt b, c, why() }
 }
 """
 CHECKED = '0 1\n0 2\n6 2\n0 0 \n0 0 \n0 4\n'
@@ -413,8 +456,13 @@ def goes_on(d, what, starts=1):
     """the program in this folder starts, rewrites itself, tries, and saves, twice in a row"""
     for i in range(2): same(f'{what}: use {i + 1} of the saved file', sh(['./prog', 'check'], cwd=d), (f'start {starts + i}\n{CHECKED}', '', 0))
 def change(first, *change, want):
-    """one change of its compiler by a running program; the file must be the old one if it is refused, and good in any case"""
-    d = folder(); copy(first, f'{d}/prog'); old = data(f'{d}/prog'); what = ' | '.join(change); out, err, code = sh(['./prog', *change], cwd=d)
+    """one change of its compiler by a running program; the file must be the old one if it is refused, and good in any case. A ! behind the
+       code: the running compiler can no longer make calls, so it cannot be changed back either. All depends on the file, which is still the old one"""
+    d = folder(); copy(first, f'{d}/prog'); old = data(f'{d}/prog'); what = ' | '.join(change)
+    if want.endswith('!'):
+        out, err, code = sh(['./prog', *change, 'leave it'], cwd=d); same(f'{what}\n{out}{err}', (out[:12], out.count('\n'), err, code), (f'start 0\n0 {want[0]} ', 2, '', 0))
+        same(f'{what}: files and starts', (left_running(d), sorted(os.listdir(d)), open(f'{d}/log').read(), data(f'{d}/prog') == old), ([], ['log', 'prog'], 'x', True)); goes_on(d, what, 0); return out.split('\n')[1]
+    out, err, code = sh(['./prog', *change], cwd=d)
     lines = out.split('\n'); same(f'{what}\n{out}{err}', (lines[0], lines[1].split(' ')[:2], err, code, len(lines)), ('start 0', ['0', want], '', 0, 3 if want == '0' else 4))
     same(f'{what}: processes left', left_running(d), [])
     if want != '0': same(f'{what}: undone', lines[2], '0 0 ')
@@ -458,10 +506,15 @@ def B2_a_compiler_that_would_lock_the_program_out_is_not_saved():
 7 | runtime | \xff\xd1 | \xff\xd0
 7 | runtime | e32(STACK_TOP) | e32(0)
 7 | rewriting | hook("trial_end", 3) | movimm(0)
-7 | rewriting | patch(jump("\x0f\x84"), check) | patch(jump("\x0f\x85"), check)
+7 | rewriting | patch(jump("\x0f\x88"), check) | patch(jump("\x0f\x89"), check)
 7 | rewriting | hook("rewrite_now", 1) | movimm(0)
-7 | rewriting | hook("trial_verdict", 1) | 
+7 | rewriting | hook("trial_verdict", 2) | 
 7 | hook | + 8 * f) | + 8 * f + 8)
+7 | hook | + 8 * f) | + 10 * f)
+7! | call_slot | 8 * f | 10 * f
+7! | call_slot | 8 * f | 8 * f + 8
+9 | unit | fn unit(text) { | fn unit(text) { if $quiet && $first { report_back(0, V_PASSED, 0) }
+9 | unit | fn unit(text) { | fn unit(text) { if $quiet && $first { report_back(5, V_REFUSED, 0) }
 7 | function | F.defined = 1 | F.defined = 6
 7 | enter_unit | \x74\x04 | \x75\x04
 7 | system_call | while | while 0 &&

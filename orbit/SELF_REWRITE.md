@@ -67,7 +67,7 @@ compiler made of Orbit functions, and the program can read and replace these lik
   tables are refused, all of it goes back.
 - **Let the check compile something**, like `works()` above. What it rewrites is gone with
   the copy. A change of the compiler without `try` is allowed, as for any function.
-- **What protects the program is fixed.** 73 of the 273 functions cannot be replaced:
+- **What protects the program is fixed.** 75 of the 275 functions cannot be replaced:
   those that undo a refused rewrite, run and judge a trial, test a new file, and save. A
   test makes sure that they use only each other and the compiler's normal entry points.
 - **`save()` keeps the change if the new file can go on.** The changed compiler goes into
@@ -80,7 +80,7 @@ compiler made of Orbit functions, and the program can read and replace these lik
 `make self` builds `orbit.orb` with the compiler in C, then with the result, then with the
 result of that, and compares the last two. GCC checks itself in the same way: a difference
 "normally indicates that the stage2 compiler has compiled GCC incorrectly" [7]. Here even
-the first is the same, 254,656 bytes, because both compilers make the same code. The
+the first is the same, 255,376 bytes, because both compilers make the same code. The
 second one then has to pass all other tests in this folder, the random ones included.
 
 `orbit.c` stays, for two reasons. The compiler can always be built from source, without a
@@ -107,8 +107,11 @@ the check with all of the program's data. It can compute, allocate up to 1 GB, s
 read files. Any other system call ends it (a seccomp filter), what it prints is thrown
 away, and it is killed at the time limit or when the program dies. Its answer comes back
 through a shared page that is read-only while the candidate runs, so neither exit code 0
-nor a stray write passes for a yes. After a yes, the program compiles the same text again.
-The compiler always makes the same code from the same text, so what was tried is what runs.
+nor a stray write passes for a yes. The answer must also contain a secret number that only
+the end of the check gets. Without it, 3 of 96,000 randomly damaged compilers were taken for
+good: they had called the function that answers in the place of another. After a yes, the
+program compiles the same text again. The compiler always makes the same code from the same
+text, so what was tried is what runs.
 
 **The compiler travels with the program.** It needs no libc. The compiler, code, tables,
 constants and source text have fixed addresses, all below 2 GB. If a program uses any form
@@ -117,7 +120,7 @@ above, `build` writes them all into the binary as they are. Other programs stay 
 
 **The compiler is also a library.** `orbit.orb` is a program and, at the same time, the
 text from which it takes what other programs need. One that joins strings gets the function
-`cat`, and one that rewrites and saves itself gets 266 of the 273 functions and the whole
+`cat`, and one that rewrites and saves itself gets 267 of the 275 functions and the whole
 text. They have a name space of their own, so a program can use any name for its own.
 
 **A save is one step.** The new text is the original file, comments included, with every
@@ -137,7 +140,9 @@ this saves must be the same file again, byte for byte, so the one after it can d
 A filter like that of a trial surrounds all this: the calls that would change files do
 nothing and report success, and what is written arrives in memory. A crash, a wrong value,
 another file, or no answer within 2 seconds plus 10 times what the save has taken so far
-means code 7. A save without a change of the compiler skips the test.
+means code 7. The step that puts a file in place insists on this test itself, so a wrong
+compiler that calls it by mistake does not get around it. A save without a change of the
+compiler skips the test.
 
 ## Measured
 
@@ -160,8 +165,8 @@ text and strings it is about 295 bytes. The 512 MB for code were full after abou
 million versions. The next rewrite got code 5 and the program kept running.
 
 The test start against random damage: 8,000 programs changed one or two functions of their
-compiler at random and saved without trying them. 5,041 files passed, and each of them could
-start, rewrite and save again. 2,039 failed the test start. The other programs did not get
+compiler at random and saved without trying them. 4,986 files passed, and each of them could
+start, rewrite and save again. 2,086 failed the test start. The other programs did not get
 that far. Before there was a test start, 315 of 2,000 such programs ended with a useless
 file. `tests/selfhost.py` repeats this with 400 programs.
 

@@ -1448,14 +1448,20 @@ static Answer rewrite_now(const char *s) {
 
 /* Try before adopting. A child process, a copy of the whole program, installs the
    candidate and evaluates the check. Whatever it does to memory is lost with it. */
-typedef struct { int state, code; char msg[sizeof msg]; int64_t id[5]; } Verdict;
+typedef struct { int state, code; char msg[sizeof msg]; int64_t id[5], secret; } Verdict;
 enum { V_NONE, V_REFUSED, V_TRYING, V_PASSED, V_FAILED };
 static volatile Verdict *verdict; static long verdict_of;     /* a page shared with the child, and the process it belongs to */
+/* An answer only counts with the secret, which the child takes away first: it goes from there to
+   the right end of the work, and nowhere else. So a wrong candidate that happens to jump into
+   report_back() has said nothing. */
+static int64_t secret, now(void);                             /* negative */
+static int64_t take_secret(void) { int64_t s = secret; secret = 0; return s; }
+static int answer(void) { int s = verdict->state; return s!=V_NONE && verdict->secret!=secret ? V_TRYING : s; }
 /* The child has no exit signal, so the program itself never sees it: not in a SIGCHLD handler, not in wait(). */
 static long split(void) {
     long me = S1(SYS_getpid,0);                               /* if the program itself has forked, each process needs a page of its own */
     if (!verdict || verdict_of!=me) { long p = sys(SYS_mmap,0,4096,3,0x21,-1,0); if (p<0 && p>-4096) return p; verdict = (Verdict*)p; verdict_of = me; }
-    verdict->state = V_NONE; verdict->id[1] = 0; long pid = S1(SYS_clone,0);
+    verdict->state = V_NONE; verdict->id[1] = 0; secret = now() | INT64_MIN; long pid = S1(SYS_clone,0);
     if (!pid) { S3(SYS_prctl,1,9,0); if (S1(SYS_getppid,0)!=me) quit(0); }   /* die together with the parent */
     return pid;
 }
@@ -1496,21 +1502,22 @@ static int isolate(void) {
     struct { uint16_t n; void *f; } prog = {c,f};
     return S3(SYS_prctl,38,1,0)==0 && S3(SYS_prctl,22,2,&prog)==0;
 }
-static void report_back(int state, int e) {                   /* the last thing a child does */
+static void report_back(int64_t secret, int state, int e) {    /* the last thing a child does */
     S3(SYS_mprotect,verdict,4096,3); verdict->code = e; for (size_t i=0;i<sizeof msg;i++) verdict->msg[i] = msg[i];
-    verdict->state = state; quit(0);
+    verdict->secret = secret; verdict->state = state; quit(0);
 }
-static Answer trial_begin(const char *s) {                    /* 0 in the child; in the parent, the child's number for trial_end */
-    if (trying) { refuse(0,"a trial cannot start another trial"); return (Answer){-1,0}; }
-    if (!wake()) return (Answer){-1,0};
-    long pid = split(); if (pid<0) { refuse(0,"cannot start a trial: %s", errtext(pid)); pid = -1; }
+static Answer trial_begin(const char *s) {                    /* the secret in the child; in the parent, the child's number for trial_end, or 0 */
+    if (trying) { refuse(0,"a trial cannot start another trial"); return (Answer){0,0}; }
+    if (!wake()) return (Answer){0,0};
+    long pid = split(); if (pid<0) { refuse(0,"cannot start a trial: %s", errtext(pid)); return (Answer){0,0}; }
     if (pid) return (Answer){pid,0};
-    trying = 1; if (!isolate()) { refuse(0,"cannot isolate a trial: this system has no seccomp filters"); report_back(V_REFUSED,E_SYSTEM); }
-    Answer a = rewrite_now(s); if (a.code) report_back(V_REFUSED,a.code);
+    int64_t own_secret = take_secret(); trying = 1;
+    if (!isolate()) { refuse(0,"cannot isolate a trial: this system has no seccomp filters"); report_back(own_secret,V_REFUSED,E_SYSTEM); }
+    Answer a = rewrite_now(s); if (a.code) report_back(own_secret,V_REFUSED,a.code);
     verdict->state = V_TRYING; S3(SYS_mprotect,verdict,4096,1);   /* a stray write must not look like a verdict */
-    return a;
+    a.code = own_secret; return a;
 }
-static void trial_verdict(long ok) { report_back(ok ? V_PASSED : V_FAILED,0); }
+static void trial_verdict(long ok, int64_t secret) { report_back(secret,ok ? V_PASSED : V_FAILED,0); }
 static const char *signal_text(int sig) {
     switch (sig) {
     case 4: return "illegal instruction"; case 7: case 11: return "bad memory address"; case 8: return "division by zero or overflow";
@@ -1519,8 +1526,8 @@ static const char *signal_text(int sig) {
     return "signal";
 }
 static Answer trial_end(long ms, long pid, const char *s) {
-    if (pid<0) return (Answer){E_SYSTEM,0};
-    int st = 0, late = await(pid,ms<0 ? 0 : ms,&st), sig = st&0x7f, code = st>>8&255, state = verdict->state;
+    if (!pid) return (Answer){E_SYSTEM,0};
+    int st = 0, late = await(pid,ms<0 ? 0 : ms,&st), sig = st&0x7f, code = st>>8&255, state = answer();
     if (state==V_PASSED) return rewrite_now(s);               /* the same source in the same state gives the same code */
     if (state==V_REFUSED) { for (size_t i=0;i<sizeof msg;i++) msg[i] = verdict->msg[i]; msg[sizeof msg-1] = 0; return (Answer){verdict->code,0}; }
     if (state==V_FAILED) return refuse(E_WRONG,"the check did not hold");
@@ -1625,16 +1632,17 @@ static long replace_file(const char *t, size_t n, size_t start) {
     return e;
 }
 static void save_child(void) {                                /* works on a copy, so the running program is not touched */
-    size_t n = 0, at; char *t = program_text(&n); if (!t) { refuse(0,"the program is too large"); report_back(V_REFUSED,E_LIMIT); }
+    int64_t own_secret = take_secret();
+    size_t n = 0, at; char *t = program_text(&n); if (!t) { refuse(0,"the program is too large"); report_back(own_secret,V_REFUSED,E_LIMIT); }
     char *text = (char*)TEXT_BASE; memcpy(text,t,n+1);        /* from high to low, so overlapping is fine */
     Origin me = own; volatile Verdict *v = verdict; int f = force, i = image;
     memset(__bss_start,0,_end-__bss_start); asm volatile("" ::: "memory"); own = me; verdict = v; force = f; image = i;
-    for (int r=0;r<R_STACK;r++) if (r!=R_TEXT && !map(r,0,FIXED)) { refuse(0,"cannot reserve memory to save"); report_back(V_REFUSED,E_SYSTEM); }
+    for (int r=0;r<R_STACK;r++) if (r!=R_TEXT && !map(r,0,FIXED)) { refuse(0,"cannot reserve memory to save"); report_back(own_secret,V_REFUSED,E_SYSTEM); }
     ntext = n+1; quiet = 1; int e = program(text,&at);        /* what is saved is what `build` would make of the source */
-    if (e) { char m[sizeof msg]; memcpy(m,msg,sizeof m); refuse(0,"the saved program would not compile: %s", m); report_back(V_REFUSED,e); }
+    if (e) { char m[sizeof msg]; memcpy(m,msg,sizeof m); refuse(0,"the saved program would not compile: %s", m); report_back(own_secret,V_REFUSED,e); }
     long r = image ? replace_file(NULL,0,start_code(at,1)) : replace_file(text,n,0);
-    if (r) { if (r>0) refuse(0,"the file has changed since this program started"); else refuse(0,"cannot save: %s", errtext(r)); report_back(V_REFUSED,E_SYSTEM); }
-    msg[0] = 0; report_back(V_PASSED,0);
+    if (r) { if (r>0) refuse(0,"the file has changed since this program started"); else refuse(0,"cannot save: %s", errtext(r)); report_back(own_secret,V_REFUSED,E_SYSTEM); }
+    msg[0] = 0; report_back(own_secret,V_PASSED,0);
 }
 static long save(void) {
     if (trying) return refuse(E_SYSTEM,"a trial cannot save").code;
@@ -1643,11 +1651,11 @@ static long save(void) {
     long pid = split(); if (!pid) save_child();
     if (pid<0) return refuse(E_SYSTEM,"cannot save: %s", errtext(pid)).code;
     int st = 0; await(pid,-1,&st);
-    int64_t id[5]; int same_file = 1, ok = verdict->state==V_PASSED; long fd = ok ? -1 : S3(SYS_open,own.path,0xa0000,0);
+    int64_t id[5]; int same_file = 1, state = answer(), ok = state==V_PASSED; long fd = ok ? -1 : S3(SYS_open,own.path,0xa0000,0);
     if (fd>=0) { identify(fd,id); S1(SYS_close,fd); for (int i=0;i<5;i++) same_file &= id[i]==verdict->id[i]; }
     if (ok || (fd>=0 && same_file)) for (int i=0;i<5;i++) own.id[i] = verdict->id[i];    /* the new file can be in place even if something failed after that */
     if (ok) { msg[0] = 0; return 0; }
-    if (verdict->state!=V_REFUSED) return refuse(E_SYSTEM,"saving was interrupted").code;
+    if (state!=V_REFUSED) return refuse(E_SYSTEM,"saving was interrupted").code;
     for (size_t i=0;i<sizeof msg;i++) msg[i] = verdict->msg[i];
     return verdict->code;
 }
@@ -1660,10 +1668,10 @@ static int rewrite(void) {
     next(); if (expr()!=STR) die("rewrite needs a string of Orbit source");
     if (tk.t!=K_TRY) { E("\x48\x89\xc7"); hook(rewrite_now); enter_unit(); forget(); return INT; }
     next(); eb(0x50); size_t limit = jmp32("\xe9",1), check = len;       /* push rax; the check is written first but runs last */
-    enter_unit(); forget(); int_expr(); E("\x48\x89\xc7"); hook(trial_verdict);
+    eb(0x50); enter_unit(); forget(); int_expr(); E("\x48\x89\xc7\x5e"); hook(trial_verdict);   /* push rax: the secret; ... mov rdi,rax; pop rsi */
     label(limit); if (tk.t==K_WITHIN) { next(); int_expr(); } else movimm(1000);
     E("\x50\x48\x8b\x7c\x24\x08"); hook(trial_begin);                   /* push rax; mov rdi,[rsp+8] */
-    E("\x48\x85\xc0"); patch(jmp32("\x0f\x84",2), check);              /* test rax,rax; jz check: this is the copy */
+    E("\x48\x85\xc0"); patch(jmp32("\x0f\x88",2), check);              /* test rax,rax; js check: this is the copy */
     E("\x48\x89\xc6\x5f\x5a"); hook(trial_end); enter_unit(); forget(); return INT;   /* mov rsi,rax; pop rdi; pop rdx */
 }
 static const struct { const char *name; int min, max, rty; int16_t ty[3]; void *fn; } bi[] = {
