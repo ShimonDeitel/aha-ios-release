@@ -1,68 +1,249 @@
 /* Orbit: source -> x86-64 machine code, no LLVM, no external assembler.
    orbit run file.orb            compile in memory and execute
    orbit build file.orb -o out   write a standalone Linux ELF (no libc)
-   --force                       report broken statements, skip them, keep compiling */
-#define _GNU_SOURCE
-#include <stdio.h>
-#include <stdlib.h>
+   --force                       report broken statements, skip them, keep compiling
+   The compiler itself uses no libc and is linked at a fixed address (see the Makefile),
+   so that `build` can copy it into programs that rewrite themselves: SELF_REWRITE.md. */
 #include <stdint.h>
-#include <string.h>
+#include <stddef.h>
 #include <stdarg.h>
-#include <setjmp.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
-#define CODE_BASE 0x10000000UL
+/* ---------- system calls and the few C library functions the compiler needs ---------- */
+static long sys(long nr, long a, long b, long c, long d, long e, long f) {
+    register long r10 asm("r10") = d, r8 asm("r8") = e, r9 asm("r9") = f; long r;
+    asm volatile("syscall" : "=a"(r) : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return r;                                                 /* a negative error number, or the result */
+}
+enum { SYS_read, SYS_write, SYS_open, SYS_close, SYS_fstat=5, SYS_mmap=9, SYS_mprotect, SYS_munmap,
+       SYS_dup2=33, SYS_nanosleep=35, SYS_getpid=39,
+       SYS_clone=56, SYS_exit=60, SYS_wait4=61, SYS_kill=62, SYS_fsync=74, SYS_getcwd=79, SYS_rename=82, SYS_unlink=87,
+       SYS_readlink=89, SYS_fchmod=91, SYS_fchown=93, SYS_getppid=110, SYS_prctl=157, SYS_time=228, SYS_exit_group=231,
+       SYS_linkat=265, SYS_prlimit=302, SYS_getrandom=318, SYS_close_range=436 };
+#define S1(nr,a)       sys(nr,(long)(a),0,0,0,0,0)
+#define S3(nr,a,b,c)   sys(nr,(long)(a),(long)(b),(long)(c),0,0,0)
+#define S4(nr,a,b,c,d) sys(nr,(long)(a),(long)(b),(long)(c),(long)(d),0,0)
+__attribute__((noreturn)) static void quit(int status) { for (;;) S1(SYS_exit_group, status); }
+
+/* the compiler may call these four by itself, so they keep their C names */
+#ifdef __clang__
+#define PLAIN __attribute__((used))
+#else
+#define PLAIN __attribute__((used, optimize("no-tree-loop-distribute-patterns")))   /* or gcc turns the loop into a call to itself */
+#endif
+PLAIN void *memcpy(void *d, const void *s, size_t n) { void *r = d; asm volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(n) :: "memory"); return r; }
+PLAIN void *memset(void *d, int c, size_t n)         { void *r = d; asm volatile("rep stosb" : "+D"(d), "+c"(n) : "a"(c) : "memory"); return r; }
+PLAIN int memcmp(const void *a, const void *b, size_t n) { const uint8_t *x = a, *y = b; for (; n; n--, x++, y++) if (*x != *y) return *x - *y; return 0; }
+PLAIN size_t strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+#define memcpy(...) __builtin_memcpy(__VA_ARGS__)             /* fixed small sizes become plain moves */
+#define strlen(s) __builtin_strlen(s)
+static int same(const char *a, const char *b, int n) { for (int i=0;i<n;i++) if (a[i]!=b[i]) return 0; return 1; }
+
+/* only %d %s %.*s; always ends with a zero byte; returns the length */
+static int vsnprintf(char *out, size_t cap, const char *f, va_list ap) {
+    size_t n = 0;
+    #define OUT(c) do { char c_ = (c); if (n+1<cap) out[n++] = c_; } while (0)
+    for (; *f; f++) {
+        if (*f!='%') { OUT(*f); continue; }
+        if (*++f=='d') {
+            long v = va_arg(ap,int); char t[24]; int k = 0; if (v<0) { OUT('-'); v = -v; }
+            do t[k++] = '0'+v%10; while (v/=10);
+            while (k) OUT(t[--k]);
+        } else {
+            int max = 1<<30; if (*f=='.') { max = va_arg(ap,int); f += 2; }
+            const char *s = va_arg(ap,const char*); for (int i=0;i<max && s[i];i++) OUT(s[i]);
+        }
+    }
+    out[n] = 0; return n;
+}
+static int snprintf(char *out, size_t cap, const char *f, ...) { va_list ap; va_start(ap,f); int n = vsnprintf(out,cap,f,ap); va_end(ap); return n; }
+static void complain(const char *f, ...) {                    /* to stderr */
+    char m[1400]; va_list ap; va_start(ap,f); int n = vsnprintf(m,sizeof m,f,ap); va_end(ap); S3(SYS_write,2,m,n);
+}
+
+/* Everything lives at a fixed address below 2 GB, the same in `run` and in a built binary,
+   so code and tables can be written to a file as they are and used where they were. */
+#define CODE_BASE 0x10000000UL                                /* machine code */
 #define CODE_CAP  (512UL<<20)
-#define TAB_BASE  0x40000000UL
+#define TAB_BASE  0x40000000UL                                /* one 8-byte slot per function or global variable */
+#define LIT_BASE  0x42000000UL                                /* string constants; the compiler itself is at 0x41000000 */
+#define LIT_CAP   (206UL<<20)
+#define STACK_TOP 0x50000000UL                                /* the compiler's own stack */
+#define STACK_CAP (16UL<<20)
+#define FNS_BASE  0x50000000UL
+#define STR_BASE  0x54000000UL
+#define HASH_BASE 0x55000000UL
+#define UNDO_BASE 0x56000000UL
+#define TEXT_BASE 0x5c000000UL                                /* every piece of source the program is made of */
+#define TEXT_CAP  (560UL<<20)
 #define MAXFN     (1<<19)
 #define MAXVAR    256
 #define MAXARG    32
+#define HEADER    0x400                                       /* room for the ELF header in front of the code */
 
-static uint8_t *code; static size_t len;
-static uint64_t *tab;
-static int aot;
+static uint8_t *const code = (uint8_t*)CODE_BASE; static size_t len;
+static uint64_t *const tab = (uint64_t*)TAB_BASE;
+static size_t nlit, ntext;                                    /* bytes used at LIT_BASE and TEXT_BASE */
 
-/* value types: 0 = 64-bit integer, 1 = 64-bit float, 2+k = pointer to struct k */
-enum { INT, FLOAT, STRUCT };
-typedef struct { const char *name; int nlen, arity, defined, line; int16_t rty, pty[MAXARG]; } Fn;
+/* value types: 0 = 64-bit integer, 1 = 64-bit float, 2 = string, 3+k = pointer to struct k.
+   A string is the address of its bytes: the length is in the 8 bytes before them, a zero byte follows. */
+enum { INT, FLOAT, STR, STRUCT };
+typedef struct {
+    const char *name, *text;                                  /* text: the current source, "fn name(...) {...}" */
+    int nlen, tlen, arity, defined, line, home, hlen;         /* home, hlen: where the first unit defines it, from TEXT_BASE */
+    int16_t rty, pty[MAXARG]; uint8_t lib, builtin, fixed;    /* lib: belongs to the library, not to the program */
+} Fn;
+enum { GLOBAL = 2 };                                          /* `defined` of a global variable: its slot holds the value */
 #define MAXSTRUCT 4096
 #define MAXFIELD  64
-typedef struct { const char *name; int nlen, n; struct { const char *s; int n, ty; } f[MAXFIELD]; } Struct;
-static Struct *structs; static int nstruct;
-static Fn fns[MAXFN]; static int nfn = 2;   /* table slots 0 and 1 hold the heap cells */
-static int hmap[MAXFN*2];
+typedef struct { const char *name, *text; int nlen, tlen, n, done; struct { const char *s; int n, ty; } f[MAXFIELD]; } Struct;
+static Struct *const structs = (Struct*)STR_BASE; static int nstruct;
+static Fn *const fns = (Fn*)FNS_BASE; static int nfn;         /* slots 0 and 1 hold the heap cells, 2 where print goes */
+enum { SINK = 2, FIRSTFN = 3 };
+static int *const hmap = (int*)HASH_BASE;                     /* open addressing, holds slot+1 */
+_Static_assert(MAXFN*sizeof(Fn) <= STR_BASE-FNS_BASE && MAXSTRUCT*sizeof(Struct) <= HASH_BASE-STR_BASE, "tables overlap");
 
 static const char *src; static int line = 1, errline = 1, prevline = 1;
-static int force, problems;
-static jmp_buf *recover;
-static void report(const char *fmt, va_list ap) {
-    fprintf(stderr, "orbit: line %d: ", errline); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
-    problems++;
+static int force, problems, lib, quiet, carries;             /* carries: the program needs the compiler while it runs */
+static void **recover;                                        /* where die() goes; NULL ends the process */
+static char msg[1024]; static int errcode;                    /* the last error, for the program that caused it */
+/* error codes a running program sees; the message says the rest */
+enum { E_SYNTAX = 1, E_TYPE, E_CHANGED, E_UNDEFINED, E_LIMIT, E_WRONG, E_CRASH, E_SLOW, E_SYSTEM };
+static int kind_of(const char *fmt) {
+    static const struct { const char *has; int code; } k[] = {
+        {"too many",E_LIMIT}, {"too large",E_LIMIT}, {"too deep",E_LIMIT},
+        {"different argument count",E_CHANGED}, {"other types",E_CHANGED}, {"already exists",E_CHANGED}, {"is fixed",E_CHANGED}, {"is built in",E_CHANGED},
+        {"never defined",E_UNDEFINED}, {"unknown variable",E_UNDEFINED}, {"unknown type",E_UNDEFINED}, {"no field",E_UNDEFINED},
+        {"needs a",E_TYPE}, {"needs integers",E_TYPE}, {"not a number",E_TYPE}, {"different struct",E_TYPE}, {"takes ",E_TYPE},
+        {"uses types",E_TYPE}, {"holds ",E_TYPE},
+    };
+    for (size_t i=0;i<sizeof k/sizeof *k;i++) for (const char *p=fmt;*p;p++) if (same(p,k[i].has,strlen(k[i].has))) return k[i].code;
+    return E_SYNTAX;
 }
-static void warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap); }
-__attribute__((noreturn)) static void die(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap);
-    if (force && recover) longjmp(*recover, 1);
-    exit(1);
+static void report(const char *fmt, va_list ap) {
+    int n = snprintf(msg, sizeof msg, "line %d: ", errline); vsnprintf(msg+n, sizeof msg-n, fmt, ap);
+}
+static void show(void) { if (!quiet) { complain("orbit: %s\n", msg); problems++; } }
+static void warn(const char *fmt, ...) { va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap); show(); }
+__attribute__((noreturn)) static void die(const char *fmt, ...) {   /* whoever catches it decides whether to show() */
+    va_list ap; va_start(ap, fmt); report(fmt, ap); va_end(ap); errcode = kind_of(fmt);
+    if (recover) __builtin_longjmp(recover, 1);
+    show(); quit(1);
 }
 
+static void room(void) { if ((uintptr_t)__builtin_frame_address(0) < STACK_TOP-STACK_CAP+0x10000) die("nested too deeply"); }
+
 /* ---------- lexer ---------- */
-enum { T_EOF, T_NUM, T_FLT, T_STR, T_ID, T_OP,
+enum { T_EOF, T_NUM, T_FLT, T_STR, T_ID, T_OP, T_GLO,
        K_FN, K_IF, K_ELSE, K_WHILE, K_RET, K_PRINT, K_REWRITE,
        K_SYS, K_ALLOC, K_PEEK8, K_POKE8, K_PEEK, K_POKE,
-       K_STRUCT, K_FLOAT, K_INT };
+       K_STRUCT, K_FLOAT, K_INT, K_STR, K_TRY, K_WITHIN, K_FIXED };
 static const struct { const char *sym, *word; int tok; } kw[] = {
     {"函","fn",K_FN}, {"若","if",K_IF}, {"否","else",K_ELSE}, {"当","while",K_WHILE},
     {"返","ret",K_RET}, {"印","pt",K_PRINT}, {"改","rewrite",K_REWRITE},
     {"系","sys",K_SYS}, {"内","alloc",K_ALLOC}, {"取","peek8",K_PEEK8},
     {"存","poke8",K_POKE8}, {"读","peek",K_PEEK}, {"写","poke",K_POKE},
     {"型","struct",K_STRUCT}, {"浮","float",K_FLOAT}, {"整","int",K_INT},
+    {"文","str",K_STR}, {"试","try",K_TRY}, {"限","within",K_WITHIN}, {"固","fixed",K_FIXED},
+    /* built-in functions: the symbol is another spelling of the name */
+    {"长","len",T_ID}, {"段","cut",T_ID}, {"寻","find",T_ID}, {"址","addr",T_ID},
+    {"源","source",T_ID}, {"误","why",T_ID}, {"保","save",T_ID}, {"码","codesize",T_ID},
 };
+enum { NKW = sizeof kw/sizeof *kw };
+static uint8_t kwfind[256];                                   /* hash of a keyword -> its index+1 */
+static int kwhash(const char *s, int n) { return ((uint8_t)s[0]*7 + (uint8_t)s[1]*31 + (uint8_t)s[n-1]*3 + n) & 255; }
+static void keywords(void) {
+    for (int i=0;i<NKW;i++) for (int form=0;form<2;form++) {
+        const char *w = form ? kw[i].word : kw[i].sym; if (form && kw[i].tok==T_ID) continue;
+        int h = kwhash(w,strlen(w)); while (kwfind[h]) h = (h+1)&255;
+        kwfind[h] = i+1;
+    }
+}
+static int keyword(const char *s, int n) {                    /* index in kw, or -1 */
+    for (int h=kwhash(s,n); kwfind[h]; h=(h+1)&255) {
+        const char *w = (uint8_t)*s>=0x80 ? kw[kwfind[h]-1].sym : kw[kwfind[h]-1].word;
+        if (same(w,s,n) && !w[n]) return kwfind[h]-1;
+    }
+    return -1;
+}
 typedef struct { int t; int64_t num; double flt; const char *s; int n; } Token;
 static Token tk;
 
 static int isid(char c) { return c=='_' || (c>='a'&&c<='z') || (c>='A'&&c<='Z') || (c>='0'&&c<='9'); }
+static int isdigit(char c) { return c>='0' && c<='9'; }
+
+/* decimal text -> the nearest double, exactly: small cases with one exact division or
+   multiplication, the rest bit by bit with big integers of 32-bit limbs */
+enum { LIMBS = 180 };
+typedef struct { int n; uint32_t w[LIMBS]; } Big;
+static void big_mul(Big *b, uint32_t m, uint32_t add) {
+    uint64_t c = add; for (int i=0;i<b->n;i++) { c += (uint64_t)b->w[i]*m; b->w[i] = c; c >>= 32; }
+    if (c && b->n<LIMBS) b->w[b->n++] = c;
+}
+static int big_bits(const Big *b) { return b->n ? 32*b->n - __builtin_clz(b->w[b->n-1]) : 0; }
+static void big_shl(Big *b, int s) { while (s>=31) { big_mul(b,1u<<31,0); s -= 31; } if (s>0) big_mul(b,1u<<s,0); }
+static int big_ge(const Big *a, const Big *b) {
+    if (a->n!=b->n) return a->n>b->n;
+    for (int i=a->n-1;i>=0;i--) if (a->w[i]!=b->w[i]) return a->w[i]>b->w[i];
+    return 1;
+}
+static void big_sub(Big *a, const Big *b) {                   /* a -= b, for a >= b */
+    int64_t c = 0; for (int i=0;i<a->n;i++) { c += (int64_t)a->w[i] - (i<b->n ? b->w[i] : 0); a->w[i] = c; c >>= 32; }
+    while (a->n && !a->w[a->n-1]) a->n--;
+}
+static double decimal(const char *s, const char **end) {
+    static Big a, b; uint64_t m = 0; int digits = 0, e = 0, dot = 0, any = 0;
+    a.n = b.n = 0;
+    for (;; s++) {
+        if (*s=='.' && !dot) { dot = 1; continue; }
+        if (!isdigit(*s)) break;
+        any |= *s-'0';
+        if (digits<800) { big_mul(&a,10,*s-'0'); if (any && ++digits<=19) m = m*10 + (*s-'0'); e -= dot; } else e += !dot;
+    }
+    if ((*s=='e' || *s=='E') && (isdigit(s[1]) || ((s[1]=='-'||s[1]=='+') && isdigit(s[2])))) {
+        int neg = s[1]=='-', x = 0; s += isdigit(s[1]) ? 1 : 2;
+        for (; isdigit(*s); s++) if (x<100000) x = x*10 + (*s-'0');
+        e += neg ? -x : x;
+    }
+    *end = s;
+    if (!any) return 0;
+    if (digits<=19 && m <= 1UL<<53 && e>=-22 && e<=22) {      /* both numbers are exact, so one operation rounds correctly */
+        double p = 1; for (int i=e<0?-e:e;i>0;i--) p *= 10;
+        return e<0 ? (double)m/p : (double)m*p;
+    }
+    if (e+digits > 310) return __builtin_inf();
+    if (e+digits < -330) return 0;
+    b.n = 1; b.w[0] = 1;
+    for (int i=0;i<e;i++) big_mul(&a,10,0);
+    for (int i=0;i<-e;i++) big_mul(&b,10,0);                  /* value = a/b */
+    int x = big_bits(&a) - big_bits(&b);                      /* scale so that 1 <= a/b < 2, value = a/b * 2^x */
+    big_shl(x<0 ? &a : &b, x<0 ? -x : x);
+    if (!big_ge(&a,&b)) { big_shl(&a,1); x--; }
+    int bits = x < -1022 ? 53-(-1022-x) : 53; uint64_t q = 0; /* fewer bits for tiny (subnormal) numbers */
+    if (bits<0) return 0;
+    for (int i=0;i<bits;i++) { q <<= 1; if (big_ge(&a,&b)) { big_sub(&a,&b); q |= 1; } big_shl(&a,1); }
+    if (big_ge(&a,&b)) { big_sub(&a,&b); if (a.n || (q&1)) q++; }   /* round half to even */
+    if (x < -1022) x = -1022;
+    if (q>>53) { q >>= 1; x++; }
+    if (x > 1023) return __builtin_inf();
+    union { uint64_t u; double d; } r = { q>>52 ? (q & ~(1UL<<52)) | (uint64_t)(x+1023)<<52 : q };
+    return r.d;
+}
+/* 123, 0x7b, 0173 like in C; too big a number becomes the biggest one */
+static void number(void) {
+    int base = 10, d; uint64_t v = 0, over = 0; const char *p = src;
+    if (*p=='0') { base = 8; if ((p[1]|32)=='x' && (isdigit(p[2]) || ((p[2]|32)>='a' && (p[2]|32)<='f'))) { base = 16; p += 2; } }
+    for (;;p++) {
+        d = isdigit(*p) ? *p-'0' : (*p|32)>='a' && (*p|32)<='f' ? (*p|32)-'a'+10 : 99;
+        if (d>=base) break;
+        over |= __builtin_mul_overflow(v,base,&v); over |= __builtin_add_overflow(v,d,&v);
+    }
+    tk.num = over ? -1 : (int64_t)v; tk.t = T_NUM;
+    if (base!=16) {
+        const char *q = src; while (isdigit(*q)) q++;         /* 0.5 and 08.5 are decimal */
+        if (*q=='.' && isdigit(q[1])) { tk.flt = decimal(src,&p); tk.t = T_FLT; }
+    }
+    src = p;
+}
 static void next(void) {
     prevline = errline;
 again:
@@ -75,11 +256,8 @@ again:
     tk.s = src;
     errline = line;
     if (!*src) { tk.t = T_EOF; tk.n = 0; return; }
-    if (*src>='0' && *src<='9') {
-        char *e; tk.num = (int64_t)strtoull(src, &e, 0); tk.t = T_NUM;
-        if (*e=='.' && e[1]>='0' && e[1]<='9') { tk.flt = strtod(src, &e); tk.t = T_FLT; }
-        src = e;
-    } else if (*src=='"') {
+    if (isdigit(*src)) number();
+    else if (*src=='"') {
         const char *p = ++src;
         while (*p && *p!='"') { if (*p=='\n') line++; p += (*p=='\\' && p[1]) ? 2 : 1; }
         if (!*p) {
@@ -92,27 +270,28 @@ again:
     } else if (isid(*src)) {
         while (isid(*src)) src++;
         tk.n = src-tk.s; tk.t = T_ID;
-        for (size_t i=0;i<sizeof kw/sizeof *kw;i++)
-            if ((int)strlen(kw[i].word)==tk.n && !memcmp(kw[i].word,tk.s,tk.n)) tk.t = kw[i].tok;
+        int k = tk.n>1 && tk.n<8 ? keyword(tk.s,tk.n) : -1; if (k>=0) tk.t = kw[k].tok;
         return;
     } else if ((unsigned char)*src >= 0x80) {
-        for (size_t i=0;i<sizeof kw/sizeof *kw;i++) {
-            size_t n = strlen(kw[i].sym);
-            if (!strncmp(src,kw[i].sym,n)) { src+=n; tk.t=kw[i].tok; tk.n=n; return; }
-        }
+        int k = src[1] && src[2] ? keyword(src,3) : -1;
+        if (k>=0) { tk.t = kw[k].tok; tk.n = 3; src += 3; if (tk.t==T_ID) { tk.s = kw[k].word; tk.n = strlen(tk.s); } return; }
         if (!force) die("unknown symbol");
         warn("repaired: ignored an unknown symbol");
         do src++; while (((unsigned char)*src & 0xc0) == 0x80);
         goto again;
+    } else if (*src=='$' && isid(src[1])) {                   /* $name: a global variable */
+        src++; while (isid(*src)) src++;
+        tk.t = T_GLO;
     } else {
-        static const char *two[] = {"==","!=","<=",">=","&&","||","<<",">>","->"};
-        tk.t = T_OP;
-        for (int i=0;i<9;i++) if (src[0]==two[i][0]&&src[1]==two[i][1]) { src+=2; tk.n=2; return; }
+        static const char two[][3] = {"==","!=","<=",">=","&&","||","<<",">>","->"};
+        tk.t = T_OP; char c = src[1];
+        if (c=='=' || c=='&' || c=='|' || c=='<' || c=='>')
+            for (int i=0;i<9;i++) if (src[0]==two[i][0]&&c==two[i][1]) { src+=2; tk.n=2; return; }
         src++;
     }
     tk.n = src-tk.s;
 }
-static int isop(const char *o) { return tk.t==T_OP && (int)strlen(o)==tk.n && !memcmp(o,tk.s,tk.n); }
+static int isop(const char *o) { return tk.t==T_OP && o[0]==tk.s[0] && (tk.n==1 ? !o[1] : o[1]==tk.s[1]); }
 static int eat(const char *o) { if (isop(o)) { next(); return 1; } return 0; }
 static void want(const char *o) {
     if (eat(o)) return;
@@ -124,8 +303,13 @@ static void want(const char *o) {
 }
 
 /* ---------- emitter ---------- */
-static void eb(int b) { if (len >= CODE_CAP) die("program too large"); code[len++] = b; }
-static void emit(const char *bytes, int n) { if (len+n >= CODE_CAP) die("program too large"); memcpy(code+len, bytes, n); len += n; }
+static void eb(int b) { if (len >= CODE_CAP-64) die("program too large"); code[len++] = b; }
+static void emit(const char *b, int n) {
+    if (len+n >= CODE_CAP-64) die("program too large");
+    uint8_t *d = code+len; len += n;
+    if (n>=8) { for (int i=0;i+8<=n;i+=8) memcpy(d+i,b+i,8); memcpy(d+n-8,b+n-8,8); }
+    else for (int i=0;i<n;i++) d[i] = b[i];
+}
 #define E(s) emit(s, sizeof(s)-1)
 static void e32(uint32_t v) { emit((char*)&v, 4); }
 static void e64(uint64_t v) { emit((char*)&v, 8); }
@@ -137,7 +321,8 @@ static void movimm(int64_t v) {
 }
 
 /* ---------- runtime routines, emitted as machine code ---------- */
-static size_t rt_int, rt_str, rt_flt, rt_alloc, rt_ccall;
+static size_t rt_int, rt_str, rt_flt, rt_alloc, rt_ccall, rt_keep, rt_pstr, rt_istr, rt_fstr;
+static void sink(size_t to) { E("\x48\xc7\x04\x25"); e32(TAB_BASE+8*SINK); e32(CODE_BASE+to); }   /* mov qword [slot],imm32 */
 static void runtime(void) {
     /* rt_str: rsi=ptr, rdx=len -> write(1, ...) */
     rt_str = len;
@@ -154,7 +339,7 @@ static void runtime(void) {
       "\x48\x85\xc0\x75\xee"             /* test rax,rax; jnz L */
       "\x4d\x85\xc0\x79\x06\x48\xff\xce\xc6\x06\x2d" /* if neg: '-' */
       "\x48\x8d\x54\x24\x20\x48\x29\xf2");/* rdx = end - rsi */
-    patch(jmp32("\xe8",1), rt_str);
+    E("\xff\x14\x25"); e32(TAB_BASE+8*SINK);                 /* call [sink]: rt_str, or rt_keep inside str(x) */
     E("\x48\x83\xc4\x28\xc3");
     /* rt_flt: xmm0=value -> print with 6 decimals */
     rt_flt = len;
@@ -178,7 +363,7 @@ static void runtime(void) {
       "\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16\x48\x85\xc0\x75\xee"
       "\x4d\x85\xd2\x79\x06\x48\xff\xce\xc6\x06\x2d\x48\x8d\x54\x24\x40"
       "\x48\x29\xf2");
-    patch(jmp32("\xe8",1), rt_str);
+    E("\xff\x14\x25"); e32(TAB_BASE+8*SINK);
     E("\x48\x83\xc4\x48\xc3");
     /* rt_alloc: rax=bytes -> rax=zeroed memory; bump allocator over 1 MB mmaps */
     rt_alloc = len;
@@ -192,44 +377,59 @@ static void runtime(void) {
       "\x30\x48\x89\x14\x25\x08\x00\x00\x40\x48\x8d\x14\x08\x48\x89\x14"
       "\x25\x00\x00\x00\x40\xc3\xbf\x46\x00\x00\x00\xb8\x3c\x00\x00\x00"
       "\x0f\x05");
-    /* rt_ccall: call the C function in rax(rdi, rsi). C may change xmm8-xmm13 and needs an
-       aligned stack; Orbit code relies on the first and does not promise the second. */
+    /* rt_ccall: call the C function in rax(rdi, rsi, rdx) on the compiler's own stack.
+       C may change xmm8-xmm13, which Orbit code relies on. */
     rt_ccall = len;
-    E(
-      "\x55\x48\x89\xe5\x48\x83\xec\x30\x48\x83\xe4\xf0\xf2\x44\x0f\x11"
-      "\x04\x24\xf2\x44\x0f\x11\x4c\x24\x08\xf2\x44\x0f\x11\x54\x24\x10"
-      "\xf2\x44\x0f\x11\x5c\x24\x18\xf2\x44\x0f\x11\x64\x24\x20\xf2\x44"
-      "\x0f\x11\x6c\x24\x28\xff\xd0\xf2\x44\x0f\x10\x04\x24\xf2\x44\x0f"
-      "\x10\x4c\x24\x08\xf2\x44\x0f\x10\x54\x24\x10\xf2\x44\x0f\x10\x5c"
-      "\x24\x18\xf2\x44\x0f\x10\x64\x24\x20\xf2\x44\x0f\x10\x6c\x24\x28"
-      "\xc9\xc3");
+    E("\x55\x48\x89\xe5\x48\x83\xec\x30"                     /* push rbp; mov rbp,rsp; sub rsp,48 */
+      "\xf2\x44\x0f\x11\x45\xd0\xf2\x44\x0f\x11\x4d\xd8\xf2\x44\x0f\x11\x55\xe0"
+      "\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8\xbc"); e32(STACK_TOP);   /* mov esp,imm32 */
+    E("\xff\xd0"                                             /* call rax */
+      "\xf2\x44\x0f\x10\x45\xd0\xf2\x44\x0f\x10\x4d\xd8\xf2\x44\x0f\x10\x55\xe0"
+      "\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8\xc9\xc3");
+    /* rt_keep: rsi=ptr, rdx=len -> rax=new string holding a copy */
+    rt_keep = len;
+    E("\x56\x52\x48\x8d\x42\x09");                           /* push rsi; push rdx; lea rax,[rdx+9] */
+    patch(jmp32("\xe8",1), rt_alloc);
+    E("\x59\x5e\x48\x89\x08\x48\x8d\x78\x08"                /* pop rcx; pop rsi; mov [rax],rcx; lea rdi,[rax+8] */
+      "\x48\x89\xf8\xf3\xa4\xc3");                           /* mov rax,rdi; rep movsb; ret (memory is zeroed: a 0 follows) */
+    /* rt_pstr: rax=string -> print it */
+    rt_pstr = len;
+    E("\x48\x85\xc0\x74\x0c\x48\x89\xc6\x48\x8b\x50\xf8");   /* test rax,rax; jz ret; mov rsi,rax; mov rdx,[rax-8] */
+    patch(jmp32("\xe9",1), rt_str); eb(0xc3);
+    /* rt_istr, rt_fstr: number in rax / xmm0 -> string in rax, spelled the way print spells it */
+    rt_istr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_int); sink(rt_str); eb(0xc3);
+    rt_fstr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_flt); sink(rt_str); eb(0xc3);
+    tab[SINK] = CODE_BASE+rt_str;
 }
 
 /* ---------- symbols ---------- */
-static int fn_slot(const char *s, int n) {
-    uint32_t h = 2166136261u; for (int i=0;i<n;i++) h = (h^(uint8_t)s[i])*16777619u;
-    for (uint32_t i = h % (MAXFN*2);; i = (i+1) % (MAXFN*2)) {
-        if (!hmap[i]) {
-            if (nfn >= MAXFN) die("too many functions");
-            char *c = malloc(n); memcpy(c,s,n);
-            fns[nfn] = (Fn){.name=c,.nlen=n,.arity=-1,.line=errline}; hmap[i] = ++nfn; return nfn-1;
-        }
+static uint32_t hash(const char *s, int n) { uint32_t h = 2166136261u; for (int i=0;i<n;i++) h = (h^(uint8_t)s[i])*16777619u; return h % (MAXFN*2); }
+static void enter(int f) { uint32_t i = hash(fns[f].name,fns[f].nlen); while (hmap[i]) i = (i+1) % (MAXFN*2); hmap[i] = f+1; }
+static int fn_find(const char *s, int n) {                    /* functions, and global variables as "$name"; -1 if unknown */
+    for (uint32_t i=hash(s,n); hmap[i]; i=(i+1) % (MAXFN*2)) {
         Fn *f = &fns[hmap[i]-1];
-        if (f->nlen==n && !memcmp(f->name,s,n)) return hmap[i]-1;
+        if (f->nlen==n && (f->lib==lib || f->builtin) && same(f->name,s,n)) return hmap[i]-1;
     }
+    return -1;
+}
+static int fn_slot(const char *s, int n) {                    /* names point into the source, which is kept */
+    int f = fn_find(s,n); if (f>=0) return f;
+    if (nfn >= MAXFN) die("too many functions");
+    fns[nfn] = (Fn){.name=s,.nlen=n,.arity=-1,.line=errline,.lib=lib}; tab[nfn] = 0; enter(nfn); return nfn++;
 }
 typedef struct {
     struct { const char *s; int n, ty, r, zero; } v[MAXVAR];
     int n, ni, nf, nest, rty; size_t rets;
 } Scope;
 static Scope *sc;
+static void open_scope(Scope *s, int rty, int nest) { s->n = s->ni = s->nf = 0; s->rets = 0; s->rty = rty; s->nest = nest; sc = s; }
 /* Variables live in registers while there are any left: integers in rbx r12-r15, floats
    in xmm8-xmm13. Every Orbit function preserves those, and a variable's stack slot holds
    the caller's copy of its register. Later variables live in their stack slots. */
 enum { NREG = 5, NXMM = 6 };
 static const uint8_t reg[NREG] = {3,12,13,14,15};
 static int find_var(const char *s, int n) {
-    for (int i=0;i<sc->n;i++) if (sc->v[i].n==n && !memcmp(sc->v[i].s,s,n)) return i;
+    for (int i=0;i<sc->n;i++) if (sc->v[i].n==n && same(sc->v[i].s,s,n)) return i;
     return -1;
 }
 static int new_var(const char *s, int n, int ty) {
@@ -314,6 +514,11 @@ static void to_float(int x) {                                 /* xmm0 or xmm1 = 
     if (x) E("\x66\x0f\xef\xc9\xf2\x48\x0f\x2a\xc8"); else E("\x66\x0f\xef\xc0\xf2\x48\x0f\x2a\xc0");
 }
 static void coerce(int from, int to) {
+    if (from==STR || to==STR) {
+        if (from==to || (lib && from!=FLOAT)) return;         /* the library handles raw addresses */
+        if (to==STR) die("this needs a string; convert with str(x)");
+        die("this is a string, not a number");
+    }
     if (to==FLOAT && from!=FLOAT) {
         if (from>=STRUCT) die("a struct is not a number");
         to_float(0);
@@ -321,16 +526,18 @@ static void coerce(int from, int to) {
     else if (from>=STRUCT && to>=STRUCT && from!=to) die("this is a different struct type");
 }
 static int expr(void);
+static void compared(int prec, int cc);
 static void int_expr(void) { coerce(expr(), INT); }
 
 static void to_rcx(Spill s, size_t mid);
 static int find_struct(const char *s, int n) {
-    for (int i=0;i<nstruct;i++) if (structs[i].nlen==n && !memcmp(structs[i].name,s,n)) return i;
+    for (int i=0;i<nstruct;i++) if (structs[i].nlen==n && same(structs[i].name,s,n)) return i;
     return -1;
 }
 static int type_name(void) {
     int ty = INT;
     if (tk.t==K_FLOAT) ty = FLOAT;
+    else if (tk.t==K_STR) ty = STR;
     else if (tk.t==T_ID) { int k = find_struct(tk.s,tk.n); if (k<0) die("unknown type '%.*s'", tk.n, tk.s); ty = STRUCT+k; }
     else if (tk.t!=K_INT) die("expected a type");
     next(); return ty;
@@ -342,7 +549,9 @@ static int args(const int16_t *pty, int keep) {
     if (eat(")")) return 0;
     for (;;) {
         if (n==MAXARG) die("too many arguments");
-        int to = pty ? pty[n] : INT; coerce(expr(),to); n++;
+        int to = pty ? pty[n] : INT, ty = expr(); n++;
+        if (!pty && ty==STR) ty = INT;                        /* sys, peek, ...: the address of its bytes */
+        coerce(ty,to);
         int more = isop(",");
         if (more || !keep) push(to);
         if (!more) break;
@@ -353,13 +562,91 @@ static int args(const int16_t *pty, int keep) {
 }
 static void arity(int n, int need, const char *what) { if (n!=need) die("%s takes %d argument(s)", what, need); }
 
+/* ---------- strings, global variables, built-in functions ---------- */
+/* Library functions are written in Orbit (see `library` below) and compiled into a
+   program only when it uses them. The last argument is in rax, the others are pushed. */
+static void libcall(const char *name, int nargs) {
+    int was = lib; lib = 1; int f = fn_slot(name,strlen(name)); lib = was; calls++;
+    E("\xff\x14\x25"); e32(TAB_BASE + 8*f); if (nargs>1) { E("\x48\x81\xc4"); e32(8*(nargs-1)); }
+}
+static int hex(char c) { return isdigit(c) ? c-'0' : (c|32)>='a' && (c|32)<='f' ? (c|32)-'a'+10 : -1; }
+static int64_t literal(void) {                                /* store the string token; returns its address */
+    if (nlit+tk.n+32 >= LIT_CAP) die("program too large");
+    char *at = (char*)LIT_BASE+nlit+8, *d = at;
+    for (int i=0;i<tk.n;i++) {
+        char c = tk.s[i];
+        if (c=='\\' && i+1<tk.n) {
+            c = tk.s[++i];
+            if (c=='x' && i+2<tk.n && hex(tk.s[i+1])>=0 && hex(tk.s[i+2])>=0) { c = hex(tk.s[i+1])<<4 | hex(tk.s[i+2]); i += 2; }
+            else c = c=='n' ? '\n' : c=='t' ? '\t' : c;
+        }
+        *d++ = c;
+    }
+    int64_t n = d-at; memcpy(at-8,&n,8); *d = 0;
+    nlit = (nlit+8+n+1+7) & ~7UL; next(); return (int64_t)at;
+}
+/* left is waiting on the stack, right is in rax: "+" joins two strings, comparisons compare their bytes */
+static int str_op(const char *op, int prec, int cc, int l, int r) {
+    if (lib && (l!=STR || r!=STR)) die("internal: use addr()");
+    if (l!=STR || r!=STR) die("'%s' needs a string on both sides; convert with str(x)", op);
+    if (prec!=6 && prec!=7 && *op!='+') die("'%s' needs numbers, not strings", op);
+    waiting[0]--; libcall(*op=='+' ? "cat" : "cmp", 2);
+    if (*op=='+') return STR;
+    E("\x48\x85\xc0\x0f"); eb(cc); E("\xc0\x0f\xb6\xc0"); compared(prec,cc);   /* test rax,rax; setcc al; movzx eax,al */
+    return INT;
+}
+static int to_str(void) {                                     /* str(x), or str(address, bytes) */
+    next(); want("("); int ty = expr();
+    calls++;
+    if (eat(",")) { if (ty==FLOAT) die("an address needs an integer"); eb(0x50); int_expr(); E("\x48\x89\xc2\x5e"); patch(jmp32("\xe8",1), rt_keep); }
+    else if (ty!=STR) patch(jmp32("\xe8",1), ty==FLOAT ? rt_fstr : rt_istr);
+    want(")"); return STR;
+}
+/* A global variable is a slot in the call table that holds a value instead of a code
+   address. Its type is fixed by "$x: type" or by its first assignment; until then it is 0. */
+static int global(int ty) {                                   /* the token is $name; ty<0: an integer unless known */
+    int f = fn_slot(tk.s,tk.n); Fn *F = &fns[f];
+    if (!F->defined) { F->defined = GLOBAL; F->rty = ty<0 ? INT : ty; F->line = errline; }
+    return f;
+}
+static int global_value(void) {
+    int f = global(-1); next();
+    E("\x48\x8b\x04\x25"); e32(TAB_BASE + 8*f); from_bits(fns[f].rty); return fns[f].rty;
+}
+static const char *type_text(int ty) { return ty==INT ? "integers" : ty==FLOAT ? "floats" : ty==STR ? "strings" : "structs"; }
+static int global_set(void) {                                 /* $x: type, $x = value, $x: type = value; 0 if it is neither */
+    const char *name = tk.s, *p = src; int nl = tk.n;
+    while (*p==' ' || *p=='\t') p++;
+    if (*p!=':' && (*p!='=' || p[1]=='=')) return 0;
+    if (*p==':') {
+        Token t = tk; next(); next(); int ty = type_name(); Token after = tk;
+        tk = t; int f = global(ty); tk = after;
+        if (fns[f].rty!=ty) die("'%.*s' holds %s since line %d; declare it before it is used", nl, name, type_text(fns[f].rty), fns[f].line);
+        if (!eat("=")) return 1;
+    } else { next(); next(); }
+    int ty = expr(), f = fn_find(name,nl);
+    if (f<0) { Token t = tk; tk.s = name; tk.n = nl; f = global(ty); tk = t; }
+    int to = fns[f].rty;
+    if (ty!=to && (ty==STR || to==STR || (ty==FLOAT && to==INT)))
+        die("'%.*s' holds %s since line %d; declare it first: %.*s: %s", nl, name, type_text(to), fns[f].line, nl, name, ty==STR ? "str" : "float");
+    coerce(ty,to); to_bits(to); E("\x48\x89\x04\x25"); e32(TAB_BASE + 8*f); return 1;
+}
+static int builtin(int f);
+static int rewrite(void);
+static void hook(void *fn);
+static void refused(void);
+
 static int atom(void) {
     int t = tk.t;
     if (t==T_NUM) { constant(tk.num); next(); return INT; }
     if (t==T_FLT) { int64_t b; memcpy(&b,&tk.flt,8); fc.at = len; movimm(b); from_bits(FLOAT); fc.end = len; fc.bits = b; next(); return FLOAT; }
     if (eat("(")) { int ty = expr(); want(")"); return ty; }
     if (t==K_FLOAT) { next(); want("("); int ty = expr(); want(")"); coerce(ty,FLOAT); return FLOAT; }
-    if (t==K_INT)   { next(); want("("); int ty = expr(); want(")"); if (ty==FLOAT) E("\xf2\x48\x0f\x2c\xc0"); return INT; }
+    if (t==K_INT)   { next(); want("("); int ty = expr(); want(")"); if (ty==FLOAT) E("\xf2\x48\x0f\x2c\xc0"); if (ty==STR) libcall("num",1); return INT; }
+    if (t==T_STR) { constant(literal()); return STR; }
+    if (t==K_STR) return to_str();
+    if (t==T_GLO) return global_value();
+    if (t==K_REWRITE) return rewrite();
     if (t==K_PEEK8) { next(); arity(args(0,1),1,"peek8"); E("\x48\x0f\xb6\x00"); return INT; }
     if (t==K_PEEK)  { next(); arity(args(0,1),1,"peek");  E("\x48\x8b\x00"); return INT; }
     if (t==K_POKE8) { next(); arity(args(0,1),2,"poke8"); E("\x59\x88\x01"); return INT; }
@@ -392,7 +679,8 @@ static int atom(void) {
             for (int i=c-1;i>=0;i--) { E("\x59\x48\x89\x88"); e32(8*i); }   /* pop rcx; mov [rax+8i],rcx */
             return STRUCT+k;
         }
-        int f = fn_slot(s,n), c = args(fns[f].pty,1); calls++;
+        int f = fn_slot(s,n); if (fns[f].builtin) return builtin(f);
+        int c = args(fns[f].pty,1); calls++;
         if (fns[f].arity<0) fns[f].arity = c;
         else if (fns[f].arity!=c) die("'%.*s' takes %d argument(s)", n, s, fns[f].arity);
         E("\xff\x14\x25"); e32(TAB_BASE + 8*f);               /* call [slot] */
@@ -402,6 +690,7 @@ static int atom(void) {
     die("expected a value");
 }
 static int primary(void) {
+    room();
     if (eat("-")) {
         size_t at = len; int ty = primary();
         if (ty>=STRUCT) die("a struct is not a number");
@@ -416,14 +705,16 @@ static int primary(void) {
         if (eat(".")) {
             if (ty<STRUCT) die("'.' needs a struct value");
             Struct *S = &structs[ty-STRUCT]; int i;
-            for (i=0;i<S->n;i++) if (S->f[i].n==tk.n && !memcmp(S->f[i].s,tk.s,tk.n)) break;
+            for (i=0;i<S->n;i++) if (S->f[i].n==tk.n && same(S->f[i].s,tk.s,tk.n)) break;
             if (i==S->n) die("'%.*s' has no field '%.*s'", S->nlen, S->name, tk.n, tk.s);
             ty = S->f[i].ty; next();
             lm.at = len; if (ty==FLOAT) E("\xf2\x0f\x10\x80"); else E("\x48\x8b\x80"); e32(8*i);
             lm.end = len; lm.elem = 0; lm.d = 8*i; lm.ty = ty;
         } else if (isop("[") && errline==prevline) {          /* a[i]: 8-byte integer element */
-            coerce(ty,INT); next();
+            int bytes = ty==STR; if (!bytes) coerce(ty,INT);
+            next();
             Spill s = spill(INT); size_t mid = len; int_expr(); want("]"); to_rcx(s,mid);
+            if (bytes) { E("\x0f\xb6\x04\x08"); ty = INT; continue; }   /* movzx eax,byte [rax+rcx] */
             lm.at = len; E("\x48\x8b\x04\xc8"); lm.end = len; lm.elem = 1; lm.ty = ty = INT;
         } else return ty;
     }
@@ -524,6 +815,7 @@ static int climb(int min) {
         }
         int lconst = ty==INT && lc.at==begin && lc.end==len; int64_t a = lc.val;
         Spill s = spill(ty); size_t mid = len; int rt = climb(bin[i].prec+1);
+        if (ty==STR || rt==STR) { ty = str_op(bin[i].op, bin[i].prec, (uint8_t)bin[i].code[4], ty, rt); continue; }
         if (ty==FLOAT || rt==FLOAT) {
             if (!bin[i].fn) die("'%s' needs integers", bin[i].op);
             if (ty>=STRUCT || rt>=STRUCT) die("a struct is not a number");
@@ -563,40 +855,28 @@ static int expr(void) { return climb(1); }
 /* ---------- statements ---------- */
 static void statement(void);
 static void guarded(int top);
+static const char *blockend;                                  /* just behind the last '}' */
 static void block(void) {
     want("{"); sc->nest++;
-    while (!eat("}")) {
+    while (!isop("}")) {
         if (tk.t==T_EOF) { if (!force) die("missing '}'"); warn("repaired: added '}' at the end of the file"); break; }
         guarded(0);
     }
-    sc->nest--;
+    blockend = src; sc->nest--; eat("}");
 }
-static void rewrite_hook(const char *p, long n);
 
-static void string_lit(void) {
-    size_t over = jmp32("\xe9",1), at = len;
-    for (int i=0;i<tk.n;i++) {
-        char c = tk.s[i];
-        if (c=='\\' && i+1<tk.n) { c = tk.s[++i]; c = c=='n' ? '\n' : c=='t' ? '\t' : c; }
-        eb(c);
-    }
-    size_t n = len-at; patch(over,len);
-    E("\x48\xbe"); e64(CODE_BASE+at); eb(0xba); e32(n);       /* rsi=ptr, edx=len */
-    next();
-}
 static void charout(char c) {
     size_t over = jmp32("\xe9",1), at = len; eb(c); patch(over,len);
     E("\x48\xbe"); e64(CODE_BASE+at); E("\xba\x01\0\0\0");
     patch(jmp32("\xe8",1), rt_str);
 }
 static void statement(void) {
-    int t = tk.t;
+    int t = tk.t; room();
     if (t==K_PRINT) {
         next();
         for (int first=1;;first=0) {
             if (!first) charout(' ');
-            if (tk.t==T_STR) { string_lit(); patch(jmp32("\xe8",1), rt_str); }
-            else { int ty = expr(); patch(jmp32("\xe8",1), ty==FLOAT ? rt_flt : rt_int); }
+            int ty = expr(); patch(jmp32("\xe8",1), ty==FLOAT ? rt_flt : ty==STR ? rt_pstr : rt_int);
             if (!eat(",")) break;
         }
         charout('\n');
@@ -616,13 +896,9 @@ static void statement(void) {
         next(); if (sc->rty<0) die("ret outside a function");
         coerce(expr(), sc->rty);
         size_t j = jmp32("\xe9",1); uint32_t prev = sc->rets; memcpy(code+j,&prev,4); sc->rets = j;   /* chained, patched in finish() */
-    } else if (t==K_REWRITE) {
-        next();
-        if (aot) die("rewrite needs the live compiler; use 'orbit run'");
-        if (tk.t!=T_STR) die("rewrite needs a string of Orbit source");
-        string_lit();                                         /* rsi=ptr, edx=len */
-        E("\x48\x89\xf7\x89\xd6\x48\xb8"); e64((uint64_t)(uintptr_t)rewrite_hook);   /* rdi=ptr, esi=len */
-        patch(jmp32("\xe8",1), rt_ccall);
+    } else if (t==K_REWRITE) {                                /* nobody looks at the answer: complain if it is refused */
+        rewrite(); E("\x48\x85\xc0"); size_t ok = jmp32("\x0f\x84",2); hook(refused); label(ok);
+    } else if (t==T_GLO && global_set()) {
     } else {
         if (t==T_ID) {                                        /* name = value */
             const char *save = src, *s = tk.s; Token first = tk; int n = tk.n, sl = line, el = errline, pl = prevline;
@@ -692,47 +968,85 @@ static void warn_code(const char *what, int ln) {              /* print to stder
     size_t over = jmp32("\xe9",1), at = len; emit(m,n); patch(over,len);
     E("\x48\xbe"); e64(CODE_BASE+at); eb(0xba); e32(n); E("\xbf\x02\0\0\0\xb8\x01\0\0\0\x0f\x05");
 }
-static void structure(void) {
-    next(); if (tk.t!=T_ID) die("expected a struct name");
-    if (find_struct(tk.s,tk.n)>=0) die("struct '%.*s' already exists", tk.n, tk.s);
-    if (nstruct==MAXSTRUCT) die("too many structs");
-    int k = nstruct; Struct *S = &structs[k]; *S = (Struct){.name=strndup(tk.s,tk.n), .nlen=tk.n}; next();
-    want("{"); nstruct++;                                     /* visible to its own fields */
-    while (!eat("}")) {
-        if (tk.t!=T_ID || S->n==MAXFIELD) { nstruct = k; die("bad field in struct"); }
-        S->f[S->n].s = strndup(tk.s,tk.n); S->f[S->n].n = tk.n; next();
-        S->f[S->n++].ty = eat(":") ? type_name() : INT;
+
+/* ---------- units ---------- */
+/* A unit is one piece of source: a file, or the text given to `rewrite`. It compiles
+   completely or changes nothing: what it adds is cut off again at the marks taken when it
+   began, and every function it replaces is noted here first. */
+typedef struct { int f; uint64_t at; Fn old; } Undo;
+static Undo *const undo = (Undo*)UNDO_BASE; static int nundo;
+static struct { size_t len, nlit; int nfn, nstruct; } base; static int first;   /* first: this unit is the program itself */
+_Static_assert(MAXFN*sizeof(Undo) <= TEXT_BASE-UNDO_BASE, "tables overlap");
+static void rollback(void) {
+    while (nundo) { Undo *u = &undo[--nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
+    while (nfn > base.nfn) {                                  /* newest first, so the other names stay reachable */
+        nfn--; uint32_t i = hash(fns[nfn].name,fns[nfn].nlen); while (hmap[i]!=nfn+1) i = (i+1) % (MAXFN*2);
+        hmap[i] = 0;
+    }
+    len = base.len; nlit = base.nlit; nstruct = base.nstruct;
+}
+
+static void structure(void) {                                 /* struct Name { a, b: type } */
+    const char *text = tk.s; next(); if (tk.t!=T_ID) die("expected a struct name");
+    const char *name = tk.s; int nl = tk.n, k = find_struct(name,nl), known = k>=0 && structs[k].done; next();
+    if (k<0) {                                                /* visible to its own fields */
+        if (nstruct==MAXSTRUCT) die("too many structs");
+        k = nstruct++; structs[k] = (Struct){.name=name,.nlen=nl};
+    }
+    Struct S = {.name=name,.text=text,.nlen=nl,.done=1}; want("{");
+    while (!isop("}")) {
+        if (tk.t!=T_ID || S.n==MAXFIELD) die("bad field in struct");
+        S.f[S.n].s = tk.s; S.f[S.n].n = tk.n; next();
+        S.f[S.n++].ty = eat(":") ? type_name() : INT;
         eat(",");
     }
-    if (S->n>MAXARG) { nstruct = k; die("too many fields"); }
+    S.tlen = src-text; next(); if (S.n>MAXARG) die("too many fields");
+    if (!known) { structs[k] = S; return; }
+    int eq = S.n==structs[k].n;                               /* saying the same again is fine */
+    for (int i=0;eq && i<S.n;i++) eq = S.f[i].ty==structs[k].f[i].ty && S.f[i].n==structs[k].f[i].n && same(S.f[i].s,structs[k].f[i].s,S.f[i].n);
+    if (!eq) die("struct '%.*s' already exists with other fields", nl, name);
 }
-static void function(void) {
-    next(); if (tk.t!=T_ID) die("expected function name");
-    const char *name = tk.s; int nl = tk.n, n = 0, rty = INT; next();
-    const char *p[MAXARG]; int pn[MAXARG]; int16_t pt[MAXARG] = {0};
+typedef struct { const char *s[MAXARG]; int n[MAXARG], count, rty; int16_t ty[MAXARG]; } Params;
+static void signature(Params *p) {                            /* (a, b: type) -> type */
+    p->count = 0; p->rty = INT; for (int i=0;i<MAXARG;i++) p->ty[i] = INT;
     want("(");
     if (!eat(")")) {
         do {
-            if (tk.t!=T_ID || n==MAXARG) die("bad parameter");
-            for (int i=0;i<n;i++) if (pn[i]==tk.n && !memcmp(p[i],tk.s,tk.n)) die("parameter '%.*s' is repeated", tk.n, tk.s);
-            p[n]=tk.s; pn[n]=tk.n; next();
-            if (eat(":")) pt[n] = type_name();
-            n++;
+            if (tk.t!=T_ID || p->count==MAXARG) die("bad parameter");
+            for (int i=0;i<p->count;i++) if (p->n[i]==tk.n && same(p->s[i],tk.s,tk.n)) die("parameter '%.*s' is repeated", tk.n, tk.s);
+            p->s[p->count] = tk.s; p->n[p->count] = tk.n; next();
+            if (eat(":")) p->ty[p->count] = type_name();
+            p->count++;
         } while (eat(","));
         want(")");
     }
-    if (eat("->")) rty = type_name();
+    if (eat("->")) p->rty = type_name();
+}
+static int same_types(const Fn *F, const Params *p) {
+    if (F->rty!=p->rty) return 0;
+    for (int i=0;i<MAXARG;i++) if (F->pty[i]!=p->ty[i]) return 0;
+    return 1;
+}
+static void function(void) {
+    const char *text = tk.s; int fixed = tk.t==K_FIXED;
+    if (fixed) { next(); if (tk.t!=K_FN) die("expected fn after fixed"); }
+    next(); if (tk.t!=T_ID) die("expected function name");
+    const char *name = tk.s; int nl = tk.n, at = errline; next();
+    Params p; signature(&p);
     int f = fn_slot(name,nl); Fn *F = &fns[f];
-    if (F->arity>=0 && F->arity!=n) die("'%.*s' has a different argument count elsewhere", nl, name);
-    if (F->arity>=0 && (F->rty!=rty || memcmp(F->pty,pt,sizeof pt)))
+    if (F->builtin) die("'%.*s' is built in", nl, name);
+    if (F->defined && F->fixed) die("'%.*s' is fixed and cannot be replaced", nl, name);
+    if (F->arity>=0 && F->arity!=p.count) die("'%.*s' has a different argument count elsewhere", nl, name);
+    if (F->arity>=0 && !same_types(F,&p))
         die(F->defined ? "'%.*s' was defined with other types" : "'%.*s' uses types, so define it before calling it", nl, name);
-    F->arity = n; F->rty = rty; memcpy(F->pty,pt,sizeof pt);
-    Scope *outer = sc, *s = calloc(1,sizeof *s); sc = s; s->rty = rty; s->nest = -1;   /* block() makes it 0 */
-    size_t entry = len, fr = prologue();
-    for (int i=0;i<n;i++) new_var(p[i],pn[i],pt[i]);
-    if (n) { if (pt[n-1]==FLOAT) fstore(n-1); else store(n-1); }     /* the last one arrives in rax or xmm0 */
+    if (f<base.nfn) undo[nundo++] = (Undo){f,tab[f],*F};      /* older than this unit: be ready to put it back */
+    F->arity = p.count; F->rty = p.rty; memcpy(F->pty,p.ty,sizeof p.ty);
+    Scope s, *outer = sc; open_scope(&s,p.rty,-1);            /* block() makes the nesting 0 */
+    size_t entry = len, fr = prologue(); int n = p.count;
+    for (int i=0;i<n;i++) new_var(p.s[i],p.n[i],p.ty[i]);
+    if (n) { if (p.ty[n-1]==FLOAT) fstore(n-1); else store(n-1); }   /* the last one arrives in rax or xmm0 */
     for (int i=0;i<n-1;i++) {                                 /* the others were pushed */
-        int r = R(i), f = r>=0 && pt[i]==FLOAT;
+        int r = R(i), f = r>=0 && p.ty[i]==FLOAT;
         if (f) { E("\xf2\x44\x0f\x10"); eb(0x85|(r&7)<<3); }
         else op3(0x48|(r<0 ? 0 : (r>>3)<<2), 0x8b, 0x85|(r<0 ? 0 : (r&7)<<3));
         e32(16 + 8*(n-2-i));
@@ -740,118 +1054,548 @@ static void function(void) {
     }
     block();
     E("\x31\xc0\x66\x0f\xef\xc0");                            /* fall off the end: 0 */
-    finish(fr);
-    F->defined = 1; tab[f] = CODE_BASE + entry;               /* live swap */
-    free(s); sc = outer;
+    finish(fr); sc = outer;
+    F->text = text; F->tlen = blockend-text; F->line = at; F->fixed = fixed;
+    if (first && !lib) { F->home = text-(char*)TEXT_BASE; F->hlen = F->tlen; }
+    F->defined = 1; tab[f] = CODE_BASE + entry;               /* nothing runs while a unit compiles, and rollback() can undo it */
+}
+
+/* The top-level code of a unit starts at its first statement; later definitions are jumped over. */
+static size_t top_at, top_frame;
+static void start_top(void) { if (!top_at) { top_at = len; top_frame = prologue(); } }
+static void item(int top) {
+    if (tk.t==K_FN || tk.t==K_FIXED || tk.t==K_STRUCT) {
+        if (!top) die("definitions go at the top level");
+        if (tk.t==K_STRUCT) structure();
+        else { size_t over = top_at ? jmp32("\xe9",1) : 0; function(); if (over) patch(over,len); }
+    } else { if (top) start_top(); statement(); }
 }
 /* one statement or definition; with --force a broken one is reported and skipped */
 static void guarded(int top) {
-    jmp_buf here, *outer = recover; Scope *scope = sc;
-    const char *s0 = src; Token t0 = tk; size_t len0 = len, rets0 = sc->rets;
+    if (!force) { item(top); return; }
+    void *here[5], **outer = recover; Scope *scope = sc;
+    const char *s0 = src; Token t0 = tk; size_t len0 = len, rets0 = sc->rets, top0 = top_at;
     int line0 = line, err0 = errline, prev0 = prevline;
     int vars0 = sc->n, ni0 = sc->ni, nf0 = sc->nf, nest0 = sc->nest;
-    recover = &here;
-    if (!setjmp(here)) {
-        if (tk.t==K_FN || tk.t==K_STRUCT) {
-            if (!top) die("definitions go at the top level");
-            if (tk.t==K_STRUCT) structure();
-            else { size_t over = jmp32("\xe9",1); function(); patch(over,len); }
-        } else statement();
-        recover = outer; return;
-    }
+    recover = here;
+    if (!__builtin_setjmp(here)) { item(top); recover = outer; return; }
+    show();
     recover = outer; sc = scope; sc->n = vars0; sc->ni = ni0; sc->nf = nf0; sc->nest = nest0; sc->rets = rets0;
-    waiting[0] = waiting[1] = 0; rewind_to(len0);
+    waiting[0] = waiting[1] = 0; rewind_to(len0); top_at = top0;
     src = s0; tk = t0; line = line0; errline = err0; prevline = prev0;
-    int depth = 0, quiet = problems;
+    int depth = 0, was = problems;
     do {                                                      /* skip the line and any block it opens */
         if (isop("{")) depth++;
         if (isop("}")) { if (!depth && !top) break; if (depth) depth--; }
         next();
     } while (tk.t!=T_EOF && (errline==err0 || depth>0));
-    problems = quiet;
+    problems = was;
+    if (top) start_top();
     warn_code("skipped a broken statement", err0);
 }
 
-/* compile one unit of source; returns offset of its top-level code */
+/* The library: Orbit source for what strings need. A function is compiled into a program
+   when the program first uses it. In here strings and addresses mix freely. */
+static const char library[] =
+"fn cat(a: str, b: str) -> str {\n"
+"  n = len(a) m = len(b) p = alloc(n + m + 9) + 8\n"
+"  poke(p - 8, n + m)\n"
+"  copy(p, a, n) copy(p + n, b, m)\n"
+"  ret p\n"
+"}\n"
+"fn copy(to, from, n) {\n"
+"  i = 0\n"
+"  while i + 8 <= n { poke(to + i, peek(from + i)) i = i + 8 }\n"
+"  while i < n { poke8(to + i, peek8(from + i)) i = i + 1 }\n"
+"}\n"
+"fn cmp(a: str, b: str) {\n"
+"  n = len(a) m = len(b) k = n i = 0\n"
+"  if m < k { k = m }\n"
+"  while i < k && a[i] == b[i] { i = i + 1 }\n"
+"  if i < k { ret a[i] - b[i] }\n"
+"  ret n - m\n"
+"}\n"
+"fn slice(s: str, from, to) -> str {\n"
+"  if to > len(s) { to = len(s) }\n"
+"  if from < 0 { from = 0 }\n"
+"  if from >= to { ret \"\" }\n"
+"  ret str(addr(s) + from, to - from)\n"
+"}\n"
+"fn search(s: str, t: str, from) {\n"
+"  if from < 0 { from = 0 }\n"
+"  m = len(t) last = len(s) - m\n"
+"  while from <= last {\n"
+"    i = 0\n"
+"    while i < m && s[from + i] == t[i] { i = i + 1 }\n"
+"    if i == m { ret from }\n"
+"    from = from + 1\n"
+"  }\n"
+"  ret -1\n"
+"}\n"
+"fn num(s: str) {\n"
+"  i = 0 n = 0 end = len(s)\n"
+"  while i < end && (s[i] == 32 || s[i] == 10 || s[i] == 9) { i = i + 1 }\n"
+"  minus = i < end && s[i] == 45\n"
+"  if minus { i = i + 1 }\n"
+"  while i < end && s[i] >= 48 && s[i] <= 57 { n = n * 10 + s[i] - 48 i = i + 1 }\n"
+"  if minus { ret -n }\n"
+"  ret n\n"
+"}\n";
+static void library_fn(int f) {
+    const char *name = fns[f].name, *p = library; int nl = fns[f].nlen;
+    while (!(same(p,"fn ",3) && same(p+3,name,nl) && p[3+nl]=='(')) { while (*p && *p++!='\n'); if (!*p) die("internal: no library function '%.*s'", nl, name); }
+    lib = 1; src = p; line = 1; next(); function(); lib = 0;
+}
+
+/* Compile a unit; returns where its top-level code starts, 0 if it has none. */
 static size_t unit(const char *text) {
-    const char *os = src; int ol = line; Scope *outer = sc;
-    Scope *top = calloc(1,sizeof *top); top->rty = -1;
-    src = text; line = 1; next();
-    /* top-level statements are chained: each run jumps over function bodies */
-    sc = top;
-    size_t entry = len, fr = prologue();
-    while (tk.t!=T_EOF) {
-        guarded(1);
-    }
-    finish(fr);
-    for (int i=2;i<nfn;i++) if (!fns[i].defined) {
-        errline = fns[i].line; recover = NULL;
+    Scope top; open_scope(&top,-1,0); top_at = 0;
+    src = text; line = errline = 1; next();
+    while (tk.t!=T_EOF) guarded(1);
+    if (top_at) finish(top_frame);
+    for (int i=base.nfn;i<nfn;i++) if (!fns[i].defined) {     /* a library function may add more of them */
+        if (fns[i].lib) { library_fn(i); continue; }
+        errline = fns[i].line;
         if (!force) die("function '%.*s' is never defined", fns[i].nlen, fns[i].name);
         warn("repaired: '%.*s' is never defined, calls to it return 0", fns[i].nlen, fns[i].name);
-        tab[i] = CODE_BASE + len; fns[i].defined = 1;
+        tab[i] = CODE_BASE + len; fns[i].defined = 1; fns[i].text = ""; fns[i].tlen = 0;
         warn_code("called a missing function", fns[i].line);
         E("\x31\xc0\x66\x0f\xef\xc0\xc3");
     }
-    free(top); sc = outer; src = os; line = ol;
-    return entry;
+    sc = NULL; return top_at;
 }
-static void rewrite_hook(const char *p, long n) {
-    char *t = strndup(p,n);
-    size_t at = unit(t);
-    ((void(*)(void))(CODE_BASE+at))();
-    free(t);
+/* Skip to behind the '}' that belongs to the '{' in the current token. */
+static void skip_block(void) {
+    for (int depth=1;*src && depth;src++) {
+        if (*src=='\n') line++;
+        else if (*src=='{') depth++;
+        else if (*src=='}') depth--;
+        else if (*src=='#') { while (src[1] && src[1]!='\n') src++; }
+        else if (*src=='"') {
+            for (src++;*src && *src!='"';src++) { if (*src=='\n') line++; else if (*src=='\\' && src[1]) src++; }
+            if (!*src) return;
+        }
+    }
+}
+/* Definitions may come in any order. Compiling in order works for most units and costs
+   nothing extra, so only when that fails is this run first: it learns the name of every
+   struct, then their fields, then every signature and "$x: type". Mistakes are left for
+   the real pass to report. */
+static void learn(int pass) {
+    if (tk.t==K_STRUCT && pass==1) structure();
+    else if (tk.t==K_STRUCT && pass==0) {
+        next(); if (tk.t==T_ID && find_struct(tk.s,tk.n)<0 && nstruct<MAXSTRUCT) structs[nstruct++] = (Struct){.name=tk.s,.nlen=tk.n};
+    } else if (tk.t==K_FN && pass==2) {
+        next(); const char *name = tk.s; int nl = tk.n; if (tk.t!=T_ID) return;
+        next(); Params p; signature(&p); Fn *F = &fns[fn_slot(name,nl)];
+        if (F->arity<0 && !F->defined) { F->arity = p.count; F->rty = p.rty; memcpy(F->pty,p.ty,sizeof p.ty); }
+    } else if (tk.t==T_GLO && pass==2) {
+        Token name = tk; next(); if (!isop(":")) return;
+        next(); int ty = type_name(); tk = name; global(ty);
+    }
+}
+static void hoist(const char *text) {
+    int was = quiet; quiet = 1; void **outer = recover;
+    for (int pass=0;pass<3;pass++) {
+        src = text; line = errline = 1; next();
+        while (tk.t!=T_EOF) {
+            void *here[5]; const char *s = src; int l = line, el = errline; Token t = tk;
+            recover = here; if (!__builtin_setjmp(here)) learn(pass);
+            recover = outer; src = s; line = l; errline = el; tk = t;
+            if (isop("{")) skip_block();
+            next();
+        }
+    }
+    quiet = was;
+}
+/* 0 and the start of the top-level code; or an error code, with everything as it was before */
+static int attempt(const char *text, int first_hoist, size_t *entry) {
+    void *here[5]; recover = here;
+    base.len = len; base.nlit = nlit; base.nfn = nfn; base.nstruct = nstruct; nundo = 0; waiting[0] = waiting[1] = 0;
+    if (!__builtin_setjmp(here)) { if (first_hoist) hoist(text); *entry = unit(text); recover = NULL; nundo = 0; return 0; }
+    recover = NULL; lib = 0; sc = NULL; quiet = 0; rollback(); return errcode;
+}
+static int compile(const char *text, size_t *entry) {
+    int e = attempt(text,force,entry);
+    return e && !force ? attempt(text,1,entry) : e;
+}
+
+/* ---------- memory and files ---------- */
+enum { R_CODE, R_TAB, R_LIT, R_FNS, R_STRUCT, R_TEXT, R_HASH, R_UNDO, R_STACK, NREGION, STORED = R_HASH };
+static const struct { uint64_t at; size_t cap; int prot, elf; } region[NREGION] = {   /* prot: 1 read, 2 write, 4 execute; elf: 4 r, 2 w, 1 x */
+    {CODE_BASE, CODE_CAP, 7, 5}, {TAB_BASE, MAXFN*8UL, 3, 6}, {LIT_BASE, LIT_CAP, 3, 4},
+    {FNS_BASE, MAXFN*sizeof(Fn), 3, 6}, {STR_BASE, MAXSTRUCT*sizeof(Struct), 3, 6}, {TEXT_BASE, TEXT_CAP, 3, 6},
+    {HASH_BASE, MAXFN*2*sizeof(int), 3, 0}, {UNDO_BASE, MAXFN*sizeof(Undo), 3, 0}, {STACK_TOP-STACK_CAP, STACK_CAP, 3, 0},
+};
+static size_t used(int r) {
+    switch (r) {
+    case R_CODE: return len;           case R_TAB: return 8UL*nfn;                    case R_LIT: return nlit;
+    case R_FNS: return nfn*sizeof(Fn); case R_STRUCT: return nstruct*sizeof(Struct);  case R_TEXT: return ntext;
+    }
+    return 0;
+}
+#define PAGE(n) (((n)+0xfff) & ~0xfffUL)
+enum { FIXED = 0x10, NOREPLACE = 0x100000 };
+static int map(int r, size_t from, int how) {                 /* zeroed, private, and only paid for when touched */
+    uint64_t at = region[r].at+from; size_t n = region[r].cap-from;
+    return !n || sys(SYS_mmap, at, n, region[r].prot, 0x4022|how, -1, 0) == (long)at;
+}
+static const char *errtext(long e) {
+    static char other[32];
+    switch (-e) {
+    case 1: return "Operation not permitted";   case 2: return "No such file or directory"; case 13: return "Permission denied";
+    case 17: return "File exists";              case 20: return "Not a directory";          case 21: return "Is a directory";
+    case 26: return "Text file busy";           case 27: return "File too large";           case 28: return "No space left on device";
+    case 30: return "Read-only file system";    case 40: return "Too many levels of symbolic links";
+    }
+    snprintf(other,sizeof other,"error %d",(int)-e); return other;
+}
+static long put(int fd, const void *p, size_t n) {            /* all of it; 0 or a negative error number */
+    while (n) { long w = S3(SYS_write,fd,p,n); if (w==-4) continue; if (w<=0) return w ? w : -28; p = (const char*)p+w; n -= w; }
+    return 0;
 }
 
 /* ---------- ELF writer ---------- */
+extern char __ehdr_start[], __bss_start[], _end[];            /* the compiler itself, as the linker laid it out */
 typedef struct { uint32_t type, flags; uint64_t off, vaddr, paddr, filesz, memsz, align; } Ph;
-static void write_elf(const char *path, size_t start) {
-    uint8_t h[0x1000] = {0x7f,'E','L','F',2,1,1};
-    uint16_t two=2, mach=62, ehsz=64, phsz=56, phn=2; uint32_t one=1; uint64_t entry=CODE_BASE+start, phoff=64;
+static void asleep(void);
+/* Code, call table and constants. A program that rewrites itself also gets the compiler,
+   its tables and its own source, each at the address it has right now. */
+static long write_elf(int fd, size_t start) {
+    uint8_t *h = code; uint16_t two=2, mach=62, ehsz=64, phsz=56, phn=0; uint32_t one=1; uint64_t entry=CODE_BASE+start, phoff=64;
+    Ph ph[16]; size_t off = 0; long e;
+    #define SEGMENT(fl,at,n) (ph[phn++] = (Ph){1,(fl),0,(at),(at),(n),(n),0x1000})
+    for (int r=0;r<(carries ? STORED : R_LIT+1);r++) if (used(r)) SEGMENT(region[r].elf,region[r].at,used(r));
+    if (carries) {
+        asleep();
+        const Ph *me = (const Ph*)(__ehdr_start + *(uint64_t*)(__ehdr_start+32)); int n = *(uint16_t*)(__ehdr_start+56);
+        for (int i=0;i<n;i++) if (me[i].type==1) { uint64_t from = me[i].vaddr & ~0xfffUL; SEGMENT(me[i].flags,from,me[i].vaddr+me[i].memsz-from); }
+    }
+    for (int i=0;i<phn;i++) { ph[i].off = off; off += PAGE(ph[i].filesz); }
+    _Static_assert(64+sizeof ph <= HEADER, "header too small");
+    memset(h,0,HEADER); memcpy(h,"\x7f" "ELF\2\1\1",8);
     memcpy(h+16,&two,2); memcpy(h+18,&mach,2); memcpy(h+20,&one,4); memcpy(h+24,&entry,8);
-    memcpy(h+32,&phoff,8); memcpy(h+52,&ehsz,2); memcpy(h+54,&phsz,2); memcpy(h+56,&phn,2);
-    size_t clen = (len+0xfff)&~0xfffUL, tlen = 8*nfn;
-    Ph ph[2] = {
-        {1,5,0x1000,CODE_BASE,CODE_BASE,len,len,0x1000},
-        {1,6,0x1000+clen,TAB_BASE,TAB_BASE,tlen,tlen,0x1000},
-    };
-    memcpy(h+64,ph,sizeof ph);
-    FILE *f = fopen(path,"wb"); if (!f) { perror(path); exit(1); }
-    fwrite(h,1,sizeof h,f); fwrite(code,1,len,f);
-    fseek(f,0x1000+clen,SEEK_SET); fwrite(tab,1,tlen,f);
-    if (fclose(f)) { perror(path); exit(1); }
-    chmod(path,0755);
+    memcpy(h+32,&phoff,8); memcpy(h+52,&ehsz,2); memcpy(h+54,&phsz,2); memcpy(h+56,&phn,2); memcpy(h+64,ph,phn*sizeof *ph);
+    static const char zero[0x1000];
+    for (int i=0;i<phn;i++) {
+        if ((e = put(fd,(void*)ph[i].vaddr,ph[i].filesz))) return e;
+        if (i+1<phn && (e = put(fd,zero,PAGE(ph[i].filesz)-ph[i].filesz))) return e;
+    }
+    return 0;
 }
 
-static void *map(unsigned long at, size_t n, int prot) {
-    void *p = mmap((void*)at, n, prot, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE|MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != (void*)at) { perror("orbit: mmap"); exit(1); }
-    return p;
+/* ---------- a program that rewrites itself ---------- */
+/* An answer comes back in rax (0 or an error code) and rdx (top-level code to run, or 0). */
+typedef struct { long code; uint64_t entry; } Answer;
+static Answer refuse(int e, const char *fmt, ...) { va_list ap; va_start(ap,fmt); vsnprintf(msg,sizeof msg,fmt,ap); va_end(ap); return (Answer){e,0}; }
+static int awake, image, trying;                              /* tables ready for a new unit; started from a built binary; inside a trial */
+static const char *main_text; static int main_fns, main_structs;   /* the first unit, and what existed after it */
+
+/* The file this program came from: the source for `run`, the executable for a built binary. */
+static struct { char path[4000]; int64_t id[5]; int mode, uid, gid; } own;
+static void identify(int fd, int64_t *id) {                   /* tells two versions of a file apart */
+    int64_t st[18] = {0}; S3(SYS_fstat,fd,st,0);
+    id[0] = st[0]; id[1] = st[1]; id[2] = st[6]; id[3] = st[11]; id[4] = st[12];   /* device, inode, size, time of last change */
 }
-int main(int argc, char **argv) {
+static void origin(int fd, const char *name) {                /* full path without symbolic links, so a later chdir does not matter */
+    char link[32]; snprintf(link,sizeof link,"/proc/self/fd/%d",fd);
+    long n = S3(SYS_readlink,link,own.path,sizeof own.path-1);
+    if (n<=0) {                                               /* no /proc: work it out from the name */
+        n = *name=='/' ? 0 : S3(SYS_getcwd,own.path,sizeof own.path-1,0); if (n<0) n = 0;
+        if (n) own.path[n-1] = '/';
+        if (n+strlen(name) < sizeof own.path) { memcpy(own.path+n,name,strlen(name)); n += strlen(name); } else n = 0;
+    }
+    own.path[n] = 0; identify(fd,own.id);
+    int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); own.mode = st[6] & 0777; own.uid = st[7]; own.gid = st[8];
+}
+/* The first thing a built binary that carries the compiler does, on the process's own stack. */
+static void boot(long *sp) {
+    if (!map(R_STACK,0,FIXED|NOREPLACE)) { complain("orbit: cannot reserve memory\n"); quit(1); }
+    const char *name = ""; sp += *sp+2; while (*sp++); for (;*sp;sp += 2) if (*sp==31) name = (char*)sp[1];   /* behind argv and envp: AT_EXECFN */
+    long fd = S3(SYS_open,"/proc/self/exe",0x80000,0); if (fd<0) fd = S3(SYS_open,name,0x80000,0);
+    if (fd>=0) { origin(fd,name); S1(SYS_close,fd); }
+}
+/* A built binary starts with the tables as `build` left them. Before the first rewrite,
+   make room behind them and rebuild the name index. */
+static int wake(void) {
+    if (awake) return 1;
+    for (int r=0;r<R_STACK;r++) if (!map(r,PAGE(used(r)),FIXED|NOREPLACE)) { refuse(0,"cannot reserve memory for a rewrite"); return 0; }
+    len = PAGE(len); nlit = PAGE(nlit);                       /* these two came in pages that cannot be written */
+    for (int f=FIRSTFN;f<nfn;f++) enter(f);
+    return awake = 1;
+}
+static Answer rewrite_now(const char *s) {
+    if (!wake()) return (Answer){E_SYSTEM,0};
+    size_t n = s ? *(int64_t*)(s-8) : 0, text0 = ntext, entry; int force0 = force;
+    if (n >= TEXT_CAP-ntext-16) return refuse(E_LIMIT,"the source is too large");
+    for (size_t i=0;i<n;i++) if (!s[i]) return refuse(E_SYNTAX,"the source contains a zero byte");
+    char *t = (char*)TEXT_BASE+ntext; memcpy(t,s,n); t[n] = 0; ntext += n+1;
+    force = 0; int e = compile(t,&entry); force = force0;     /* --force is for files; a rewrite is all or nothing */
+    if (e) { ntext = text0; return (Answer){e,0}; }
+    msg[0] = 0; return (Answer){0, entry ? CODE_BASE+entry : 0};
+}
+
+/* Try before adopting. A child process, a copy of the whole program, installs the
+   candidate and evaluates the check. Whatever it does to memory is lost with it. */
+typedef struct { int state, code; char msg[sizeof msg]; int64_t id[5]; } Verdict;
+enum { V_NONE, V_REFUSED, V_TRYING, V_PASSED, V_FAILED };
+static volatile Verdict *verdict;                             /* a page shared with the child */
+/* The child has no exit signal, so the program itself never sees it: not in a SIGCHLD handler, not in wait(). */
+static long split(void) {
+    if (!verdict) { long p = sys(SYS_mmap,0,4096,3,0x21,-1,0); if (p<0 && p>-4096) return p; verdict = (Verdict*)p; }
+    verdict->state = V_NONE; long me = S1(SYS_getpid,0), pid = S1(SYS_clone,0);
+    if (!pid) { S3(SYS_prctl,1,9,0); if (S1(SYS_getppid,0)!=me) quit(0); }   /* die together with the parent */
+    return pid;
+}
+static int64_t now(void) { int64_t t[2]; S3(SYS_time,1,t,0); return t[0]*1000000000 + t[1]; }
+static int await(long pid, long ms, int *status) {            /* 1 if it had to be killed for being late; ms<0: no limit */
+    int64_t end = now() + (ms>1000000000 ? 1000000000 : ms)*1000000, nap[2] = {0,20000};
+    for (;;) {
+        long r = S4(SYS_wait4,pid,status,ms<0 ? 0x40000000 : 0x40000001,0);   /* __WALL, WNOHANG */
+        if (r==pid || (r<0 && r!=-4)) return 0;
+        if (r==0 && now()>=end) { S3(SYS_kill,pid,9,0); while (S4(SYS_wait4,pid,status,0x40000000,0)==-4) ; return 1; }
+        if (r==0) { S3(SYS_nanosleep,nap,0,0); if (nap[1]<1000000) nap[1] *= 2; }
+    }
+}
+/* A trial may compute, allocate and read files. A system call that could reach outside of it ends it. */
+static int isolate(void) {
+    long fd = S3(SYS_open,"/dev/null",2,0);
+    for (int i=0;i<3;i++) if (fd<0) S1(SYS_close,i); else S3(SYS_dup2,fd,i,0);
+    if (S3(SYS_close_range,3,~0U,0)<0) for (int i=3;i<4096;i++) S1(SYS_close,i);
+    /* 1 GB more memory than now: find the limit that just allows that */
+    int64_t old[2], lim[2], lo = 0, hi; S4(SYS_prlimit,0,9,0,old); lim[1] = old[1]; hi = old[0]<0 || old[0]>1L<<46 ? 1L<<46 : old[0];
+    while (hi-lo > 1<<20) {
+        lim[0] = lo+(hi-lo)/2; S4(SYS_prlimit,0,9,lim,0);
+        long p = sys(SYS_mmap,0,1L<<30,0,0x4022,-1,0);
+        if (p<0 && p>-4096) lo = lim[0]; else { S3(SYS_munmap,p,1L<<30,0); hi = lim[0]; }
+    }
+    lim[0] = lim[1] = hi; S4(SYS_prlimit,0,9,lim,0);
+    S3(SYS_prctl,4,0,0);                                      /* no core dump */
+    struct { uint16_t op; uint8_t yes, no; uint32_t k; } f[64]; int c = 0;
+    enum { LOAD = 0x20, EQ = 0x15, GT = 0x25, ANY = 0x45, END = 0x06 }; const uint32_t OK = 0x7fff0000, KILL = 0x80000000;
+    #define F(o,v,y,n) (f[c].op = (o), f[c].k = (v), f[c].yes = (y), f[c++].no = (n))
+    F(LOAD,4,0,0); F(EQ,0xc000003e,1,0); F(END,KILL,0,0); F(LOAD,0,0,0);
+    static const uint16_t fine[] = {SYS_read,SYS_close,4,SYS_fstat,8,SYS_mmap,SYS_mprotect,SYS_munmap,12,17,28,SYS_nanosleep,SYS_getpid,SYS_exit,96,201,SYS_time,SYS_exit_group,318};
+    for (size_t i=0;i<sizeof fine/sizeof *fine;i++) { F(EQ,fine[i],0,1); F(END,OK,0,0); }
+    F(EQ,SYS_write,0,4); F(LOAD,16,0,0); F(GT,2,1,0); F(END,OK,0,0); F(END,KILL,0,0);          /* printing, into /dev/null */
+    F(EQ,SYS_open,0,4);  F(LOAD,24,0,0); F(ANY,0x400643,1,0); F(END,OK,0,0); F(END,KILL,0,0);  /* open for reading */
+    F(EQ,257,0,4);       F(LOAD,32,0,0); F(ANY,0x400643,1,0); F(END,OK,0,0); F(END,KILL,0,0);
+    F(END,KILL,0,0);                                          /* everything else, x32 numbers included */
+    struct { uint16_t n; void *f; } prog = {c,f};
+    return S3(SYS_prctl,38,1,0)==0 && S3(SYS_prctl,22,2,&prog)==0;
+}
+static void report_back(int state, int e) {                   /* the last thing a child does */
+    S3(SYS_mprotect,verdict,4096,3); verdict->code = e; for (size_t i=0;i<sizeof msg;i++) verdict->msg[i] = msg[i];
+    verdict->state = state; quit(0);
+}
+static Answer trial_begin(const char *s) {                    /* 0 in the child; in the parent, the child's number for trial_end */
+    if (trying) { refuse(0,"a trial cannot start another trial"); return (Answer){-1,0}; }
+    if (!wake()) return (Answer){-1,0};
+    long pid = split(); if (pid<0) { refuse(0,"cannot start a trial: %s", errtext(pid)); pid = -1; }
+    if (pid) return (Answer){pid,0};
+    trying = 1; if (!isolate()) { refuse(0,"cannot isolate a trial: this system has no seccomp filters"); report_back(V_REFUSED,E_SYSTEM); }
+    Answer a = rewrite_now(s); if (a.code) report_back(V_REFUSED,a.code);
+    verdict->state = V_TRYING; S3(SYS_mprotect,verdict,4096,1);   /* a stray write must not look like a verdict */
+    return a;
+}
+static void trial_verdict(long ok) { report_back(ok ? V_PASSED : V_FAILED,0); }
+static const char *signal_text(int sig) {
+    switch (sig) {
+    case 4: return "illegal instruction"; case 7: case 11: return "bad memory address"; case 8: return "division by zero or overflow";
+    case 9: return "killed by the system"; case 31: return "a system call that is not allowed in a trial";
+    }
+    return "signal";
+}
+static Answer trial_end(long ms, long pid, const char *s) {
+    if (pid<0) return (Answer){E_SYSTEM,0};
+    int st = 0, late = await(pid,ms<0 ? 0 : ms,&st), sig = st&0x7f, code = st>>8&255, state = verdict->state;
+    if (state==V_PASSED) return rewrite_now(s);               /* the same source in the same state gives the same code */
+    if (state==V_REFUSED) { for (size_t i=0;i<sizeof msg;i++) msg[i] = verdict->msg[i]; msg[sizeof msg-1] = 0; return (Answer){verdict->code,0}; }
+    if (state==V_FAILED) return refuse(E_WRONG,"the check did not hold");
+    if (late) return refuse(E_SLOW,"still running after %d ms", (int)ms);
+    const char *who = state==V_NONE ? "compiling the candidate" : "the candidate";
+    if (sig) return refuse(E_CRASH,"%s crashed: %s (signal %d)", who, signal_text(sig), sig);
+    return refuse(E_CRASH,"%s ended the process with exit code %d%s", who, code, code==70 ? " (out of memory)" : "");
+}
+
+/* A copy in the program's own heap. */
+static const char *keep(const char *p, long n) {
+    const char *r; asm volatile("call *%[f]" : "=a"(r), "+S"(p), "+d"(n) : [f]"b"(CODE_BASE+rt_keep) : "rcx","rdi","r8","r9","r10","r11","memory","cc");
+    return r;
+}
+/* The source of the whole program as it is now: the original text with every rewritten
+   function in the place of the one it replaced, then whatever rewrites added. It is put
+   together behind the texts in use. */
+static char *program_text(size_t *size) {
+    char *out = (char*)TEXT_BASE+ntext, *d = out, *end = (char*)TEXT_BASE+TEXT_CAP-4096; const char *from = main_text;
+    #define ADD(p,n) do { size_t n_ = (n); if (n_ > (size_t)(end-d)) return NULL; memcpy(d,(p),n_); d += n_; } while (0)
+    int *v = (int*)UNDO_BASE, n = 0;                          /* not in use between units */
+    for (int f=FIRSTFN;f<nfn;f++) if (fns[f].hlen && fns[f].text!=(char*)TEXT_BASE+fns[f].home) v[n++] = f;
+    for (int gap=n/2;gap;gap/=2) for (int i=gap;i<n;i++) {    /* in the order of the text */
+        int f = v[i], j = i; for (;j>=gap && fns[v[j-gap]].home>fns[f].home;j-=gap) v[j] = v[j-gap];
+        v[j] = f;
+    }
+    for (int i=0;i<n;i++) {
+        const Fn *F = &fns[v[i]]; const char *at = (char*)TEXT_BASE+F->home;
+        ADD(from,at-from); ADD(F->text,F->tlen); from = at+F->hlen;
+    }
+    ADD(from,strlen(from));
+    if (d>out && d[-1]!='\n') ADD("\n",1);
+    for (int i=main_structs;i<nstruct;i++) { ADD(structs[i].text,structs[i].tlen); ADD("\n",1); }
+    for (int f=FIRSTFN;f<nfn;f++) {
+        const Fn *F = &fns[f]; int ty = F->rty;
+        if (F->defined==1 && !F->lib && !F->builtin && !F->hlen && F->tlen) { ADD(F->text,F->tlen); ADD("\n",1); }
+        else if (F->defined==GLOBAL && f>=main_fns && ty!=INT) {
+            ADD(F->name,F->nlen); ADD(": ",2);
+            if (ty>=STRUCT) ADD(structs[ty-STRUCT].name,structs[ty-STRUCT].nlen); else if (ty==STR) ADD("str",3); else ADD("float",5);
+            ADD("\n",1);
+        }
+    }
+    *d = 0; *size = d-out; return out;
+}
+static const char *source(const char *name, long given) {     /* source("name"), or source() for the whole program */
+    if (!wake()) return keep("",0);
+    if (!given) { size_t n = 0; char *t = program_text(&n); return keep(t ? t : "",n); }
+    int n = name ? *(int64_t*)(name-8) : 0, f = fn_find(name,n), k = f<0 ? find_struct(name,n) : -1;
+    if (k>=0) return keep(structs[k].text,structs[k].tlen);
+    return f<0 || fns[f].builtin || fns[f].defined!=1 ? keep("",0) : keep(fns[f].text,fns[f].tlen);
+}
+static const char *why(void) { return keep(msg,strlen(msg)); }
+static void refused(void) { complain("orbit: rewrite refused: %s\n", msg); }
+static long codesize(void) { return len-HEADER; }
+
+/* A whole program from scratch: what `run`, `build` and save() all begin with. */
+static void builtins(void);
+static int program(const char *text, size_t *at) {
+    keywords(); len = HEADER; nfn = FIRSTFN; builtins(); runtime(); awake = 1;
+    first = 1; int e = compile(text,at); first = 0; if (e) return e;
+    main_text = text; main_fns = nfn; main_structs = nstruct; return 0;
+}
+static size_t start_code(size_t at) {                         /* _start: call boot(rsp) and the top-level code; exit(0) */
+    size_t start = len;
+    if (carries) { E("\x48\x89\xe7\xb8"); e32((uint32_t)(uintptr_t)boot); E("\xff\xd0"); }
+    if (at) patch(jmp32("\xe8",1), at);
+    E("\x31\xff\xb8\x3c\0\0\0\x0f\x05"); return start;
+}
+static void asleep(void) {                                    /* nothing in the file may depend on this process */
+    awake = 0; image = 1; verdict = NULL; recover = NULL; sc = NULL; src = NULL; quiet = 0; trying = 0;
+    memset(&own,0,sizeof own); memset(msg,0,sizeof msg); memset(&tk,0,sizeof tk);
+}
+/* Save the current version to the program's own file. The new file is written without a
+   name, so an interrupted save leaves nothing behind, and it is complete on the disk
+   before it takes the place of the old one in a single step. */
+static long replace_file(const char *t, size_t n, size_t start) {
+    char dir[sizeof own.path], tmp[sizeof own.path+32], link[32]; int64_t id[5], r = 0; long e = 0, slash = 0;
+    long old = S3(SYS_open,own.path,0xa0000,0); if (old<0) return old;       /* O_CLOEXEC|O_NOFOLLOW */
+    identify(old,id); S1(SYS_close,old);
+    for (int i=0;i<5;i++) if (id[i]!=own.id[i]) return 1;
+    for (long i=0;(dir[i] = own.path[i]);i++) if (dir[i]=='/') slash = i;
+    dir[slash ? slash : 1] = 0; S3(SYS_getrandom,&r,8,0); for (int i=0;i<16;i++) link[i] = "0123456789abcdef"[r>>4*i&15];
+    link[16] = 0; snprintf(tmp,sizeof tmp,"%s.%s.tmp",own.path,link);
+    for (int named=0;named<2;named++) {                       /* with a name only where the file system knows no other way */
+        long fd = named ? S3(SYS_open,tmp,0xa00c1,0600) : S3(SYS_open,dir,0x490001,0600);   /* O_WRONLY|O_CLOEXEC, O_CREAT|O_EXCL|O_NOFOLLOW or O_TMPFILE */
+        if (fd<0) { e = fd; continue; }
+        S3(SYS_fchown,fd,own.uid,own.gid); S3(SYS_fchmod,fd,own.mode,0);
+        e = t ? put(fd,t,n) : write_elf(fd,start); if (!e) e = S1(SYS_fsync,fd);
+        if (!e && !named) {
+            snprintf(link,sizeof link,"/proc/self/fd/%d",(int)fd);
+            if (sys(SYS_linkat,fd,(long)"",-100,(long)tmp,0x1000,0)<0 && sys(SYS_linkat,-100,(long)link,-100,(long)tmp,0x400,0)<0) { S1(SYS_close,fd); continue; }
+        }
+        if (!e) e = S3(SYS_rename,tmp,own.path,0);
+        if (e) { if (named) S1(SYS_unlink,tmp); return e; }
+        identify(fd,id); for (int i=0;i<5;i++) verdict->id[i] = id[i];
+        fd = S3(SYS_open,dir,0x90000,0); return fd<0 ? fd : S1(SYS_fsync,fd);
+    }
+    return e;
+}
+static void save_child(void) {                                /* works on a copy, so the running program is not touched */
+    size_t n = 0, at; char *t = program_text(&n); if (!t) { refuse(0,"the program is too large"); report_back(V_REFUSED,E_LIMIT); }
+    char *text = (char*)TEXT_BASE; memcpy(text,t,n+1);        /* from high to low, so overlapping is fine */
+    { __typeof__(own) o = own; volatile Verdict *v = verdict; int f = force, i = image;
+      memset(__bss_start,0,_end-__bss_start); asm volatile("" ::: "memory"); own = o; verdict = v; force = f; image = i; }
+    for (int r=0;r<R_STACK;r++) if (r!=R_TEXT && !map(r,0,FIXED)) { refuse(0,"cannot reserve memory to save"); report_back(V_REFUSED,E_SYSTEM); }
+    ntext = n+1; quiet = 1; int e = program(text,&at);        /* what is saved is what `build` would make of the source */
+    if (e) { char m[sizeof msg]; memcpy(m,msg,sizeof m); refuse(0,"the saved program would not compile: %s", m); report_back(V_REFUSED,e); }
+    long r = image ? replace_file(NULL,0,start_code(at)) : replace_file(text,n,0);
+    if (r) { if (r>0) refuse(0,"the file has changed since this program started"); else refuse(0,"cannot save: %s", errtext(r)); report_back(V_REFUSED,E_SYSTEM); }
+    msg[0] = 0; report_back(V_PASSED,0);
+}
+static long save(void) {
+    if (trying) return refuse(E_SYSTEM,"a trial cannot save").code;
+    if (!wake()) return E_SYSTEM;
+    if (own.path[0]!='/') return refuse(E_SYSTEM,"cannot tell which file this program came from").code;
+    long pid = split(); if (!pid) save_child();
+    if (pid<0) return refuse(E_SYSTEM,"cannot save: %s", errtext(pid)).code;
+    int st = 0; await(pid,-1,&st);
+    if (verdict->state==V_PASSED) { for (int i=0;i<5;i++) own.id[i] = verdict->id[i]; msg[0] = 0; return 0; }
+    if (verdict->state!=V_REFUSED) return refuse(E_SYSTEM,"saving was interrupted").code;
+    for (size_t i=0;i<sizeof msg;i++) msg[i] = verdict->msg[i];
+    return verdict->code;
+}
+
+/* ---------- code that calls the compiler ---------- */
+static void hook(void *fn) { carries = 1; calls++; eb(0xb8); e32((uint32_t)(uintptr_t)fn); patch(jmp32("\xe8",1), rt_ccall); }
+static void enter_unit(void) { E("\x48\x85\xd2\x74\x04\x50\xff\xd2\x58"); }   /* test rdx,rdx; jz end; push rax; call rdx; pop rax */
+/* rewrite SOURCE [try CHECK [within MS]]: 0 if the new source is in place, else an error code */
+static int rewrite(void) {
+    next(); if (expr()!=STR) die("rewrite needs a string of Orbit source");
+    if (tk.t!=K_TRY) { E("\x48\x89\xc7"); hook(rewrite_now); enter_unit(); forget(); return INT; }
+    next(); eb(0x50); E("\x48\x89\xc7"); hook(trial_begin);   /* push rax; mov rdi,rax */
+    E("\x48\x85\xc0"); size_t parent = jmp32("\x0f\x85",2);   /* test rax,rax; jnz parent */
+    enter_unit(); forget(); int_expr(); E("\x48\x89\xc7"); hook(trial_verdict);
+    label(parent); eb(0x50);
+    if (tk.t==K_WITHIN) { next(); int_expr(); } else movimm(1000);
+    E("\x48\x89\xc7\x5e\x5a"); hook(trial_end); enter_unit(); forget(); return INT;   /* mov rdi,rax; pop rsi; pop rdx */
+}
+static const struct { const char *name; int min, max, rty; int16_t ty[3]; void *fn; } bi[] = {
+    {"len",1,1,INT,{STR},0}, {"addr",1,1,INT,{STR},0}, {"cut",3,3,STR,{STR,INT,INT},0}, {"find",2,3,INT,{STR,STR,INT},0},
+    {"source",0,1,STR,{STR},source}, {"why",0,0,STR,{0},why}, {"save",0,0,INT,{0},save}, {"codesize",0,0,INT,{0},codesize},
+};
+static void builtins(void) { for (size_t i=0;i<sizeof bi/sizeof *bi;i++) { Fn *F = &fns[fn_slot(bi[i].name,strlen(bi[i].name))]; F->builtin = i+1; F->defined = 1; } }
+static int builtin(int f) {
+    int i = fns[f].builtin-1; int16_t ty[MAXARG] = {0}; for (int k=0;k<3;k++) ty[k] = bi[i].ty[k];
+    if (i==1) { next(); int t = expr(); want(")"); if (t==FLOAT) die("addr needs a string or a struct"); return INT; }
+    int n = args(ty,1);
+    if (n<bi[i].min || n>bi[i].max) die("%s takes %d argument(s)", bi[i].name, bi[i].min);
+    if (i==0) E("\x48\x85\xc0\x74\x04\x48\x8b\x40\xf8");      /* test rax,rax; jz end; mov rax,[rax-8]: a string never set is empty */
+    else if (i==2) libcall("slice",3);
+    else if (i==3) { if (n==2) E("\x50\x31\xc0"); libcall("search",3); }   /* push rax; xor eax,eax */
+    else { E("\x48\x89\xc7\xbe"); e32(n); hook(bi[i].fn); }  /* mov rdi,rax; mov esi,n */
+    return bi[i].rty;
+}
+
+/* ---------- the compiler as a program ---------- */
+static uint64_t compile_file(long argc, char **argv) {        /* returns the code to run; `build` ends here */
     const char *file = NULL, *out = NULL; int ok = argc>2;
-    int run = ok && !strcmp(argv[1],"run"); aot = ok && !strcmp(argv[1],"build");
+    int run = ok && strlen(argv[1])==3 && same(argv[1],"run",3), build = ok && strlen(argv[1])==5 && same(argv[1],"build",5);
     for (int i=2;i<argc;i++) {
-        if (!strcmp(argv[i],"--force")) force = 1;
-        else if (!strcmp(argv[i],"-o") && i+1<argc) out = argv[++i];
+        if (strlen(argv[i])==7 && same(argv[i],"--force",7)) force = 1;
+        else if (argv[i][0]=='-' && argv[i][1]=='o' && !argv[i][2] && i+1<argc) out = argv[++i];
         else if (!file) file = argv[i];
         else ok = 0;
     }
-    if (!ok || !file || (!run && !aot) || (aot && !out) || (run && out)) {
-        fprintf(stderr,"usage: orbit run [--force] FILE | orbit build [--force] FILE -o OUT\n"); return 2;
+    if (!ok || !file || (!run && !build) || (build && !out) || (run && out)) {
+        complain("usage: orbit run [--force] FILE | orbit build [--force] FILE -o OUT\n"); quit(2);
     }
-    structs = calloc(MAXSTRUCT, sizeof *structs);
-    FILE *f = fopen(file,"rb"); if (!f) { perror(file); return 1; }
-    fseek(f,0,SEEK_END); long n = ftell(f); rewind(f);
-    char *text = calloc(1,n+1); if (fread(text,1,n,f)!=(size_t)n) { perror(file); return 1; } fclose(f);
-    code = map(CODE_BASE, CODE_CAP, PROT_READ|PROT_WRITE|PROT_EXEC);
-    tab  = map(TAB_BASE, MAXFN*8UL, PROT_READ|PROT_WRITE);
-    runtime();
-    size_t at = unit(text);
-    if (problems) fprintf(stderr,"orbit: %d problem(s) reported above; the rest was compiled\n", problems);
-    if (run) { ((void(*)(void))(CODE_BASE+at))(); return 0; }
-    size_t start = len;                                       /* _start: call main; exit(0) */
-    patch(jmp32("\xe8",1), at);
-    E("\x31\xff\xb8\x3c\0\0\0\x0f\x05");
-    write_elf(out, start);
-    return 0;
+    long fd = S3(SYS_open,file,0x80000,0), n = fd; char *text = (char*)TEXT_BASE;
+    while (fd>=0 && (n = S3(SYS_read,fd,text+ntext,TEXT_CAP-ntext-1)) > 0) ntext += n;
+    if (n<0) { complain("%s: %s\n", file, errtext(n)); quit(1); }
+    if (ntext >= TEXT_CAP-1) { complain("%s: %s\n", file, errtext(-27)); quit(1); }
+    origin(fd,file); S1(SYS_close,fd); text[ntext++] = 0;
+    size_t at; if (program(text,&at)) { show(); quit(1); }
+    if (problems) complain("orbit: %d problem(s) reported above; the rest was compiled\n", problems);
+    if (run) return at ? CODE_BASE+at : 0;
+    fd = S3(SYS_open,out,0x80241,0755); long e = fd;          /* O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC */
+    if (fd>=0) e = write_elf(fd,start_code(at));
+    if (e<0) { complain("%s: %s\n", out, errtext(e)); quit(1); }
+    S3(SYS_fchmod,fd,0755,0); quit(0);
 }
+__attribute__((used)) static void main_(long *sp) {
+    for (int r=0;r<NREGION;r++) if (!map(r,0,FIXED|NOREPLACE)) { complain("orbit: cannot reserve memory\n"); quit(1); }
+    uint64_t entry; long argc = *sp; char **argv = (char**)sp+1;
+    asm volatile("mov %%rsp,%%rbx\n\tmov %[top],%%rsp\n\tcall *%[f]\n\tmov %%rbx,%%rsp"   /* compile on the compiler's own stack */
+        : "=a"(entry), "+D"(argc), "+S"(argv) : [f]"r"(compile_file), [top]"r"(STACK_TOP) : "rbx","rcx","rdx","r8","r9","r10","r11","memory","cc");
+    if (entry) ((void(*)(void))entry)();
+    quit(0);
+}
+asm(".globl _start\n_start:\n\tmov %rsp,%rdi\n\tand $-16,%rsp\n\tcall main_\n");
