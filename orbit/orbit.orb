@@ -1,0 +1,1801 @@
+# Orbit, written in Orbit: source -> x86-64 machine code. It follows orbit.c closely, with the
+# same names where possible, so that a change to one is easy to carry over to the other.
+#   orbit run [--force] FILE [ARGUMENTS]     compile in memory and execute
+#   orbit build [--force] FILE -o OUT        write a standalone Linux ELF
+# This file is the compiler and at the same time its library. A program gets those functions
+# of it that it uses, compiled into it under names of their own: joining two strings needs `cat`,
+# a program that rewrites itself needs most of the compiler. There they are functions like any
+# other, so the program can also change them, with `core fn ...`: see SELF_REWRITE.md.
+# The library is searched line by line: every definition here begins at the start of a line.
+
+# ---------- addresses: everything stays below 2 GB, the same in memory and in a file ----------
+const CODE_BASE = 0x10000000, CODE_CAP = 512 << 20     # machine code
+const UNDO_BASE = 0x30000000                           # functions that a unit replaces, as they were
+const TAB_BASE = 0x40000000                            # one 8-byte slot per function or global variable
+const LIT_BASE = 0x42000000, LIT_CAP = 206 << 20       # string constants
+const STACK_TOP = 0x50000000, STACK_CAP = 16 << 20     # the compiler's own stack inside a program; its tables are at the bottom
+const FNS_BASE = 0x50000000, STR_BASE = 0x54000000, CONST_BASE = 0x55000000, HASH_BASE = 0x56000000
+const TEXT_BASE = 0x5c000000, TEXT_CAP = 560 << 20     # every piece of source the program is made of
+const APART = 0x80000000                               # a new program is put together this far above where it will run
+const MAXFN = 1 << 19, MAXSTRUCT = 4096, MAXCONST = 1 << 16, MAXVAR = 256, MAXARG = 32
+const HASHES = 1 << 20, HEADER = 0x400                 # room for the ELF header in front of the code
+const MAXDEEP = 8000                                   # nesting, so that the stack is always enough
+
+# ---------- tables. A name or a text is given by its distance from the start of all texts ----------
+const INT = 0, FLOAT = 1, STR = 2, STRUCT = 3          # value types; 3 + k: pointer to struct k
+const GLOBAL = 2                                       # `defined` of a global variable: its slot holds the value
+const SINK = 2, ARGS = 3, FIRSTFN = 4                  # slots 0 and 1 hold the heap, 2 where print goes, 3 the command line
+struct Fn { name, nlen, text, tlen, arity, defined, line, home, hlen, rty, types, lib, builtin, fix, entry }
+const FN = 120, UNDO = 128                             # bytes. types: 0 if all are integers. home, hlen: where the first unit or the library has it
+struct Struct { name, nlen, text, tlen, n, done, lib } # then the types of the fields, 2 bytes each, then name, length and type of each
+const TYPES = 56, FIELDS = 128, STRUCTSIZE = 896
+struct Const { name, nlen, text, tlen, ty, line, v, lib }
+const CONST = 64
+struct Var { s, n, key, ty, r, off, zero }             # key: the first 8 bytes of the name. r: its register or -1. off: its place on the stack
+const VAR = 56
+struct Op { name: str, prec, code: str, fcode: str, rr, imm, place }
+const OP = 56
+struct Key { s, n, t, builtin }
+const KEY = 32
+struct Built { name: str, min, max, rty, call: str, how }   # then its parameter types, 2 bytes each
+const BUILT = 128, BTYPES = 48
+struct Region { at, cap, prot, flags }
+const REGION = 32
+struct Float { x: float }
+fn fnp(f) -> Fn { ret $fns + f * FN }
+fn structp(k) -> Struct { ret $structs + k * STRUCTSIZE }
+fn constp(k) -> Const { ret $consts + k * CONST }
+fn varp(i) -> Var { ret $vars + i * VAR }
+fn keyp(p) -> Key { ret p }
+fn opp(p) -> Op { ret p }
+fn builtp(k) -> Built { ret BUILTS + k * BUILT }
+fn floatp(p) -> Float { ret p }
+fn slot(f) { ret $tab + f * 8 }
+
+# the compiler's own tables, for whatever it compiles
+const WORK = STACK_TOP - STACK_CAP, CLASS = WORK, DIGIT = WORK + 0x100, FOUND = WORK + 0x200
+const KEYS = WORK + 0x1000, OPS = WORK + 0x2000, OPLIST = WORK + 0x3000, BUILTS = WORK + 0x4000
+const MSG = WORK + 0x5000, OUT = WORK + 0x5400, BUF = WORK + 0x5800, SCRATCH = WORK + 0x5c00, PARAMS = WORK + 0x6000
+const BIG1 = WORK + 0x7000, BIG2 = WORK + 0x7800, REGIONS = WORK + 0x8000, OWN = WORK + 0x9000, DIR = WORK + 0xa000, TMP = WORK + 0xb000
+const VARS = WORK + 0x10000, ASIDES = WORK + 0x20000, INDEX = WORK + 0xc0000        # up to 0xd0000
+
+# ---------- strings and the command line, for every program that uses them ----------
+fn cat(a: str, b: str) -> str {
+  n = len(a) m = len(b) p = alloc(n + m + 9) + 8
+  poke(p - 8, n + m)
+  copy(p, addr(a), n) copy(p + n, addr(b), m)
+  ret str_at(p)
+}
+fn copy(to, from, n) {
+  i = 0
+  while i + 8 <= n { poke(to + i, peek(from + i)) i = i + 8 }
+  while i < n { poke8(to + i, peek8(from + i)) i = i + 1 }
+}
+fn cmp(a: str, b: str) {
+  n = len(a) m = len(b) k = n i = 0
+  if m < k { k = m }
+  while i < k && a[i] == b[i] { i = i + 1 }
+  if i < k { ret a[i] - b[i] }
+  ret n - m
+}
+fn slice(s: str, from, to) -> str {
+  if to > len(s) { to = len(s) }
+  if from < 0 { from = 0 }
+  if from >= to { ret "" }
+  ret str(addr(s) + from, to - from)
+}
+fn search(s: str, t: str, from) {
+  if from < 0 { from = 0 }
+  m = len(t) last = len(s) - m
+  while from <= last {
+    i = 0
+    while i < m && s[from + i] == t[i] { i = i + 1 }
+    if i == m { ret from }
+    from = from + 1
+  }
+  ret -1
+}
+fn num(s: str) {
+  i = 0 n = 0 end = len(s)
+  while i < end && (s[i] == 32 || s[i] == 10 || s[i] == 9) { i = i + 1 }
+  minus = i < end && s[i] == 45
+  if minus { i = i + 1 }
+  while i < end && s[i] >= 48 && s[i] <= 57 { n = n * 10 + s[i] - 48 i = i + 1 }
+  if minus { ret -n }
+  ret n
+}
+fn argument(i) -> str {
+  a = peek(0x40000018)
+  if i < 0 || i >= peek(a) { ret str_at(0) }
+  p = peek(a + 8 + i * 8) n = 0
+  while peek8(p + n) { n = n + 1 }
+  ret str(p, n)
+}
+
+# ---------- system calls, memory, messages ----------
+const SYS_read = 0, SYS_write = 1, SYS_open = 2, SYS_close = 3, SYS_fstat = 5, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11
+const SYS_access = 21, SYS_mremap = 25, SYS_dup2 = 33, SYS_nanosleep = 35, SYS_getpid = 39, SYS_clone = 56, SYS_exit = 60, SYS_wait4 = 61
+const SYS_kill = 62, SYS_fsync = 74, SYS_getcwd = 79, SYS_rename = 82, SYS_unlink = 87, SYS_readlink = 89, SYS_fchmod = 91, SYS_fchown = 93
+const SYS_getppid = 110, SYS_prctl = 157, SYS_time = 228, SYS_exit_group = 231, SYS_openat = 257, SYS_linkat = 265, SYS_prlimit = 302
+const SYS_getrandom = 318, SYS_close_range = 436
+fn quit(status) { while 1 { sys(SYS_exit_group, status) } }
+fn put(fd, p, n) {                                     # all of it; 0 or a negative error number
+  while n > 0 {
+    w = sys(SYS_write, fd, p, n)
+    if w <= 0 && w != -4 { if w { ret w } ret -28 }
+    if w > 0 { p = p + w n = n - w }
+  }
+  ret 0
+}
+fn errtext(e) -> str {
+  if e == -1 { ret "Operation not permitted" } if e == -2 { ret "No such file or directory" } if e == -5 { ret "Input/output error" }
+  if e == -11 { ret "Resource temporarily unavailable" } if e == -12 { ret "Cannot allocate memory" } if e == -13 { ret "Permission denied" }
+  if e == -17 { ret "File exists" } if e == -20 { ret "Not a directory" } if e == -21 { ret "Is a directory" } if e == -26 { ret "Text file busy" }
+  if e == -27 { ret "File too large" } if e == -28 { ret "No space left on device" } if e == -30 { ret "Read-only file system" }
+  if e == -40 { ret "Too many levels of symbolic links" }
+  ret "error " + str(-e)
+}
+fn page(n) { ret n + 0xfff & -4096 }
+fn clear(p, n) { while n > 0 { n = n - 8 poke(p + n, 0) } }   # n: a multiple of 8
+fn clen(p) { n = 0 while peek8(p + n) { n = n + 1 } ret n }
+fn same(a, b, n) {                                     # n > 0; may look at up to 7 bytes behind them
+  while n > 8 { if peek(a) != peek(b) { ret 0 } a = a + 8 b = b + 8 n = n - 8 }
+  ret (peek(a) ^ peek(b)) << 64 - n * 8 == 0
+}
+fn is(s, n, w: str) { ret n == len(w) && same(s, addr(w), n) }
+
+fn out(c) { if $nto < 1023 { poke8($to + $nto, c) $nto = $nto + 1 } }
+fn out_text(p, n) { i = 0 while i < n { out(peek8(p + i)) i = i + 1 } }
+fn out_num(v) { if v < 0 { out('-') v = -v } if v > 9 { out_num(v / 10) } out('0' + v % 10) }
+fn compose(to, at, f: str, a, b, c, d, e, g) {         # %s: address of a string, %.: address and length of a text, %d: a number
+  $to = to $nto = at i = 0
+  while i < len(f) {
+    k = f[i]
+    if k == '%' {
+      i = i + 1 k = f[i]
+      if k == 'd' { out_num(a) } else if k == 's' { out_text(a, len(str_at(a))) } else { out_text(a, b) a = b b = c c = d d = e e = g }
+      a = b b = c c = d d = e e = g
+    } else { out(k) }
+    i = i + 1
+  }
+  poke8(to + $nto, 0) ret $nto
+}
+fn complain(f: str, a, b, c, d) { put(2, OUT, compose(OUT, 0, f, a, b, c, d, 0, 0)) }   # to stderr
+
+# error codes a running program sees; the message says the rest
+const E_SYNTAX = 1, E_TYPE = 2, E_CHANGED = 3, E_UNDEFINED = 4, E_LIMIT = 5, E_WRONG = 6, E_CRASH = 7, E_SLOW = 8, E_SYSTEM = 9
+fn describe(f: str, a, b, c, d, e, g) { $nmsg = compose(MSG, compose(MSG, 0, "line %d: ", $errline, 0, 0, 0, 0, 0), f, a, b, c, d, e, g) }
+fn show() { if !$quiet { complain("orbit: %.\n", MSG, $nmsg, 0, 0) $problems = $problems + 1 } }
+fn warn(f: str, a, b) { describe(f, a, b, 0, 0, 0, 0) show() }
+# Nothing jumps out of nested calls here. After the first mistake every token reads as the end
+# of the file, which ends all loops, and whoever began looks at $failed.
+fn fail(code, f: str, a, b, c, d, e, g) {
+  if !$failed { describe(f, a, b, c, d, e, g) $failed = code $t = T_EOF $op = 0 $n = 0 $src = addr("") $s = $src }
+}
+fn die(code, f: str) { fail(code, f, 0, 0, 0, 0, 0, 0) }
+fn die1(code, f: str, a) { fail(code, f, a, 0, 0, 0, 0, 0) }
+fn die2(code, f: str, a, b) { fail(code, f, a, b, 0, 0, 0, 0) }
+fn die3(code, f: str, a, b, c) { fail(code, f, a, b, c, 0, 0, 0) }
+
+# ---------- words ----------
+const T_EOF = 0, T_NUM = 1, T_FLT = 2, T_STR = 3, T_ID = 4, T_OP = 5, T_GLO = 6
+const K_FN = 10, K_IF = 11, K_ELSE = 12, K_WHILE = 13, K_RET = 14, K_PRINT = 15, K_REWRITE = 16, K_SYS = 17, K_ALLOC = 18
+const K_PEEK8 = 19, K_POKE8 = 20, K_PEEK = 21, K_POKE = 22, K_STRUCT = 23, K_FLOAT = 24, K_INT = 25, K_STR = 26
+const K_TRY = 27, K_WITHIN = 28, K_FIXED = 29, K_CONST = 30, K_CORE = 31
+fn keyhash(s, n) { ret peek8(s) * 7 + peek8(s + 1) * 31 + peek8(s + n - 1) * 3 + n & 255 }
+fn key(s: str, t, builtin) {
+  k = keyp(KEYS + $nkey * KEY) $nkey = $nkey + 1
+  k.s = addr(s) k.n = len(s) k.t = t k.builtin = builtin
+  h = keyhash(addr(s), len(s)) while peek(FOUND + h * 8) { h = h + 1 & 255 } poke(FOUND + h * 8, k)
+}
+fn word(symbol: str, s: str, t) { key(symbol, t, 0) key(s, t, 0) }
+fn keywords() {
+  word("函", "fn", K_FN) word("若", "if", K_IF) word("否", "else", K_ELSE) word("当", "while", K_WHILE)
+  word("返", "ret", K_RET) word("印", "pt", K_PRINT) word("改", "rewrite", K_REWRITE)
+  word("系", "sys", K_SYS) word("内", "alloc", K_ALLOC) word("取", "peek8", K_PEEK8)
+  word("存", "poke8", K_POKE8) word("读", "peek", K_PEEK) word("写", "poke", K_POKE)
+  word("型", "struct", K_STRUCT) word("浮", "float", K_FLOAT) word("整", "int", K_INT)
+  word("文", "str", K_STR) word("试", "try", K_TRY) word("限", "within", K_WITHIN) word("固", "fixed", K_FIXED)
+  word("恒", "const", K_CONST) word("核", "core", K_CORE)
+}
+# Built-in functions. The symbol is another spelling of the name. The work is done by a few bytes
+# of code in builtin(), by a function of the library, or by one that needs the compiler's stack.
+const INLINE = 0, LIBRARY = 1, HOOK = 2, ADDRESS = 3
+fn built(symbol: str, name: str, min, max, rty, types, how, call: str) {
+  b = builtp($nbuilt) $nbuilt = $nbuilt + 1
+  b.name = name b.min = min b.max = max b.rty = rty b.how = how b.call = call poke(b + BTYPES, types)
+  key(symbol, T_ID, $nbuilt)
+}
+fn functions() {
+  built("长", "len", 1, 1, INT, STR, INLINE, "\x48\x85\xc0\x74\x04\x48\x8b\x40\xf8")   # test rax,rax; jz end; mov rax,[rax-8]: a string never set is empty
+  built("址", "addr", 1, 1, INT, STR, ADDRESS, "")
+  built("段", "cut", 3, 3, STR, STR, LIBRARY, "slice") built("寻", "find", 2, 3, INT, STR | STR << 16, LIBRARY, "search")
+  built("源", "source", 0, 1, STR, STR, HOOK, "source_of") built("误", "why", 0, 0, STR, 0, HOOK, "last_message")
+  built("保", "save", 0, 0, INT, 0, HOOK, "save_program") built("码", "codesize", 0, 0, INT, 0, HOOK, "code_size")
+  built("参", "arg", 1, 1, STR, INT, LIBRARY, "argument") built("串", "str_at", 1, 1, STR, INT, INLINE, "")
+}
+# Operators by their place in OPS: the character, or for two characters the first one + TWO if the
+# second is "=", + TWICE if it is the same again, + THEN if it is ">". $op is the place of the
+# current token, 0 if it is something else.
+const TWO = 128, TWICE = 256, THEN = 384, ARROW = '-' + THEN, PLACES = 512
+fn place(c, d) { if d == '=' { ret c + TWO } if d == c { ret c + TWICE } if d == '>' { ret c + THEN } ret 0 }
+fn op(name: str, prec, code: str, fcode: str, rr, imm) {
+  o = opp(OPLIST + $nop * OP) $nop = $nop + 1
+  o.name = name o.prec = prec o.code = code o.fcode = fcode o.rr = rr o.imm = imm
+  i = name[0] if len(name) > 1 { i = place(i, name[1]) }
+  o.place = i poke(OPS + i * 8, o)
+}
+fn operators() {                                       # rr, imm: one-byte opcodes for "op rax,reg" and "op rax,imm32", 0 if there is none
+  op("->", 0, "", "", 0, 0) op("||", 1, "", "", 0, 0) op("&&", 2, "", "", 0, 0)
+  op("|", 3, "\x48\x09\xc8", "", 0x09, 0x0d) op("^", 4, "\x48\x31\xc8", "", 0x31, 0x35) op("&", 5, "\x48\x21\xc8", "", 0x21, 0x25)
+  op("==", 6, "\x48\x39\xc8\x0f\x94\xc0\x0f\xb6\xc0", "\x66\x0f\x2e\xc1\x0f\x9b\xc1\x0f\x94\xc0\x20\xc8\x0f\xb6\xc0", 0x39, 0x3d)
+  op("!=", 6, "\x48\x39\xc8\x0f\x95\xc0\x0f\xb6\xc0", "\x66\x0f\x2e\xc1\x0f\x9a\xc1\x0f\x95\xc0\x08\xc8\x0f\xb6\xc0", 0x39, 0x3d)
+  # xmm0 < xmm1 is tested as xmm1 > xmm0 so that NaN compares false
+  op("<", 7, "\x48\x39\xc8\x0f\x9c\xc0\x0f\xb6\xc0", "\x66\x0f\x2e\xc8\x0f\x97\xc0\x0f\xb6\xc0", 0x39, 0x3d)
+  op("<=", 7, "\x48\x39\xc8\x0f\x9e\xc0\x0f\xb6\xc0", "\x66\x0f\x2e\xc8\x0f\x93\xc0\x0f\xb6\xc0", 0x39, 0x3d)
+  op(">", 7, "\x48\x39\xc8\x0f\x9f\xc0\x0f\xb6\xc0", "\x66\x0f\x2e\xc1\x0f\x97\xc0\x0f\xb6\xc0", 0x39, 0x3d)
+  op(">=", 7, "\x48\x39\xc8\x0f\x9d\xc0\x0f\xb6\xc0", "\x66\x0f\x2e\xc1\x0f\x93\xc0\x0f\xb6\xc0", 0x39, 0x3d)
+  op("<<", 8, "\x48\xd3\xe0", "", 0, 0) op(">>", 8, "\x48\xd3\xf8", "", 0, 0)
+  op("+", 9, "\x48\x01\xc8", "\xf2\x0f\x58\xc1", 0x01, 0x05) op("-", 9, "\x48\x29\xc8", "\xf2\x0f\x5c\xc1", 0x29, 0x2d)
+  op("*", 10, "\x48\x0f\xaf\xc1", "\xf2\x0f\x59\xc1", 0, 0)
+  # 32-bit divide when both operands are small and positive: several times faster
+  op("/", 10, "\x48\x89\xc2\x48\x09\xca\x48\xc1\xea\x20\x75\x04\xf7\xf1\xeb\x05\x48\x99\x48\xf7\xf9", "\xf2\x0f\x5e\xc1", 0, 0)
+  op("%", 10, "\x48\x89\xc2\x48\x09\xca\x48\xc1\xea\x20\x75\x04\xf7\xf1\xeb\x05\x48\x99\x48\xf7\xf9\x48\x89\xd0", "", 0, 0)
+}
+# What a character can begin. A name goes on while the class is C_DIGIT or more.
+const C_END = 0, C_SPACE = 1, C_LINE = 2, C_NOTE = 3, C_OP = 4, C_TEXT = 5, C_CHAR = 6, C_GLOBAL = 7, C_SYMBOL = 8, C_DIGIT = 9, C_LETTER = 10
+fn characters() {
+  c = 1
+  while c < 256 {
+    k = C_OP d = 99 l = c | 32
+    if c >= 128 { k = C_SYMBOL } else if l >= 'a' && l <= 'z' || c == '_' { k = C_LETTER if l <= 'f' { d = l - 'a' + 10 } }
+    if c >= '0' && c <= '9' { k = C_DIGIT d = c - '0' }
+    poke8(CLASS + c, k) poke8(DIGIT + c, d) c = c + 1
+  }
+  poke8(DIGIT, 99) poke8(CLASS + ' ', C_SPACE) poke8(CLASS + '\t', C_SPACE) poke8(CLASS + 13, C_SPACE) poke8(CLASS + ';', C_SPACE)
+  poke8(CLASS + '\n', C_LINE) poke8(CLASS + '#', C_NOTE) poke8(CLASS + '"', C_TEXT) poke8(CLASS + '\'', C_CHAR) poke8(CLASS + '$', C_GLOBAL)
+}
+fn class(p) { ret peek8(CLASS + peek8(p)) }
+fn digit(p) { ret peek8(DIGIT + peek8(p)) }
+fn setup() {                                           # done again whenever a program has changed its compiler
+  clear(FOUND, 2048) clear(OPS, PLACES * 8) $nkey = 0 $nop = 0 $nbuilt = 0
+  characters() keywords() functions() operators() regions()
+}
+
+# ---------- lexer. The token: kind $t, text at $s with $n bytes, and $op, $num or $bits ----------
+fn keyword(s, n) {                                     # 1 and $t, $word if it is one
+  h = keyhash(s, n) k = keyp(peek(FOUND + h * 8))
+  while k {
+    if k.n == n && same(k.s, s, n) { $t = k.t $word = k.builtin ret 1 }
+    h = h + 1 & 255 k = peek(FOUND + h * 8)
+  }
+  ret 0
+}
+fn character(end) {                                    # one character of a string at $p, or what a backslash stands for
+  p = $p c = peek8(p) p = p + 1
+  if c == '\\' && p < end {
+    c = peek8(p) p = p + 1
+    if c == 'x' {
+      if p + 1 < end && digit(p) < 16 && digit(p + 1) < 16 { c = digit(p) * 16 + digit(p + 1) p = p + 2 }
+    } else if c == 'n' { c = '\n' } else if c == 't' { c = '\t' }
+  }
+  $p = p ret c
+}
+# decimal text -> the 64 bits of the nearest double, exactly: small cases with one exact division
+# or multiplication, the rest bit by bit with big integers: a count, then limbs of 32 bits
+const LIMBS = 180
+fn big_mul(b, m, c) {
+  n = b[0] i = 1
+  while i <= n { c = c + b[i] * m b[i] = c & 0xffffffff c = c >> 32 & 0xffffffff i = i + 1 }
+  if c && n < LIMBS { b[0] = n + 1 b[n + 1] = c }
+}
+fn big_bits(b) { n = b[0] if !n { ret 0 } k = 0 while b[n] >> k { k = k + 1 } ret 32 * (n - 1) + k }
+fn big_shl(b, s) { while s > 30 { big_mul(b, 1 << 31, 0) s = s - 31 } if s > 0 { big_mul(b, 1 << s, 0) } }
+fn big_ge(a, b) {
+  i = a[0] if i != b[0] { ret i > b[0] }
+  while i { if a[i] != b[i] { ret a[i] > b[i] } i = i - 1 }
+  ret 1
+}
+fn big_sub(a, b) {                                     # a = a - b, for a >= b
+  c = 0 i = 1 n = a[0]
+  while i <= n { c = c + a[i] if i <= b[0] { c = c - b[i] } a[i] = c & 0xffffffff c = c >> 32 i = i + 1 }
+  while n && a[n] == 0 { n = n - 1 }
+  a[0] = n
+}
+fn bits(x: float) { f = floatp(SCRATCH) f.x = x ret peek(f) }
+fn decimal(s) {
+  a = BIG1 b = BIG2 a[0] = 0 b[0] = 0 m = 0 digits = 0 e = 0 dot = 0 any = 0 c = peek8(s)
+  while c == '.' && !dot || c >= '0' && c <= '9' {
+    if c == '.' { dot = 1 }
+    else {
+      c = c - '0' any = any | c
+      if digits < 800 { big_mul(a, 10, c) if any { digits = digits + 1 if digits < 20 { m = m * 10 + c } } e = e - dot } else { e = e + !dot }
+    }
+    s = s + 1 c = peek8(s)
+  }
+  if (c | 32) == 'e' {
+    p = s + 1 minus = peek8(p) == '-' if minus || peek8(p) == '+' { p = p + 1 }
+    if class(p) == C_DIGIT {
+      x = 0 while class(p) == C_DIGIT { if x < 100000 { x = x * 10 + digit(p) } p = p + 1 }
+      if minus { x = -x } e = e + x s = p
+    }
+  }
+  $src = s
+  if !any { ret 0 }
+  if digits < 20 && m >= 0 && m <= 1 << 53 && e > -23 && e < 23 {   # both numbers are exact, so one operation rounds correctly
+    ten = 1.0 i = e if e < 0 { i = -e } while i { ten = ten * 10.0 i = i - 1 }
+    if e < 0 { ret bits(m / ten) } ret bits(m * ten)
+  }
+  if e + digits > 310 { ret 0x7ff << 52 }
+  if e + digits < -330 { ret 0 }
+  b[0] = 1 b[1] = 1
+  while e > 0 { big_mul(a, 10, 0) e = e - 1 } while e < 0 { big_mul(b, 10, 0) e = e + 1 }   # value = a / b
+  x = big_bits(a) - big_bits(b)                        # scale so that 1 <= a / b < 2, value = a / b * 2^x
+  if x < 0 { big_shl(a, -x) } else { big_shl(b, x) }
+  if !big_ge(a, b) { big_shl(a, 1) x = x - 1 }
+  n = 53 if x < -1022 { n = 53 + 1022 + x } q = 0      # fewer bits for tiny (subnormal) numbers
+  if n < 0 { ret 0 }
+  while n { q = q + q if big_ge(a, b) { big_sub(a, b) q = q + 1 } big_shl(a, 1) n = n - 1 }
+  if big_ge(a, b) { big_sub(a, b) if a[0] || q & 1 { q = q + 1 } }   # round half to even
+  if x < -1022 { x = -1022 }
+  if q >> 53 { q = q >> 1 x = x + 1 }
+  if x > 1023 { ret 0x7ff << 52 }
+  if q >> 52 { ret q & (1 << 52) - 1 | x + 1023 << 52 }
+  ret q
+}
+fn number() {                                          # 123, 0x7b, 0173 like in C; too big a number becomes the biggest one
+  p = $s base = 10 most = 1844674407370955161 v = 0 over = 0
+  if peek8(p) == '0' {
+    base = 8 most = (1 << 61) - 1
+    if (peek8(p + 1) | 32) == 'x' && digit(p + 2) < 16 { base = 16 most = (1 << 60) - 1 p = p + 2 }
+  }
+  d = digit(p)
+  while d < base {
+    if v < 0 || v > most || v == most && base == 10 && d > 5 { over = 1 }
+    v = v * base + d p = p + 1 d = digit(p)
+  }
+  if over { v = -1 }
+  $num = v $t = T_NUM $src = p
+  if base != 16 {                                      # 0.5 and 08.5 are decimal
+    p = $s while class(p) == C_DIGIT { p = p + 1 }
+    if peek8(p) == '.' && class(p + 1) == C_DIGIT { $bits = decimal($s) $t = T_FLT }
+  }
+  $n = $src - $s
+}
+fn text() {
+  p = $s + 1 $s = p c = peek8(p) $t = T_STR
+  while c && c != '"' {
+    if c == '\n' { $line = $line + 1 }
+    p = p + 1 if c == '\\' && peek8(p) { p = p + 1 }
+    c = peek8(p)
+  }
+  $n = p - $s $src = p + 1
+  if !c {
+    if !$force { ret die(E_SYNTAX, "unterminated string") }
+    $line = $errline p = $s while peek8(p) && peek8(p) != '\n' { p = p + 1 }
+    warn("repaired: closed the string at the end of the line", 0, 0) $n = p - $s $src = p
+  }
+}
+fn rare(k) {                                           # the other tokens; 1 if there was none after all
+  p = $s c = peek8(p + 1)
+  if k == C_TEXT { text() ret 0 }
+  if k == C_SYMBOL {
+    if c && peek8(p + 2) && keyword(p, 3) {
+      $src = p + 3 $n = 3
+      if $t == T_ID { b = builtp($word - 1) $s = addr(b.name) $n = len(b.name) }
+      ret 0
+    }
+    if !$force { ret die(E_SYNTAX, "unknown symbol") }
+    warn("repaired: ignored an unknown symbol", 0, 0)
+    p = p + 1 while (peek8(p) & 0xc0) == 0x80 { p = p + 1 }
+    $src = p ret 1
+  }
+  if k == C_CHAR {                                     # 'a': the code of a character
+    v = -1 if c && c != '\n' && c != '\'' { $p = p + 1 v = character(p + 5) }
+    if v >= 0 && peek8($p) == '\'' { $num = v $t = T_NUM $src = $p + 1 $n = $src - p ret 0 }
+    if !$force { ret die(E_SYNTAX, "expected one character between quotes, like 'a'") }
+    warn("repaired: ignored a quote", 0, 0) $src = p + 1 ret 1
+  }
+  $t = T_OP $op = '$' $n = 1 $src = p + 1              # $name: a global variable
+  if class($src) >= C_DIGIT {
+    p = $src while class(p) >= C_DIGIT { p = p + 1 }
+    $t = T_GLO $op = 0 $n = p - $s $src = p
+  }
+  ret 0
+}
+fn next() {
+  $prevline = $errline $op = 0 again = 1
+  while again {
+    p = $src k = peek8(CLASS + peek8(p)) again = 0
+    while k && k <= C_NOTE {                           # between tokens
+      if k == C_NOTE { while peek8(p) && peek8(p) != '\n' { p = p + 1 } }
+      else { if k == C_LINE { $line = $line + 1 } p = p + 1 }
+      k = peek8(CLASS + peek8(p))
+    }
+    $s = p $errline = $line
+    if k == C_LETTER {
+      p = p + 1 while peek8(CLASS + peek8(p)) >= C_DIGIT { p = p + 1 }
+      $src = p $t = T_ID k = p - $s $n = k
+      if k > 1 && k < 8 { keyword($s, k) }
+    } else if k == C_OP {
+      k = peek8(p) c = peek8(p + 1) $src = p + 1 $t = T_OP $op = k $n = 1
+      if c == '=' || c == k || c == '>' { k = place(k, c) if peek(OPS + k * 8) { $op = k $n = 2 $src = p + 2 } }
+    } else if k == C_DIGIT { number() }
+    else if k { again = rare(k) }
+    else { $t = T_EOF $n = 0 $src = p }
+  }
+}
+fn spelled(c) { poke(BUF, c) ret BUF }
+fn eat(c) { if $op == c { next() ret 1 } ret 0 }
+fn want(c) {
+  if $op == c { ret next() }
+  # --force: a closer missing at the end of a line has one obvious place to go
+  if $force && (c == ')' || c == ']') && ($t == T_EOF || $errline > $prevline || $op == '{' || $op == '}') {
+    at = $errline $errline = $prevline warn("repaired: added '%.'", spelled(c), 1) $errline = at ret 0
+  }
+  die2(E_SYNTAX, "expected '%.'", spelled(c), 1)
+}
+# To look at something else in between: hold() remembers the token, back() returns to it.
+const ASIDE = 80
+fn hold() {
+  a = $aside $aside = a + ASIDE
+  a[0] = $src a[1] = $line a[2] = $errline a[3] = $prevline a[4] = $t a[5] = $s a[6] = $n a[7] = $op a[8] = $num a[9] = $bits
+}
+fn back() {
+  a = $aside - ASIDE $aside = a if $failed { ret 0 }
+  $src = a[0] $line = a[1] $errline = a[2] $prevline = a[3] $t = a[4] $s = a[5] $n = a[6] $op = a[7] $num = a[8] $bits = a[9]
+}
+fn aside(p) { hold() $src = p next() }
+
+# ---------- emitter. A position in the code is the address where it is being written ----------
+fn full() { $here = $base_here die(E_LIMIT, "program too large") }
+fn eb(b) { p = $here if p >= $end { ret full() } poke(p, b) $here = p + 1 }
+fn e32(v) { poke($here, v) $here = $here + 4 }         # these two always follow one that has looked for room
+fn e64(v) { poke($here, v) $here = $here + 8 }
+fn emit_bytes(s, n) {
+  p = $here if p + n >= $end { ret full() }
+  $here = p + n poke(p, peek(s))
+  while n > 8 { n = n - 8 p = p + 8 s = s + 8 poke(p, peek(s)) }
+}
+fn emit(s: str) { emit_bytes(addr(s), len(s)) }
+fn op3(rex, opcode, modrm) { p = $here if p >= $end { ret full() } poke(p, rex | opcode << 8 | modrm << 16) $here = p + 3 }
+fn jump(opcode: str) { emit(opcode) at = $here $here = at + 4 ret at }   # patch() fills in where to
+fn set4(at, v) { poke(at, peek(at) & -4294967296 | v & 0xffffffff) }
+fn patch(at, to) { set4(at, to - at - 4) }
+fn movimm(v) {
+  if v >= 0 && v <= 0x7fffffff { eb(0xb8) e32(v) }     # mov eax,imm32
+  else { emit("\x48\xb8") e64(v) }                     # mov rax,imm64
+}
+fn runs_at(p) { ret p - $delta }                       # the address of this position when the program runs
+
+# ---------- runtime routines ----------
+fn to_sink() { emit("\xff\x14\x25") e32(TAB_BASE + 8 * SINK) }   # call [sink]: rt_str, or rt_keep inside str(x)
+fn sink(to) { emit("\x48\xc7\x04\x25") e32(TAB_BASE + 8 * SINK) e32(runs_at(to)) }   # mov qword [slot],imm32
+fn runtime() {
+  $rt_str = $here                                      # rsi=ptr, rdx=len -> write(1, ...)
+  emit("\xbf\x01\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05\xc3")
+  $rt_int = $here                                      # rax=value -> print signed decimal
+  emit("\x48\x83\xec\x28\x48\x8d\x74\x24\x20\x49\x89\xc0\x48\x85\xc0\x79\x03\x48\xf7\xd8\xb9\x0a\x00\x00\x00\x31\xd2\x48\xf7\xf1\x80\xc2")
+  emit("\x30\x48\xff\xce\x88\x16\x48\x85\xc0\x75\xee\x4d\x85\xc0\x79\x06\x48\xff\xce\xc6\x06\x2d\x48\x8d\x54\x24\x20\x48\x29\xf2")
+  to_sink() emit("\x48\x83\xc4\x28\xc3")
+  $rt_flt = $here                                      # xmm0=value -> print with 6 decimals
+  emit("\x48\x83\xec\x48\x48\x8d\x74\x24\x40\x66\x49\x0f\x7e\xc2\x4c\x89\xd0\x48\x01\xc0\x48\xb9\x00\x00\x00\x00\x00\x00\xe0\xff\x48\x39")
+  emit("\xc8\x72\x21\xb8\x69\x6e\x66\x00\x74\x08\xb8\x6e\x61\x6e\x00\x45\x31\xd2\x48\x83\xee\x03\x66\x89\x06\xc1\xe8\x10\x88\x46\x02\xe9")
+  emit("\xcc\x00\x00\x00\x48\xd1\xe8\x66\x48\x0f\x6e\xc0\x45\x31\xdb\xb9\x0a\x00\x00\x00\xf2\x48\x0f\x2a\xd1\x48\xb8\x00\x00\x64\xa7\xb3")
+  emit("\xb6\xe0\x0d\xf2\x48\x0f\x2a\xc8\x66\x0f\x2e\xc1\x72\x09\xf2\x0f\x5e\xc2\x41\xff\xc3\xeb\xf1\xf2\x48\x0f\x2c\xc0\xf2\x48\x0f\x2a")
+  emit("\xc8\x66\x0f\x28\xd8\xf2\x0f\x5c\xd9\xb9\x40\x42\x0f\x00\xf2\x48\x0f\x2a\xe1\xf2\x0f\x59\xdc\xf2\x48\x0f\x2d\xd3\x48\x39\xca\x7c")
+  emit("\x06\x48\x29\xca\x48\xff\xc0\x49\x89\xc0\x45\x85\xdb\x74\x26\x44\x89\xd8\x49\x89\xd1\xb9\x0a\x00\x00\x00\x31\xd2\x48\xf7\xf1\x80")
+  emit("\xc2\x30\x48\xff\xce\x88\x16\x48\x85\xc0\x75\xee\x48\xff\xce\xc6\x06\x65\x4c\x89\xca\x48\x89\xd0\x41\xb9\x06\x00\x00\x00\xb9\x0a")
+  emit("\x00\x00\x00\x31\xd2\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16\x41\xff\xc9\x75\xee\x48\xff\xce\xc6\x06\x2e\x4c\x89\xc0\x31\xd2")
+  emit("\x48\xf7\xf1\x80\xc2\x30\x48\xff\xce\x88\x16\x48\x85\xc0\x75\xee\x4d\x85\xd2\x79\x06\x48\xff\xce\xc6\x06\x2d\x48\x8d\x54\x24\x40")
+  emit("\x48\x29\xf2")
+  to_sink() emit("\x48\x83\xc4\x48\xc3")
+  $rt_alloc = $here                                    # rax=bytes -> rax=zeroed memory; bump allocator over 1 MB mmaps
+  emit("\x48\x83\xc0\x07\x48\x83\xe0\xf8\x78\x6c\x48\x8b\x0c\x25\x00\x00\x00\x40\x48\x8d\x14\x01\x48\x3b\x14\x25\x08\x00\x00\x40\x77\x0c")
+  emit("\x48\x89\x14\x25\x00\x00\x00\x40\x48\x89\xc8\xc3\x50\x48\x8d\xb0\x00\x00\x10\x00\x56\x31\xff\xba\x03\x00\x00\x00\x41\xba\x22\x00")
+  emit("\x00\x00\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9\xb8\x09\x00\x00\x00\x0f\x05\x5e\x59\x48\x3d\x00\xf0\xff\xff\x77\x19\x48\x8d\x14")
+  emit("\x30\x48\x89\x14\x25\x08\x00\x00\x40\x48\x8d\x14\x08\x48\x89\x14\x25\x00\x00\x00\x40\xc3\xbf\x46\x00\x00\x00\xb8\x3c\x00\x00\x00")
+  emit("\x0f\x05")
+  $rt_keep = $here                                     # rsi=ptr, rdx=len -> rax=new string holding a copy
+  emit("\x48\x85\xd2\x79\x02\x31\xd2\x56\x52\x48\x8d\x42\x09") patch(jump("\xe8"), $rt_alloc)
+  emit("\x59\x5e\x48\x89\x08\x48\x8d\x78\x08\x48\x89\xf8\xf3\xa4\xc3")
+  $rt_pstr = $here                                     # rax=string -> print it
+  emit("\x48\x85\xc0\x74\x0c\x48\x89\xc6\x48\x8b\x50\xf8") patch(jump("\xe9"), $rt_str) eb(0xc3)
+  # number in rax / xmm0 -> string in rax, spelled the way print spells it
+  $rt_istr = $here sink($rt_keep) patch(jump("\xe8"), $rt_int) sink($rt_str) eb(0xc3)
+  $rt_fstr = $here sink($rt_keep) patch(jump("\xe8"), $rt_flt) sink($rt_str) eb(0xc3)
+  poke(slot(SINK), runs_at($rt_str))
+}
+
+# ---------- symbols ----------
+fixed fn hash(s, n) {                                  # n > 0
+  h = n
+  while n > 8 { h = (h ^ peek(s)) * 0x9e3779b97f4a7c15 h = h ^ h >> 32 s = s + 8 n = n - 8 }
+  ret (h ^ peek(s) << 64 - n * 8) * 0x9e3779b97f4a7c15 >> 44 & HASHES - 1
+}
+fixed fn enter(s, n, id) { i = hash(s, n) while $hash[i] { i = i + 1 & HASHES - 1 } $hash[i] = id }   # f + 1 for a function, -1 - k for constant k
+fixed fn leave(s, n, id) { i = hash(s, n) while $hash[i] != id { i = i + 1 & HASHES - 1 } $hash[i] = 0 }
+fn room(n) {                                           # n bytes behind the texts
+  at = $ntext if at > TEXT_CAP - 0x10000 { die(E_LIMIT, "program too large") ret at }
+  $ntext = at + n ret at
+}
+fn kept(s, n) {                                        # a name as its distance from the start of the texts; a copy if it is not in there
+  if s >= $text && s < $text + $ntext { ret s - $text }
+  at = room(n) copy($text + at, s, n) ret at
+}
+fn fn_find(s, n) {                                     # functions, and global variables as "$name"; -1 if unknown
+  i = hash(s, n) f = $hash[i]
+  while f {
+    if f > 0 { F = fnp(f - 1) if F.nlen == n && (F.lib == $lib || F.builtin) && same($text + F.name, s, n) { ret f - 1 } }
+    i = i + 1 & HASHES - 1 f = $hash[i]
+  }
+  ret -1
+}
+fn const_known(s, n) {                                 # its number, -1 if unknown
+  i = hash(s, n) k = $hash[i]
+  while k {
+    if k < 0 { C = constp(-1 - k) if C.nlen == n && C.lib == $lib && same($text + C.name, s, n) { ret -1 - k } }
+    i = i + 1 & HASHES - 1 k = $hash[i]
+  }
+  ret -1
+}
+fn const_find(s, n) {                                  # the same, and the constants of the library
+  k = const_known(s, n) at = 0 if k < 0 { at = in_library(s, n) } if at >> 32 != 'c' { ret k }
+  aside($text + (at & 0xffffffff)) k = $nv $nv = 0 constant_value() $nv = k back()   # it must not see the variables of the function
+  ret const_known(s, n)
+}
+fn fn_slot(s, n) {
+  f = fn_find(s, n) if f >= 0 { ret f }
+  if $failed { ret SINK }
+  if $nfn >= MAXFN { die(E_LIMIT, "too many functions") ret SINK }
+  at = in_library(s, n) if at { s = $text + (at & 0xffffffff) }
+  f = $nfn $nfn = f + 1 F = fnp(f) clear(F, FN) poke(slot(f), 0)
+  F.name = kept(s, n) F.nlen = n F.arity = -1 F.line = $errline F.lib = $lib enter(s, n, f + 1)
+  if at { borrow(F, at) }
+  ret f
+}
+fn struct_known(s, n) {                                # its number, -1 if unknown
+  k = 0 S = structp(0)
+  while k < $nstruct { if S.nlen == n && S.lib == $lib && same($text + S.name, s, n) { ret k } k = k + 1 S = S + STRUCTSIZE }
+  ret -1
+}
+fn find_struct(s, n) {                                 # the same, and the structs of the library
+  k = struct_known(s, n) at = 0 if k < 0 { at = in_library(s, n) } if at >> 32 != 's' { ret k }
+  aside($text + (at & 0xffffffff) - 7) structure(1) back()
+  ret struct_known(s, n)
+}
+fn add_struct(s, n) {
+  if $nstruct == MAXSTRUCT { die(E_LIMIT, "too many structs") ret 0 }
+  k = $nstruct $nstruct = k + 1 S = structp(k) clear(S, FIELDS) S.name = kept(s, n) S.nlen = n S.lib = $lib
+  ret k
+}
+
+# ---------- the library: this file ----------
+const INDEXES = 1 << 13
+fn in_library(s, n) {                                  # where it defines a name: distance | first letter of the definition << 32; or 0
+  if !$lib { ret 0 }
+  if !$indexed { index_library() }
+  i = hash(s, n) & INDEXES - 1 at = peek(INDEX + i * 8)
+  while at {
+    p = $text + (at & 0xffffffff) if same(p, s, n) && class(p + n) < C_DIGIT { ret at }
+    i = i + 1 & INDEXES - 1 at = peek(INDEX + i * 8)
+  }
+  ret 0
+}
+fn index_name(p, kind) {
+  n = 1 while class(p + n) >= C_DIGIT { n = n + 1 }
+  i = hash(p, n) & INDEXES - 1 while peek(INDEX + i * 8) { i = i + 1 & INDEXES - 1 }
+  poke(INDEX + i * 8, p - $text | kind << 32) ret p + n
+}
+fn starts(p, w: str) { ret same(p, addr(w), len(w)) }
+fn index_library() {
+  clear(INDEX, INDEXES * 8) $indexed = 1 p = $text + $core end = p + $ncore
+  while p < end {
+    c = peek8(p)
+    if c == 'f' && starts(p, "fn ") { p = definition_end(index_name(p + 3, 'f')) }
+    else if c == 'f' && starts(p, "fixed fn ") { p = definition_end(index_name(p + 9, 'F')) }
+    else if c == 's' && starts(p, "struct ") { p = index_name(p + 7, 's') }
+    else if c == '$' { q = p + 1 while class(q) >= C_DIGIT { q = q + 1 } if peek8(q) == ':' { index_name(p, '$') } }
+    else if c == 'c' && starts(p, "const ") {          # NAME = value, NAME = value
+      p = p + 5
+      while peek8(p) == ' ' {
+        p = index_name(p + 1, 'c') c = peek8(p)
+        while c != ',' && c != '#' && c != '\n' { p = p + 1 c = peek8(p) }
+        if c == ',' { p = p + 1 }
+      }
+    }
+    while p < end && peek8(p) != '\n' { p = p + 1 }
+    p = p + 1
+  }
+}
+fn definition_end(p) {                                 # just behind the '}' of the definition that p is in
+  src = $src line = $line while peek8(p) != '{' { p = p + 1 }
+  $src = p + 1 skip_block() p = $src $src = src $line = line ret p
+}
+fn borrow(F: Fn, at) {                                 # what the library says about a name, before it is compiled
+  kind = at >> 32 at = $text + (at & 0xffffffff) if kind == 's' || kind == 'c' { ret 0 }
+  aside(at) next() was = $params
+  if kind == '$' { next() F.rty = type_name() F.defined = GLOBAL F.fix = 1 }
+  else { $params = PARAMS + 0x800 if signature() { give_types(F) } $params = was }
+  back()
+}
+
+# ---------- variables of the function being compiled ----------
+# They live in registers while there are any left: integers in rbx r12-r15, floats in xmm8-xmm13.
+# Every Orbit function preserves those, and a variable's stack slot holds the caller's copy of its
+# register. Later variables live in their stack slots.
+const NREG = 5, NXMM = 6
+fn key8(s, n) { if n < 8 { ret peek(s) << 64 - n * 8 } ret peek(s) }
+fn find_var(s, n) -> Var {                             # 0 if unknown
+  k = key8(s, n) v = varp(0) end = varp($nv)
+  while v < end { if v.key == k && v.n == n && (n < 9 || same(v.s, s, n)) { ret v } v = v + VAR }
+  ret 0
+}
+fn new_var(s, n, ty) -> Var {
+  if $nv == MAXVAR { die(E_LIMIT, "too many variables") }
+  if $failed { ret varp(0) }
+  i = $nv $nv = i + 1 r = -1 v = varp(i)
+  if i < 16 {                                          # slot within reach of a one-byte offset
+    if ty == FLOAT { if $nf < NXMM { r = 8 + $nf $nf = $nf + 1 } }
+    else if $ni < NREG { r = 11 + $ni if !$ni { r = 3 } $ni = $ni + 1 }
+  }
+  v.s = s v.n = n v.key = key8(s, n) v.ty = ty v.r = r v.off = -8 * (i + 1)
+  v.zero = $nest > 0                                   # first set in a branch or loop: starts at 0
+  ret v
+}
+fn load_to(r, v: Var) {                                # r: 0 = rax, 1 = rcx
+  x = v.r if x >= 0 { ret op3(0x48 | x >> 3 << 2, 0x89, 0xc0 | (x & 7) << 3 | r) }
+  op3(0x48, 0x8b, 0x85 | r << 3) e32(v.off)
+}
+fn store(v: Var) {                                     # v = rax
+  x = v.r if x >= 0 { ret op3(0x48 | x >> 3, 0x89, 0xc0 | x & 7) }
+  op3(0x48, 0x89, 0x85) e32(v.off)
+}
+fn fload_to(x, v: Var) {                               # x: 0 = xmm0, 1 = xmm1
+  if v.r >= 0 { emit("\x66\x41\x0f\x28") eb(0xc0 | x << 3 | v.r & 7) }
+  else { emit("\xf2\x0f\x10") eb(0x85 | x << 3) e32(v.off) }
+}
+fn fstore(v: Var) {                                    # v = xmm0
+  if v.r >= 0 { emit("\x66\x44\x0f\x28") eb(0xc0 | (v.r & 7) << 3) }
+  else { emit("\xf2\x0f\x11\x85") e32(v.off) }
+}
+fn put_away(v: Var) { if v.ty == FLOAT { fstore(v) } else { store(v) } }
+fn keep_reg(v: Var, restore) {                         # save or restore the caller's register
+  r = v.r if v.ty == FLOAT { emit("\xf2\x44\x0f") eb(0x11 - restore) eb(0x45 | (r & 7) << 3) }
+  else { op3(0x48 | r >> 3 << 2, 0x89 + restore * 2, 0x45 | (r & 7) << 3) }
+  eb(v.off)
+}
+
+# ---------- expressions: integers and pointers in rax, floats in xmm0 ----------
+# Position of the last constant, variable load and field/element load. They let later code go
+# back and emit something shorter, or turn a load into a store.
+$v: Var                                                # $c: integer constant, $v: integer variable, $x: float constant, $y: float variable
+$y: Var                                                # $cm: setcc+movzx after a compare, $m: field or element
+fn forget() { $c_end = 0 $v_end = 0 $x_end = 0 $y_end = 0 $cm_end = 0 $m_end = 0 }
+fn rewind_to(at) { $here = at forget() }
+fn label(hole) { patch(hole, $here) forget() }         # code before a jump target is final
+fn constant(v) { $c_at = $here movimm(v) $c_end = $here $c = v }
+fn fconstant(b) { $x_at = $here movimm(b) emit("\x66\x48\x0f\x6e\xc0") $x_end = $here $x = b }
+fn push(ty) { if ty == FLOAT { emit("\x66\x48\x0f\x7e\xc0") } eb(0x50) }   # movq rax,xmm0; push rax
+
+# A left operand waiting while the right one is computed. It waits in a scratch register if the
+# code in between turns out to make no call, else on the stack: spill() leaves room for either, and
+# the end of the wait decides. The registers: rsi rdi r8-r11, or xmm2-xmm7.
+const NTMP = 6
+fn spill(ty) {
+  at = $here
+  if ty == FLOAT { $wf = $wf + 1 emit("\x66\x48\x0f\x7e\xc0\x50") } else { $wi = $wi + 1 emit("\x50\x66\x90") }
+  ret at
+}
+fn drop(ty, at) { if ty == FLOAT { $wf = $wf - 1 } else { $wi = $wi - 1 } rewind_to(at) }   # it never had to leave
+fn in_tmp(ty, calls) { n = $wi if ty == FLOAT { n = $wf } ret calls == $calls && n <= NTMP }
+fn use_tmp(ty, at) {                                   # ends the wait; returns the register
+  if ty == FLOAT { $wf = $wf - 1 t = 2 + $wf poke(at, peek(at) & -1 << 48 | 0x9066c0280f66 | t << 27) ret t }
+  $wi = $wi - 1 t = 6 + $wi poke(at, peek(at) & -1 << 24 | 0xc08948 | t >> 3 | (t & 7) << 16) ret t
+}
+fn unspill(ty, at, calls, r) {                         # back to rax (r=0), rcx (r=1) or xmm0
+  if !in_tmp(ty, calls) {
+    if ty == FLOAT { $wf = $wf - 1 eb(0x58) ret emit("\x66\x48\x0f\x6e\xc0") }
+    $wi = $wi - 1 ret eb(0x58 | r)
+  }
+  t = use_tmp(ty, at)
+  if ty == FLOAT { emit("\x66\x0f\x28") eb(0xc0 | t) } else { op3(0x48 | t >> 3 << 2, 0x89, 0xc0 | (t & 7) << 3 | r) }
+}
+fn to_float(x) {                                       # xmm0 or xmm1 = rax
+  if x { emit("\x66\x0f\xef\xc9\xf2\x48\x0f\x2a\xc8") } else { emit("\x66\x0f\xef\xc0\xf2\x48\x0f\x2a\xc0") }
+}
+fn coerce(from, to) {
+  if from == to { ret 0 }
+  if to == STR { ret die(E_TYPE, "this needs a string; convert with str(x)") }
+  if from == STR { ret die(E_TYPE, "this is a string, not a number") }
+  if to == FLOAT { if from >= STRUCT { ret die(E_TYPE, "a struct is not a number") } ret to_float(0) }
+  if from == FLOAT { ret die(E_TYPE, "this needs an integer, not a float; convert with int(x)") }
+  if from >= STRUCT && to >= STRUCT { die(E_TYPE, "this is a different struct type") }
+}
+fn int_expr() { coerce(expr(), INT) }
+fn type_name() {
+  ty = INT
+  if $t == K_FLOAT { ty = FLOAT } else if $t == K_STR { ty = STR }
+  else if $t == T_ID { k = find_struct($s, $n) if k < 0 { ret die2(E_UNDEFINED, "unknown type '%.'", $s, $n) } ty = STRUCT + k }
+  else if $t != K_INT { ret die(E_SYNTAX, "expected a type") }
+  next() ret ty
+}
+# Evaluates "(a, b, ...)" and pushes the values; with keep, the last one stays in rax or xmm0.
+# types: where the wanted types are, 2 bytes each; 0: all integers; RAW: the address will do for a string.
+const RAW = 1
+fn args(types, keep) {
+  n = 0 more = 1 want('(')
+  if eat(')') { ret 0 }
+  while more {
+    if n == MAXARG { ret die(E_LIMIT, "too many arguments") }
+    to = INT if types > RAW { to = peek(types + n * 2) & 0xffff }
+    ty = expr() n = n + 1 if types == RAW && ty == STR { ty = INT }
+    coerce(ty, to) more = $op == ','
+    if more || !keep { push(to) }
+    if more { next() }
+  }
+  want(')')
+  ret n
+}
+fn arity(n, need, what: str) { if n != need { die2(E_TYPE, "%s takes %d argument(s)", addr(what), need) } }
+
+# ---------- strings, global variables, calls into the library ----------
+fn lib_slot(name: str) { was = $lib $lib = 1 f = fn_slot(addr(name), len(name)) $lib = was ret f }
+fn call_slot(f, nargs) {                               # the last argument is in rax, the others were pushed
+  emit("\xff\x14\x25") e32(TAB_BASE + 8 * f) if nargs > 1 { emit("\x48\x81\xc4") e32(8 * (nargs - 1)) }
+}
+fn libcall(name: str, nargs) { $calls = $calls + 1 call_slot(lib_slot(name), nargs) }
+fn call_runtime(at) { patch(jump("\xe8"), at) }
+fn literal_end(at, d) {                                # the bytes of a string constant are written: finish it
+  poke(at - 8, d - at) poke(d, 0) $nlit = $nlit + 8 + d - at + 8 & -8 ret runs_at(at)
+}
+fn literal() {                                         # store the string token; returns its address
+  if $nlit + $n + 32 >= LIT_CAP { ret die(E_LIMIT, "program too large") }
+  at = LIT_BASE + $delta + $nlit + 8 d = at p = $s end = p + $n
+  while p < end {
+    c = peek8(p) if c == '\\' { $p = p c = character(end) p = $p } else { p = p + 1 }
+    poke8(d, c) d = d + 1
+  }
+  next() ret literal_end(at, d)
+}
+# left is waiting on the stack, right is in rax: "+" joins two strings, comparisons compare their bytes
+fn str_op(o: Op, l, r) {
+  if l != STR || r != STR { ret die1(E_TYPE, "'%s' needs a string on both sides; convert with str(x)", addr(o.name)) }
+  join = o.place == '+' if !join && o.prec != 6 && o.prec != 7 { ret die1(E_TYPE, "'%s' needs numbers, not strings", addr(o.name)) }
+  $wi = $wi - 1 if join { libcall("cat", 2) ret STR }
+  libcall("cmp", 2) emit("\x48\x85\xc0\x0f") eb(o.code[4]) emit("\xc0\x0f\xb6\xc0") compared(o.prec, o.code[4])   # test rax,rax; setcc al; movzx eax,al
+  ret INT
+}
+fn to_str() {                                          # str(x), or str(address, bytes)
+  next() want('(') ty = expr() $calls = $calls + 1
+  if eat(',') {
+    if ty == FLOAT { ret die(E_TYPE, "an address needs an integer") }
+    eb(0x50) int_expr() emit("\x48\x89\xc2\x5e") call_runtime($rt_keep)   # push rax; ...; mov rdx,rax; pop rsi
+  } else if ty == FLOAT { call_runtime($rt_fstr) } else if ty != STR { call_runtime($rt_istr) }
+  want(')') ret STR
+}
+# A global variable is a slot in the call table that holds a value instead of a code address. Its
+# type is fixed by "$x: type" or by its first assignment; until then it is 0.
+fn global(s, n, ty) {
+  f = fn_slot(s, n) F = fnp(f)
+  if !F.defined && !$failed { F.defined = GLOBAL F.rty = ty F.line = $errline }
+  ret f
+}
+fn global_value() {
+  f = global($s, $n, INT) next() F = fnp(f)
+  emit("\x48\x8b\x04\x25") e32(TAB_BASE + 8 * f) if F.rty == FLOAT { emit("\x66\x48\x0f\x6e\xc0") }
+  ret F.rty
+}
+fn type_text(ty) -> str { if ty == INT { ret "integers" } if ty == FLOAT { ret "floats" } if ty == STR { ret "strings" } ret "structs" }
+fn global_set() {                                      # $x: type, $x = value, $x: type = value; 0 if it is neither
+  s = $s n = $n p = $src
+  while peek8(p) == ' ' || peek8(p) == '\t' { p = p + 1 }
+  c = peek8(p) if c != ':' && (c != '=' || peek8(p + 1) == '=') { ret 0 }
+  next() next()
+  if c == ':' {
+    ty = type_name() F = fnp(global(s, n, ty)) if $failed { ret 1 }
+    if F.rty != ty { fail(E_TYPE, "'%.' holds %s since line %d; declare it before it is used", s, n, addr(type_text(F.rty)), F.line, 0, 0) ret 1 }
+    if $first { F.fix = 1 }
+    if !eat('=') { ret 1 }
+  }
+  ty = expr() f = global(s, n, ty) F = fnp(f) to = F.rty if $failed { ret 1 }
+  if ty != to && (ty == STR || to == STR || ty == FLOAT && to == INT) {
+    if to == INT { t = "float" if ty == STR { t = "str" } fail(E_TYPE, "'%.' holds integers since line %d; declare it first: %.: %s", s, n, F.line, s, n, addr(t)) }
+    else { fail(E_TYPE, "'%.' holds %s since line %d, not %s", s, n, addr(type_text(to)), F.line, addr(type_text(ty)), 0) }
+    ret 1
+  }
+  coerce(ty, to) if to == FLOAT { emit("\x66\x48\x0f\x7e\xc0") }
+  emit("\x48\x89\x04\x25") e32(TAB_BASE + 8 * f)
+  ret 1
+}
+fn builtin(b: Built) {
+  how = b.how if how == ADDRESS { ret address_of() }
+  n = args(b + BTYPES, 1)
+  if n < b.min || n > b.max { ret die2(E_TYPE, "%s takes %d argument(s)", addr(b.name), b.min) }
+  if how == INLINE { emit(b.call) }
+  else if how == HOOK { if n < b.max { libcall("own_source", 0) } else { hook(b.call, n) } }   # own_source: source()
+  else {
+    while n < b.max { emit("\x50\x31\xc0") n = n + 1 }                   # push rax; xor eax,eax: an argument left out is 0
+    libcall(b.call, n)
+  }
+  ret b.rty
+}
+fn address_of() { next() ty = expr() want(')') if ty == FLOAT { die(E_TYPE, "addr needs a string or a struct") } ret INT }
+
+# ---------- expressions ----------
+fn new_struct(k, s, n) {                               # Name() or Name(every field)
+  S = structp(k) size = S.n types = 0 if size { types = S + TYPES }
+  c = args(types, 0) $calls = $calls + 1 if c && c != size { ret die3(E_TYPE, "'%.' takes 0 or %d values", s, n, size) }
+  if !size { size = 1 } movimm(8 * size) call_runtime($rt_alloc)
+  while c { c = c - 1 emit("\x59\x48\x89\x88") e32(8 * c) }   # pop rcx; mov [rax+8i],rcx
+  ret STRUCT + k
+}
+fn name() {                                            # a variable, a constant, a new struct or a call
+  s = $s n = $n line = $errline next()
+  if $op != '(' {
+    v = find_var(s, n) if !v { ret named_constant(s, n, line) }
+    at = $here
+    if v.ty == FLOAT { fload_to(0, v) $y_at = at $y_end = $here $y = v } else { load_to(0, v) $v_at = at $v_end = $here $v = v }
+    ret v.ty
+  }
+  k = find_struct(s, n) if k >= 0 { ret new_struct(k, s, n) }
+  k = fn_slot(s, n) F = fnp(k)
+  if F.builtin { ret builtin(builtp(F.builtin - 1)) }
+  types = 0 if F.types { types = $text + F.types }
+  c = args(types, 1) $calls = $calls + 1
+  if F.arity < 0 { F.arity = c } else if F.arity != c { die3(E_TYPE, "'%.' takes %d argument(s)", s, n, F.arity) }
+  call_slot(k, c)
+  ret F.rty
+}
+fn named_constant(s, n, line) {
+  k = const_find(s, n) if k < 0 { if !$failed { $errline = line } ret die2(E_UNDEFINED, "unknown variable '%.'", s, n) }
+  C = constp(k) if C.ty == FLOAT { fconstant(C.v) } else { constant(C.v) }
+  ret C.ty
+}
+fn peeks(what: str, n, code: str) { next() arity(args(RAW, 1), n, what) emit(code) ret INT }
+fn atom() {
+  t = $t
+  if t == T_ID { ret name() }
+  if t == T_NUM { constant($num) next() ret INT }
+  if $op == '(' { next() ty = expr() want(')') ret ty }
+  if t == T_STR { constant(literal()) ret STR }
+  if t == T_GLO { ret global_value() }
+  if t == T_FLT { fconstant($bits) next() ret FLOAT }
+  if t == K_FLOAT { next() want('(') ty = expr() want(')') coerce(ty, FLOAT) ret FLOAT }
+  if t == K_INT { next() want('(') ty = expr() want(')') if ty == FLOAT { emit("\xf2\x48\x0f\x2c\xc0") } if ty == STR { libcall("num", 1) } ret INT }
+  if t == K_STR { ret to_str() }
+  if t == K_REWRITE { ret rewriting() }
+  if t == K_PEEK8 { ret peeks("peek8", 1, "\x48\x0f\xb6\x00") }
+  if t == K_PEEK { ret peeks("peek", 1, "\x48\x8b\x00") }
+  if t == K_POKE8 { ret peeks("poke8", 2, "\x59\x88\x01") }
+  if t == K_POKE { ret peeks("poke", 2, "\x59\x48\x89\x01") }
+  if t == K_ALLOC { peeks("alloc", 1, "") $calls = $calls + 1 call_runtime($rt_alloc) ret INT }
+  if t == K_SYS { ret system_call() }
+  ret die(E_SYNTAX, "expected a value")
+}
+fn system_call() {                                     # sys(nr, up to 6 args): any Linux system call
+  next() n = args(RAW, 0) $calls = $calls + 1 if n < 1 || n > 7 { ret die(E_TYPE, "sys takes 1 to 7 arguments") }
+  i = 6 while i >= n { if i > 3 { eb(0x45) } eb(0x31) eb("\x00\xff\xf6\xd2\xd2\xc0\xc9"[i]) i = i - 1 }   # arguments left out are 0
+  while n { n = n - 1 if n > 3 { eb(0x41) } eb("\x58\x5f\x5e\x5a\x5a\x58\x59"[n]) }   # pop into rax rdi rsi rdx r10 r8 r9
+  emit("\x0f\x05") ret INT
+}
+fn deeper() { $deep = $deep + 1 if $deep > MAXDEEP { die(E_LIMIT, "nested too deeply") } }
+fn field(ty) {
+  if ty < STRUCT { ret die(E_TYPE, "'.' needs a struct value") }
+  S = structp(ty - STRUCT) i = 0 p = S + FIELDS
+  while i < S.n && (p[1] != $n || !$n || !same($text + p[0], $s, $n)) { i = i + 1 p = p + 24 }
+  if i == S.n { ret fail(E_UNDEFINED, "'%.' has no field '%.'", $text + S.name, S.nlen, $s, $n, 0, 0) }
+  ty = p[2] next() $m_at = $here
+  if ty == FLOAT { emit("\xf2\x0f\x10\x80") } else { emit("\x48\x8b\x80") } e32(8 * i)
+  $m_end = $here $m_elem = 0 $m_d = 8 * i $m_ty = ty
+  ret ty
+}
+fn element(ty) {                                       # a[i]: 8-byte integer element, or a byte of a string
+  if ty != STR { coerce(ty, INT) }
+  next() at = spill(INT) calls = $calls mid = $here int_expr() want(']') to_rcx(at, calls, mid)
+  if ty == STR { emit("\x0f\xb6\x04\x08") ret INT }    # movzx eax,byte [rax+rcx]
+  $m_at = $here emit("\x48\x8b\x04\xc8") $m_end = $here $m_elem = 1 $m_ty = INT
+  ret INT
+}
+fn negated() {
+  next() deeper() at = $here ty = primary() $deep = $deep - 1 if ty == STR { coerce(ty, INT) }
+  if ty >= STRUCT { ret die(E_TYPE, "a struct is not a number") }
+  if ty == FLOAT { emit("\x48\xb8\x00\x00\x00\x00\x00\x00\x00\x80\x66\x48\x0f\x6e\xc8\x66\x0f\x57\xc1") }
+  else if $c_at == at && $c_end == $here { v = $c rewind_to(at) constant(-v) }
+  else { emit("\x48\xf7\xd8") }
+  ret ty
+}
+fn primary() {
+  if $op == '-' { ret negated() }
+  if $op == '!' { next() deeper() coerce(primary(), INT) $deep = $deep - 1 emit("\x48\x85\xc0\x0f\x94\xc0\x0f\xb6\xc0") ret INT }
+  ty = atom()
+  while $op == '.' || $op == '[' && $errline == $prevline { if $op == '.' { next() ty = field(ty) } else { ty = element(ty) } }
+  ret ty
+}
+fn rcx_const(b) { if b >= 0 && b <= 0x7fffffff { eb(0xb9) e32(b) } else { emit("\x48\xb9") e64(b) } }
+# The value compiled since `mid` belongs in rcx and the waiting one in rax. A constant or variable is
+# simply loaded into rcx instead, so the other one never has to wait.
+fn to_rcx(at, calls, mid) {
+  if $c_at == mid && $c_end == $here { b = $c drop(INT, at) rcx_const(b) }
+  else if $v_at == mid && $v_end == $here { drop(INT, at) load_to(1, $v) }
+  else { emit("\x48\x89\xc1") unspill(INT, at, calls, 0) }
+}
+fn jump_false() {                                      # jump taken when the condition just compiled is false; returns the hole
+  if $cm_end == $here { rewind_to($cm_at) eb(0x0f) eb(($cm ^ 1) - 0x10) ret jump("") }
+  emit("\x48\x85\xc0") ret jump("\x0f\x84")
+}
+fn truth() { if $cm_end != $here { emit("\x48\x85\xc0\x0f\x95\xc0\x0f\xb6\xc0") } }   # rax = rax != 0
+fn compared(prec, cc) { if prec == 6 || prec == 7 { $cm_end = $here $cm_at = $here - 6 $cm = cc } }
+fn small(b) { ret b >= -2147483648 && b <= 2147483647 }
+fn divided(k, b) {                                     # 2^(63+k) / b, rounded down, one bit at a time; 1 < b < 2^62
+  q = 0 r = 1 k = k + 63
+  while k { r = r + r q = q + q if r >= b { r = r - b q = q + 1 } k = k - 1 }
+  ret q
+}
+# rax = rax op b for a constant b, where that beats the general code
+fn by_constant(o: Op, b) {
+  c = o.place k = 0 while k < 62 && 1 << k < b { k = k + 1 }     # k = ceil(log2 b)
+  if c == '*' && small(b) { emit("\x48\x69\xc0") e32(b) ret 1 }  # imul rax,rax,b
+  if c == '<' + TWICE { emit("\x48\xc1\xe0") eb(b & 63) ret 1 }  # shl rax,b
+  if c == '>' + TWICE { emit("\x48\xc1\xf8") eb(b & 63) ret 1 }  # sar rax,b
+  if c != '/' && c != '%' || b < 1 || b >= 1 << 62 { ret 0 }
+  rem = c == '%'
+  if b == 1 { if rem { emit("\x31\xc0") } ret 1 }
+  if 1 << k == b && k < 32 {                                     # power of two, rounding toward zero
+    emit("\x48\x8d\x88") e32(b - 1)                              # lea rcx,[rax+b-1]
+    emit("\x48\x85\xc0\x48\x0f\x49\xc8\x48\xc1\xf9") eb(k)       # test rax,rax; cmovns rcx,rax; sar rcx,k
+    if rem { emit("\x48\xc1\xe1") eb(k) emit("\x48\x29\xc8") }   # shl rcx,k; sub rax,rcx
+    else { emit("\x48\x89\xc8") }
+    ret 1
+  }
+  # Granlund & Montgomery, "Division by Invariant Integers using Multiplication", fig. 5.1
+  emit("\x48\x89\xc1\x48\xba") e64(divided(k, b) + 1)            # mov rcx,rax; mov rdx,m
+  emit("\x48\xf7\xea\x48\x01\xca\x48\xc1\xfa") eb(k - 1)         # imul rdx; add rdx,rcx; sar rdx,k-1
+  emit("\x48\x89\xc8\x48\xc1\xf8\x3f\x48\x29\xc2")               # rdx -= rcx>>63: rdx = quotient
+  if !rem { emit("\x48\x89\xd0") ret 1 }
+  if small(b) { emit("\x48\x69\xd2") e32(b) }                    # imul rdx,rdx,b
+  else { emit("\x48\xb8") e64(b) emit("\x48\x0f\xaf\xd0") }      # mov rax,b; imul rdx,rax
+  emit("\x48\x29\xd1\x48\x89\xc8")                               # rax = rcx - rdx
+  ret 1
+}
+fn fold(o: Op, x, y) {                                 # 1 and the result in $folded, or 0
+  c = o.place
+  if c == '+' { x = x + y } else if c == '-' { x = x - y } else if c == '*' { x = x * y }
+  else if c == '&' { x = x & y } else if c == '|' { x = x | y } else if c == '^' { x = x ^ y }
+  else if c == '<' + TWICE { x = x << y } else if c == '>' + TWICE { x = x >> y }
+  else if c == '=' + TWO { x = x == y } else if c == '!' + TWO { x = x != y }
+  else if c == '<' { x = x < y } else if c == '>' { x = x > y } else if c == '<' + TWO { x = x <= y } else if c == '>' + TWO { x = x >= y }
+  else { ret 0 }                                       # / and % keep their run-time behaviour
+  $folded = x ret 1
+}
+fn float_op(o: Op, ty, rt, at, calls, mid) {
+  if !len(o.fcode) { ret die1(E_TYPE, "'%s' needs integers", addr(o.name)) }
+  if ty >= STRUCT || rt >= STRUCT { ret die(E_TYPE, "a struct is not a number") }
+  constant_r = $x_at == mid && $x_end == $here
+  if constant_r || $y_at == mid && $y_end == $here {
+    drop(ty, at) if ty != FLOAT { to_float(0) }
+    if constant_r { movimm($x) emit("\x66\x48\x0f\x6e\xc8") }
+    else if $y.r >= 0 && o.prec > 8 { emit("\xf2\x41\x0f") eb(o.fcode[2]) eb(0xc0 | $y.r & 7) ret FLOAT }   # op xmm0,xmmN
+    else { fload_to(1, $y) }
+  } else {
+    if rt == FLOAT { emit("\x66\x0f\x28\xc8") } else { to_float(1) }
+    unspill(ty, at, calls, 0) if ty != FLOAT { to_float(0) }
+  }
+  emit(o.fcode)
+  if o.prec > 8 { ret FLOAT }
+  if o.prec == 7 { compared(7, o.fcode[5]) }
+  ret INT
+}
+fn after_test(o: Op) { if o.prec == 6 || o.prec == 7 { emit_bytes(addr(o.code) + 3, 6) compared(6, o.code[4]) } }
+fn int_op(o: Op, at, calls, mid, begin, constant_l, a) {
+  rr = o.rr
+  if $c_at == mid && $c_end == $here {                 # the right side is a constant
+    b = $c
+    if constant_l && fold(o, a, b) { drop(INT, at) rewind_to(begin) ret constant($folded) }
+    if !o.imm { drop(INT, at) if !by_constant(o, b) { rcx_const(b) emit(o.code) } ret 0 }
+    if small(b) { drop(INT, at) eb(0x48) eb(o.imm) e32(b) ret after_test(o) }   # op rax,imm32
+  } else if $v_at == mid && $v_end == $here {          # a variable
+    r = $v.r if rr && r >= 0 { drop(INT, at) op3(0x48 | r >> 3 << 2, rr, 0xc0 | (r & 7) << 3) ret after_test(o) }   # op rax,reg
+  } else if rr && o.place != '-' && in_tmp(INT, calls) {
+    r = use_tmp(INT, at)
+    if o.prec == 6 || o.prec == 7 { op3(0x48 | r >> 3, 0x39, 0xc0 | r & 7) } else { op3(0x48 | r >> 3 << 2, rr, 0xc0 | (r & 7) << 3) }
+    ret after_test(o)
+  }
+  to_rcx(at, calls, mid) emit(o.code) if o.prec == 6 || o.prec == 7 { compared(6, o.code[4]) }
+}
+fn climb(min) {
+  begin = $here deeper() ty = primary() o = opp(peek($op * 8 + OPS))
+  while o && o.prec >= min && !$failed {
+    next()
+    if o.prec < 3 {                                    # short circuit
+      coerce(ty, INT) truth() emit("\x48\x85\xc0")
+      if o.prec == 1 { at = jump("\x0f\x85") } else { at = jump("\x0f\x84") }
+      coerce(climb(o.prec + 1), INT) truth() label(at) ty = INT
+    } else {
+      constant_l = ty == INT && $c_at == begin && $c_end == $here a = $c
+      at = spill(ty) calls = $calls mid = $here rt = climb(o.prec + 1)
+      if ty == STR || rt == STR { ty = str_op(o, ty, rt) }
+      else if ty == FLOAT || rt == FLOAT { ty = float_op(o, ty, rt, at, calls, mid) }
+      else { int_op(o, at, calls, mid, begin, constant_l, a) ty = INT }
+    }
+    o = opp(peek($op * 8 + OPS))
+  }
+  $deep = $deep - 1 ret ty
+}
+fn expr() { ret climb(1) }
+
+# ---------- statements ----------
+fn block() {
+  want('{') $nest = $nest + 1 deeper()
+  while $op != '}' && !$failed {
+    if $t == T_EOF { if $force { warn("repaired: added '}' at the end of the file", 0, 0) $op = '}' $src = $s } else { die(E_SYNTAX, "missing '}'") } }
+    else { guarded(0) }
+  }
+  $blockend = $src $nest = $nest - 1 $deep = $deep - 1 eat('}')
+}
+fn char_out(c) {                                       # print one character
+  over = jump("\xe9") at = $here eb(c) patch(over, $here)
+  emit("\x48\xbe") e64(runs_at(at)) emit("\xba\x01\x00\x00\x00") call_runtime($rt_str)
+}
+fn statement() {
+  t = $t
+  if t == T_ID { ret name_statement() }
+  if t == T_GLO { if global_set() { ret 0 } ret expression_statement() }
+  if t == K_IF { ret if_statement() }
+  if t == K_RET {
+    next() if $rty < 0 { ret die(E_SYNTAX, "ret outside a function") }
+    coerce(expr(), $rty) at = jump("\xe9") poke(at, $rets) $rets = at ret 0   # chained, patched in finish()
+  }
+  if t == K_WHILE {
+    next() forget() top = $here int_expr() no = jump_false() block() patch(jump("\xe9"), top) ret label(no)
+  }
+  if t == K_PRINT {
+    more = 1
+    while more {
+      next() ty = expr() to = $rt_int if ty == FLOAT { to = $rt_flt } if ty == STR { to = $rt_pstr }
+      call_runtime(to) more = $op == ',' if more { char_out(' ') }
+    }
+    ret char_out('\n')
+  }
+  if t == K_REWRITE {                                  # nobody looks at the answer: complain if it is refused
+    rewriting() emit("\x48\x85\xc0") no = jump("\x0f\x84") hook("refused", 0) ret label(no)
+  }
+  expression_statement()
+}
+fn if_statement() {
+  next() int_expr() no = jump_false() block()
+  if $t == K_ELSE {
+    next() end = jump("\xe9") label(no)
+    if $t == K_IF { deeper() if_statement() $deep = $deep - 1 } else { block() }
+    no = end
+  }
+  label(no)
+}
+fn name_statement() {
+  hold() s = $s n = $n next()
+  if $op == '=' {                                      # name = value
+    $aside = $aside - ASIDE next() ty = expr() v = find_var(s, n)
+    if v { coerce(ty, v.ty) } else { v = new_var(s, n, ty) }   # the first assignment fixes the type
+    ret put_away(v)
+  }
+  back() expression_statement()
+}
+fn expression_statement() {
+  expr() if $op != '=' { ret 0 }                       # p.field = value, a[i] = value
+  if !$m_end || $m_end != $here { ret die(E_SYNTAX, "cannot assign to this") }
+  elem = $m_elem d = $m_d to = $m_ty next() rewind_to($m_at) if elem { emit("\x48\x8d\x04\xc8") d = 0 }   # lea rax,[rax+rcx*8]
+  at = spill(INT) calls = $calls mid = $here ty = expr()
+  constant_r = $c_at == mid && $c_end == $here variable_r = $v_at == mid && $v_end == $here
+  coerce(ty, to)
+  if to != FLOAT && (constant_r || variable_r) { drop(INT, at) emit("\x48\x89\xc1") if constant_r { movimm($c) } else { load_to(0, $v) } }
+  else { unspill(INT, at, calls, 1) }
+  if to == FLOAT { emit("\xf2\x0f\x11\x81") } else { emit("\x48\x89\x81") } e32(d)   # mov [rcx+d],value
+}
+
+# ---------- code that calls the compiler ----------
+# Calls the function whose slot is in rcx on the compiler's own stack, with up to two pushed
+# arguments and one in rax. Only programs that need it contain it.
+fn core_call() {
+  over = jump("\xe9") $rt_core = $here
+  emit("\x55\x48\x89\xe5\xbc") e32(STACK_TOP)          # push rbp; mov rbp,rsp; mov esp,imm32
+  emit("\xff\x75\x18\xff\x75\x10\xff\x11\xc9\xc3")     # push [rbp+24]; push [rbp+16]; call [rcx]; leave; ret
+  patch(over, $here)
+}
+fn hook(name: str, nargs) {
+  if $lib { ret die(E_SYNTAX, "the compiler cannot do this to itself while it runs") }
+  if !$rt_core { core_call() }
+  if !$carries { $carries = 1 lib_slot("boot") }       # a built program has to begin with that
+  $calls = $calls + 1 f = lib_slot(name)
+  eb(0xb9) e32(TAB_BASE + 8 * f) call_runtime($rt_core) if nargs > 1 { emit("\x48\x81\xc4") e32(8 * (nargs - 1)) }   # mov ecx,imm32
+}
+fn enter_unit() {                                      # run the top-level code of the new source, if there is any
+  emit("\x48\x8b\x14\x25") e32(TAB_BASE + 8 * lib_slot("$entry")) emit("\x48\x85\xd2\x74\x04\x50\xff\xd2\x58")   # mov rdx,[slot]; test rdx,rdx; jz end; push rax; call rdx; pop rax
+}
+fn rewriting() {                                       # rewrite SOURCE [try CHECK [within MS]]: 0 if the new source is in place, else an error code
+  next() if expr() != STR { ret die(E_TYPE, "rewrite needs a string of Orbit source") }
+  if $t != K_TRY { hook("rewrite_now", 1) enter_unit() forget() ret INT }
+  next() eb(0x50) limit = jump("\xe9") check = $here                    # push rax; the check is written first but runs last
+  enter_unit() forget() int_expr() hook("trial_verdict", 1)
+  label(limit) if $t == K_WITHIN { next() int_expr() } else { movimm(1000) }
+  emit("\x50\x48\x8b\x44\x24\x08") hook("trial_begin", 1)               # push rax; mov rax,[rsp+8]
+  emit("\x48\x85\xc0") patch(jump("\x0f\x84"), check)                   # test rax,rax; jz check: this is the copy
+  hook("trial_end", 3) enter_unit() forget() ret INT
+}
+
+# ---------- functions ----------
+fn nops(n) {
+  while n > 0 {
+    k = n if k > 9 { k = 9 } n = n - k
+    emit_bytes(addr("\x90\x66\x90\x0f\x1f\x00\x0f\x1f\x40\x00\x0f\x1f\x44\x00\x00\x66\x0f\x1f\x44\x00\x00\x0f\x1f\x80\x00\x00\x00\x00\x0f\x1f\x84\x00\x00\x00\x00\x00\x66\x0f\x1f\x84\x00\x00\x00\x00\x00") + k * (k - 1) / 2, k)
+  }
+}
+# The prologue leaves room to save the integer registers, then for a jump to anything less
+# common. finish() fills it in once the variables are known.
+const SAVES = 4 * NREG
+fn prologue() { forget() emit("\x55\x48\x89\xe5\x48\x81\xec") at = $here e32(0) nops(SAVES + 5) ret at }   # push rbp; mov rbp,rsp; sub rsp,imm32
+fn keep_regs(which, restore) {                         # which: 0 integers, 1 floats, 2 all
+  v = varp(0) end = varp($nv)
+  while v < end { if v.r >= 0 && (which == 2 || which == (v.ty == FLOAT)) { keep_reg(v, restore) } v = v + VAR }
+}
+fn finish(at) {
+  set4(at, $nv * 8 + 15 & -16) hole = $rets
+  while hole { before = peek(hole) & 0xffffffff patch(hole, $here) hole = before }
+  keep_regs(2, 1) emit("\xc9\xc3")
+  cold = $here keep_regs(1, 0) v = varp(0) end = varp($nv)          # float registers and variables that start at 0
+  while v < end {
+    if v.zero {
+      r = v.r rr = 0xc0 | (r & 7) << 3 | r & 7
+      if r < 0 { emit("\x48\xc7\x85") e32(v.off) e32(0) }           # mov qword [rbp+off],0
+      else if v.ty == FLOAT { emit("\x45\x0f\x57") eb(rr) }         # xorps
+      else if r > 7 { op3(0x4d, 0x31, rr) } else { op3(0x48, 0x31, rr) }   # xor
+    }
+    v = v + VAR
+  }
+  extra = $here > cold body = at + 4 + SAVES + 5
+  if extra { patch(jump("\xe9"), body) }
+  stop = $here first = peek(body) $here = at + 4 keep_regs(0, 0)
+  if extra { nops(body - 5 - $here) patch(jump("\xe9"), cold) } else { nops(body - $here) }
+  poke(body, first) $here = stop                       # code is written 8 bytes at a time
+}
+# (a, b: type) -> type, into $params: how many, the type of the result, then name, length and type of each
+fn signature() {                                       # 0 if there is a mistake
+  P = $params clear(P, 784) want('(')
+  if !eat(')') {
+    more = 1
+    while more && !$failed {
+      if $t != T_ID { ret die(E_SYNTAX, "bad parameter") }
+      n = P[0] if n == MAXARG { ret die(E_LIMIT, "too many parameters") }
+      p = P + 16
+      while p < P + 16 + n * 24 { if p[1] == $n && same(p[0], $s, $n) { ret die2(E_SYNTAX, "parameter '%.' is repeated", $s, $n) } p = p + 24 }
+      p[0] = $s p[1] = $n next() P[0] = n + 1
+      if eat(':') { p[2] = type_name() }
+      more = eat(',')
+    }
+    want(')')
+  }
+  if $op == ARROW { next() P[1] = type_name() }
+  ret !$failed
+}
+fn give_types(F: Fn) {                                 # what signature() has read
+  P = $params F.arity = P[0] F.rty = P[1] F.types = 0 i = 0 all = 0
+  while i < MAXARG { all = all | P[i * 3 + 4] i = i + 1 }
+  if all {
+    at = room(MAXARG * 2 + 8) F.types = at i = 0
+    while i < MAXARG { poke($text + at + i * 2, P[i * 3 + 4]) i = i + 1 }
+  }
+}
+fn same_types(F: Fn) {
+  P = $params i = 0 if F.rty != P[1] { ret 0 }
+  while i < MAXARG {
+    ty = INT if F.types { ty = peek($text + F.types + i * 2) & 0xffff }
+    if ty != P[i * 3 + 4] { ret 0 }
+    i = i + 1
+  }
+  ret 1
+}
+fn function() {                                        # fn name(a, b: type) -> type { ... }
+  text = $s fix = $t == K_FIXED
+  if fix { next() if $t != K_FN { ret die(E_SYNTAX, "expected fn after fixed") } }
+  next() if $t != T_ID { ret die(E_SYNTAX, "expected function name") }
+  s = $s n = $n line = $errline next() if !signature() { ret 0 }
+  P = $params count = P[0] f = fn_slot(s, n) F = fnp(f) if $failed { ret 0 }
+  if F.builtin { ret die2(E_CHANGED, "'%.' is built in", s, n) }
+  if F.fix && (F.defined || text - $text >= $added) { ret die2(E_CHANGED, "'%.' is fixed and cannot be replaced", s, n) }
+  if F.arity >= 0 && F.arity != count { ret die2(E_CHANGED, "'%.' has a different argument count elsewhere", s, n) }
+  if F.arity >= 0 && !same_types(F) {
+    if F.defined { ret die2(E_CHANGED, "'%.' was defined with other types", s, n) }
+    ret die2(E_TYPE, "'%.' uses types, so define it before calling it", s, n)
+  }
+  if f < $base_fn {                                    # older than this unit: be ready to put it back
+    if $nundo == MAXFN { ret die(E_LIMIT, "too many functions") }
+    u = $undo + $nundo * UNDO $nundo = $nundo + 1 poke(u, f) copy(u + 8, F, FN)
+  }
+  if F.arity < 0 { give_types(F) }
+  vars = $vars nv = $nv ni = $ni nf = $nf nest = $nest rets = $rets rty = $rty             # what is around it
+  open_scope(vars + MAXVAR * VAR, F.rty, -1)           # block() makes the nesting 0
+  entry = $here frame = prologue() p = P + 16 end = p + count * 24
+  while p < end { new_var(p[0], p[1], p[2]) p = p + 24 }
+  if count { put_away(varp(count - 1)) }               # the last one arrives in rax or xmm0
+  i = 0
+  while i < count - 1 {                                # the others were pushed
+    v = varp(i) r = v.r if r < 0 { r = 0 }
+    if r && v.ty == FLOAT { emit("\xf2\x44\x0f\x10") eb(0x85 | (r & 7) << 3) } else { op3(0x48 | r >> 3 << 2, 0x8b, 0x85 | (r & 7) << 3) }
+    e32(16 + 8 * (count - 2 - i)) if !r { store(v) }
+    i = i + 1
+  }
+  block() emit("\x31\xc0\x66\x0f\xef\xc0") finish(frame)             # fall off the end: 0
+  $vars = vars $nv = nv $ni = ni $nf = nf $nest = nest $rets = rets $rty = rty
+  if $failed { ret 0 }
+  F.text = text - $text F.tlen = $blockend - text F.line = line F.fix = fix F.defined = 1 F.entry = runs_at(entry)
+  if f >= $base_fn { poke(slot(f), F.entry) }          # an older one keeps running until the whole unit is right: commit()
+  if F.text < $added { F.home = F.text F.hlen = F.tlen }
+  else if $lib && !F.hlen { at = in_library(s, n) & 0xffffffff if at { F.home = at - 3 F.hlen = definition_end($text + at) - $text - F.home } }
+}
+fn open_scope(vars, rty, nest) { $vars = vars $nv = 0 $ni = 0 $nf = 0 $rets = 0 $rty = rty $nest = nest }
+
+# ---------- structs and constants ----------
+fn structure(summoned) {                               # struct Name { a, b: type }; summoned: by find_struct()
+  text = $s next() if $t != T_ID { ret die(E_SYNTAX, "expected a struct name") }
+  s = $s n = $n k = struct_known(s, n) if k < 0 && !summoned { k = find_struct(s, n) }
+  if k < 0 { k = add_struct(s, n) }                    # visible to its own fields
+  S = structp(k) known = S.done count = 0 equal = 1 if !known { clear(S + TYPES, 72) }
+  next() want('{') deeper()
+  while $op != '}' && !$failed {
+    if $t != T_ID { die(E_SYNTAX, "bad field in struct") }
+    if count == MAXARG { die(E_LIMIT, "too many fields") }
+    f = $s fl = $n next() ty = INT if eat(':') { ty = type_name() } eat(',')
+    p = S + FIELDS + count * 24
+    if $failed { }
+    else if known { if count >= S.n || p[2] != ty || p[1] != fl || !same($text + p[0], f, fl) { equal = 0 } }
+    else { p[0] = f - $text p[1] = fl p[2] = ty poke(S + TYPES + count * 2, ty) }
+    count = count + 1
+  }
+  end = $src $deep = $deep - 1 next() if $failed { ret 0 }
+  if !known { S.text = text - $text S.tlen = end - text S.n = count S.done = 1 ret 0 }
+  if !equal || count != S.n { die2(E_CHANGED, "struct '%.' already exists with other fields", s, n) }     # saying the same again is fine
+}
+fn same_text(a, b) { n = len(str_at(a)) ret n == len(str_at(b)) && (!n || same(a, b, n)) }     # two string constants
+fn constants() {                                       # const NAME = value, NAME = value ...: a name for a number or a string that is known now
+  more = 1
+  while more {
+    next() if $t != T_ID { ret die(E_SYNTAX, "expected a name for the constant") }
+    const_find($s, $n) constant_value() more = $op == ','
+  }
+}
+fn constant_value() {
+  s = $s n = $n line = $errline next() want('=')
+  begin = $here strings = $nlit forget() ty = expr() v = $c
+  if $x_at == begin && $x_end == $here { v = $x } else if $c_at != begin || $c_end != $here { ret die2(E_TYPE, "'%.' needs a value that is known when it is compiled", s, n) }
+  rewind_to(begin) if $failed { ret 0 }
+  end = $s while end > s && (peek8(end - 1) == ' ' || peek8(end - 1) == '\t' || peek8(end - 1) == 13 || peek8(end - 1) == '\n') { end = end - 1 }
+  k = const_known(s, n)
+  if k >= 0 {
+    C = constp(k) equal = C.ty == ty if equal { if ty == STR { equal = same_text(C.v + $delta, v + $delta) } else { equal = C.v == v } }
+    if !equal { ret die3(E_CHANGED, "'%.' has another value since line %d", s, n, C.line) }
+    $nlit = strings ret 0                              # saying the same again is fine
+  }
+  if $nconst == MAXCONST { ret die(E_LIMIT, "too many constants") }
+  k = $nconst $nconst = k + 1 C = constp(k)
+  C.name = s - $text C.nlen = n C.text = C.name C.tlen = end - s C.ty = ty C.line = line C.v = v C.lib = $lib enter(s, n, -1 - k)
+}
+
+# ---------- units ----------
+# A unit is one piece of source: a file, or the text given to `rewrite`. It compiles completely or
+# changes nothing: what it adds is cut off again at the marks taken when it began, and every
+# function it replaces is noted first. New versions of older functions take effect together, in
+# commit(): a unit may replace parts of the very compiler that is compiling it.
+fixed fn rollback() {
+  while $nundo { $nundo = $nundo - 1 u = $undo + $nundo * UNDO copy(fnp(peek(u)), u + 8, FN) }
+  while $nfn > $base_fn { $nfn = $nfn - 1 F = fnp($nfn) leave($text + F.name, F.nlen, $nfn + 1) }   # older names never depend on newer ones
+  while $nconst > $base_const { $nconst = $nconst - 1 C = constp($nconst) leave($text + C.name, C.nlen, -1 - $nconst) }
+  $here = $base_here $nlit = $base_lit $nstruct = $base_struct $ntext = $base_text if $rt_core >= $here { $rt_core = 0 }
+}
+fixed fn commit() {
+  i = 0 changed = 0
+  while i < $nundo { f = peek($undo + i * UNDO) F = fnp(f) changed = changed | F.lib poke(slot(f), F.entry) i = i + 1 }
+  $nundo = 0 if changed { setup() builtins() }         # the compiler has new parts: fill its tables again
+}
+fixed fn attempt(text, first_hoist) {                  # 0, or an error code and everything is as it was
+  $base_here = $here $base_lit = $nlit $base_fn = $nfn $base_struct = $nstruct $base_const = $nconst $base_text = $ntext
+  $nundo = 0 $wi = 0 $wf = 0 $deep = 0 $lib = 0 $failed = 0 $aside = ASIDES $params = PARAMS
+  if first_hoist { hoist(text) }
+  if !$failed { unit(text) }
+  if $failed { rollback() ret $failed }
+  commit() ret 0
+}
+fixed fn compile(text) { e = attempt(text, $force) if e && !$force { e = attempt(text, 1) } ret e }
+
+# The top-level code of a unit starts at its first statement; later definitions are jumped over.
+fn start_top() { if !$top_at { $top_at = $here $top_frame = prologue() } }
+fn definition(t) { ret t == K_FN || t == K_FIXED || t == K_STRUCT || t == K_CONST || t == K_CORE }
+fn define() {
+  if $t == K_CONST { ret constants() } if $t == K_STRUCT { ret structure(0) }
+  if $t != K_CORE { over = 0 if $top_at { over = jump("\xe9") } function() if over { patch(over, $here) } ret 0 }
+  next() $lib = 1                                      # core fn, core struct, ...: for the compiler this program carries
+  if $first { die(E_SYNTAX, "a program changes its compiler while it runs: give this definition to rewrite") }
+  if $t == T_GLO { s = $s n = $n next() want(':') ty = type_name() if fnp(global(s, n, ty)).rty != ty { die2(E_TYPE, "'%.' has another type", s, n) } }
+  else if definition($t) && $t != K_CORE { define() }
+  else { die(E_SYNTAX, "expected a definition after core") }
+  $lib = 0
+}
+fn item(top) {
+  if definition($t) { if top { ret define() } ret die(E_SYNTAX, "definitions go at the top level") }
+  if top { start_top() }
+  statement()
+}
+fn guarded(top) {                                      # one statement or definition; with --force a broken one is reported and skipped
+  if !$force { ret item(top) }
+  hold() here = $here rets = $rets nv = $nv ni = $ni nf = $nf nest = $nest top_at = $top_at deep = $deep
+  item(top) if !$failed { $aside = $aside - ASIDE ret 0 }
+  show() $failed = 0 back() $nv = nv $ni = ni $nf = nf $nest = nest $rets = rets $top_at = top_at $deep = deep $wi = 0 $wf = 0 rewind_to(here)
+  line = $errline depth = 0 problems = $problems more = 1
+  while more {                                         # skip the line and any block it opens
+    if $op == '{' { depth = depth + 1 }
+    if $op == '}' && !depth && !top { more = 0 }
+    else { if $op == '}' && depth { depth = depth - 1 } next() more = $t != T_EOF && ($errline == line || depth > 0) }
+  }
+  $problems = problems if top { start_top() }
+  warn_code("skipped a broken statement", line)
+}
+fn warn_code(what: str, line) {                        # print to stderr when reached
+  n = compose(OUT, 0, "orbit: %s (line %d)\n", addr(what), line, 0, 0, 0, 0)
+  over = jump("\xe9") at = $here emit_bytes(OUT, n) patch(over, $here)
+  emit("\x48\xbe") e64(runs_at(at)) eb(0xba) e32(n) emit("\xbf\x02\x00\x00\x00\xb8\x01\x00\x00\x00\x0f\x05")
+}
+fn unit(text) {                                        # $entry: where its top-level code starts, 0 if it has none
+  open_scope(VARS, -1, 0) $top_at = 0 $src = text $line = 1 $errline = 1 next()
+  while $t != T_EOF { guarded(1) }
+  if $top_at { finish($top_frame) }
+  i = $base_struct while i < $nstruct { S = structp(i) S.done = 1 i = i + 1 }   # one that --force skipped has no fields, for good
+  i = $base_fn while i < $nfn && !$failed { F = fnp(i) if !F.defined { missing(i, F) } i = i + 1 }   # a library function may add more of them
+  $entry = 0 if $top_at { $entry = runs_at($top_at) }
+}
+fn missing(f, F: Fn) {
+  s = $text + F.name n = F.nlen $errline = F.line
+  if F.lib { if library_fn(f, F, s, n) { ret 0 } }
+  if !$force || F.lib { ret die2(E_UNDEFINED, "function '%.' is never defined", s, n) }
+  warn("repaired: '%.' is never defined, calls to it return 0", s, n)
+  F.entry = runs_at($here) F.defined = 1 poke(slot(f), F.entry)
+  warn_code("called a missing function", F.line) emit("\x31\xc0\x66\x0f\xef\xc0\xc3")
+}
+fn library_fn(f, F: Fn, s, n) {                        # compile a function of the library; 0 if there is none of that name
+  if is(s, n, "own_source") {                          # source(): without rewrites, the text is a constant
+    F.defined = 1 F.entry = runs_at($here) poke(slot(f), F.entry)
+    if $carries || !$first { hook("program_source", 0) }
+    else {
+      s = $text + $main n = clen(s) at = LIT_BASE + $delta + $nlit + 8 if $nlit + n + 32 >= LIT_CAP { ret die(E_LIMIT, "program too large") }
+      copy(at, s, n) movimm(literal_end(at, at + n))
+    }
+    eb(0xc3) ret 1
+  }
+  if is(s, n, "argument") { $uses_args = 1 }
+  $lib = 1 at = in_library(s, n) kind = at >> 32 found = kind == 'f' || kind == 'F'
+  if found { $src = $text + (at & 0xffffffff) - 3 if kind == 'F' { $src = $src - 6 } $line = 1 next() function() }
+  $lib = 0 ret found
+}
+fn skip_block() {                                      # to behind the '}' that belongs to the '{' just read
+  p = $src depth = 1 c = peek8(p)
+  while c && depth {
+    if c == '\n' { $line = $line + 1 }
+    else if c == '{' { depth = depth + 1 } else if c == '}' { depth = depth - 1 }
+    else if c == '#' { while peek8(p + 1) && peek8(p + 1) != '\n' { p = p + 1 } }
+    else if c == '\'' && peek8(p + 1) {                # '{' is not a brace
+      p = p + 1 if peek8(p) == '\\' && peek8(p + 1) { p = p + 1 }
+      if peek8(p) == '\n' { $line = $line + 1 }
+    } else if c == '"' {
+      p = p + 1 c = peek8(p)
+      while c && c != '"' {
+        if c == '\n' { $line = $line + 1 } else if c == '\\' && peek8(p + 1) { p = p + 1 }
+        p = p + 1 c = peek8(p)
+      }
+      if !c { p = p - 1 }
+    }
+    p = p + 1 c = peek8(p)
+  }
+  $src = p
+}
+# Definitions may come in any order. Compiling in order works for most units and costs nothing
+# extra, so only when that fails is this run first: it learns the name of every struct, then their
+# fields, then every signature and "$x: type". Mistakes are left for the real pass to report.
+fn learn(pass) {
+  t = $t if t == K_CONST { ret constants() }           # one may be made of another: three passes, three chances
+  if t == K_STRUCT && pass == 1 { ret structure(0) }
+  if t == K_STRUCT && pass == 0 { next() if $t == T_ID && find_struct($s, $n) < 0 { add_struct($s, $n) } ret 0 }
+  s = $s n = $n if pass < 2 { ret 0 }
+  next()
+  if t == T_GLO { if $op == ':' { next() global(s, n, type_name()) } ret 0 }
+  if $t != T_ID { ret 0 }
+  s = $s n = $n next() if !signature() { ret 0 }
+  F = fnp(fn_slot(s, n)) if F.arity < 0 && !F.defined { give_types(F) }
+}
+fn hoist(text) {
+  quiet = $quiet $quiet = 1 open_scope(VARS, -1, 0) pass = 0
+  while pass < 3 && !$failed {
+    $src = text $line = 1 $errline = 1 next()
+    while $t != T_EOF {
+      inner = $t == K_CORE if inner { next() } if $t == K_FIXED { next() }
+      if $t == K_FN || $t == K_STRUCT || $t == K_CONST || $t == T_GLO {
+        hold() $lib = inner learn(pass) $lib = 0 $failed = 0 back() $here = $base_here $wi = 0 $wf = 0 $deep = 0
+      }
+      if $op == '{' { skip_block() }
+      next()
+    }
+    pass = pass + 1
+  }
+  $quiet = quiet
+}
+
+# ---------- images: a whole program in memory ----------
+# While a program is compiled, every table lies $delta above the place where the program will find
+# it. A rewrite works in place. A new program is put together APART from the running one.
+const R_CODE = 0, R_TAB = 1, R_LIT = 2, R_FNS = 3, R_STRUCT = 4, R_CONST = 5, R_TEXT = 6, R_HASH = 7, R_UNDO = 8, NREGION = 9
+const FIXED = 0x10, NOREPLACE = 0x100000, LAST = TEXT_BASE + TEXT_CAP
+fn regionp(r) -> Region { ret REGIONS + r * REGION }
+fn region(r, at, cap, prot, flags) { R = regionp(r) R.at = at R.cap = cap R.prot = prot R.flags = flags }
+fn regions() {                                         # prot: 1 read, 2 write, 4 execute; flags, for a file: 4 read, 2 write, 1 execute
+  region(R_CODE, CODE_BASE, CODE_CAP, 7, 5) region(R_TAB, TAB_BASE, MAXFN * 8, 3, 6) region(R_LIT, LIT_BASE, LIT_CAP, 3, 6)
+  region(R_FNS, FNS_BASE, MAXFN * FN, 3, 6) region(R_STRUCT, STR_BASE, MAXSTRUCT * STRUCTSIZE, 3, 6)
+  region(R_CONST, CONST_BASE, MAXCONST * CONST, 3, 6) region(R_TEXT, TEXT_BASE, TEXT_CAP, 3, 6)
+  region(R_HASH, HASH_BASE, HASHES * 8, 3, 0) region(R_UNDO, UNDO_BASE, MAXFN * UNDO, 3, 0)
+}
+fn used(r) {                                           # bytes
+  if r == R_CODE { ret runs_at($here) - CODE_BASE } if r == R_TAB { ret $nfn * 8 } if r == R_LIT { ret $nlit }
+  if r == R_FNS { ret $nfn * FN } if r == R_STRUCT { ret $nstruct * STRUCTSIZE } if r == R_CONST { ret $nconst * CONST }
+  if r == R_TEXT { ret $ntext }
+  ret 0
+}
+fn stored() { if $carries { ret R_TEXT } ret R_LIT }   # the last region that belongs into a file
+fn map(at, size, prot, how) { ret !size || sys(SYS_mmap, at, size, prot, 0x4022 | how, -1) == at }   # zeroed, private, and only paid for when touched
+fn enter_image(delta) {
+  $delta = delta $end = CODE_BASE + CODE_CAP - 64 + delta $tab = TAB_BASE + delta $fns = FNS_BASE + delta $structs = STR_BASE + delta
+  $consts = CONST_BASE + delta $hash = HASH_BASE + delta $undo = UNDO_BASE + delta $text = TEXT_BASE + delta
+}
+fn empty_image() {                                     # 0 if there is no room
+  regions() enter_image(APART) r = 0 ok = 1
+  while r < NREGION { R = regionp(r) ok = ok && map(R.at + APART, R.cap, R.prot, FIXED | NOREPLACE) r = r + 1 }
+  ret ok
+}
+fn builtins() {
+  k = 0
+  while k < $nbuilt {
+    b = builtp(k) f = fn_slot(addr(b.name), len(b.name)) F = fnp(f) k = k + 1
+    if F.builtin || !F.defined { F.builtin = k F.defined = 1 }
+  }
+}
+fn program() {                                         # compiles the text at $main; 0 or an error code
+  setup() $errline = 1 $here = CODE_BASE + $delta + HEADER $nfn = FIRSTFN $nlit = 0 $nstruct = 0 $nconst = 0 $added = $ntext $lib = 0 $failed = 0
+  $carries = 0 $uses_args = 0 $rt_core = 0 $indexed = 0 builtins() runtime()
+  $first = 1 e = compile($text + $main) $first = 0 $main_fns = $nfn
+  ret e
+}
+fn start_code(file) {                                  # keep the command line, boot(), the top-level code, exit(0)
+  start = $here if $uses_args || $carries { emit("\x48\x89\x24\x25") e32(TAB_BASE + 8 * ARGS) }   # mov [slot],rsp
+  if $carries && file { emit("\xff\x14\x25") e32(TAB_BASE + 8 * lib_slot("boot")) }
+  if $entry { call_runtime($entry + $delta) }
+  emit("\x31\xff\xb8\x3c\x00\x00\x00\x0f\x05") if $carries { hand_over(file) }
+  ret runs_at(start)
+}
+# What the compiler inside the new program must know when it wakes up.
+fn give(name: str, v) { f = fn_find(addr(name), len(name)) if f >= 0 { poke(slot(f), v) } }
+fn hand_over(file) {
+  $lib = 1
+  give("$here", runs_at($here)) give("$nlit", $nlit) give("$ntext", $ntext) give("$nfn", $nfn) give("$nstruct", $nstruct) give("$nconst", $nconst)
+  give("$core", $core) give("$ncore", $ncore) give("$main", $main) give("$nmain", $nmain) give("$added", $added) give("$main_fns", $main_fns)
+  give("$rt_str", runs_at($rt_str)) give("$rt_int", runs_at($rt_int)) give("$rt_flt", runs_at($rt_flt)) give("$rt_alloc", runs_at($rt_alloc))
+  give("$rt_keep", runs_at($rt_keep)) give("$rt_pstr", runs_at($rt_pstr)) give("$rt_istr", runs_at($rt_istr)) give("$rt_fstr", runs_at($rt_fstr))
+  give("$rt_core", runs_at($rt_core)) give("$carries", 1) give("$force", $force) give("$image", file)
+  $lib = 0
+}
+fn write_elf(fd, start) {                              # 0 or a negative error number
+  h = CODE_BASE + $delta p = h + 64 r = 0 off = 0 clear(h, HEADER)
+  while r <= stored() {
+    R = regionp(r) n = used(r)
+    if n {
+      p[0] = 1 | R.flags << 32 p[1] = off p[2] = R.at p[3] = R.at p[4] = n p[5] = n p[6] = 0x1000 p = p + 56 off = off + page(n)
+      at = R.at + $delta + n while at & 0xfff { poke8(at, 0) at = at + 1 }
+    }
+    r = r + 1
+  }
+  h[0] = 0x00010102464c457f h[2] = 0x00000001003e0002 h[3] = start h[4] = 64 h[6] = 0x0038004000000000 h[7] = (p - h - 64) / 56
+  q = h + 64
+  while q < p {
+    n = q[4] if q + 56 < p { n = page(n) }
+    e = put(fd, q[2] + $delta, n) if e { ret e } q = q + 56
+  }
+  ret 0
+}
+
+# ---------- the file this program came from: the source for `run`, the executable for a built one ----------
+const PATHS = 4000, OWN_ID = OWN + PATHS, OWN_MODE = OWN_ID + 40, OWN_UID = OWN_ID + 48, OWN_GID = OWN_ID + 56, ID = 40
+fn number_at(p) { ret peek(p) & 0xffffffff }
+fn identify(fd, id) {                                  # device, inode, size, time of last change: tells two versions of a file apart
+  st = SCRATCH clear(st, 144) sys(SYS_fstat, fd, st) id[0] = st[0] id[1] = st[1] id[2] = st[6] id[3] = st[11] id[4] = st[12]
+}
+fn regular(fd) { identify(fd, SCRATCH + 512) ret (peek(SCRATCH + 24) & 0170000) == 0100000 }
+fn origin(fd, name) {                                  # full path without symbolic links, so a later chdir does not matter
+  compose(BUF, 0, "/proc/self/fd/%d", fd, 0, 0, 0, 0, 0) n = sys(SYS_readlink, BUF, OWN, PATHS - 1)
+  if n <= 0 {                                          # no /proc: work it out from the name
+    n = 0 if peek8(name) != '/' { n = sys(SYS_getcwd, OWN, PATHS - 1) } if n < 0 { n = 0 }
+    if n { poke8(OWN + n - 1, '/') }
+    k = clen(name) if n + k < PATHS { copy(OWN + n, name, k) n = n + k } else { n = 0 }
+  }
+  poke8(OWN + n, 0) identify(fd, OWN_ID)
+  if n > 10 && starts(OWN + n - 10, " (deleted)") && sys(SYS_access, OWN) < 0 { poke8(OWN + n - 10, 0) }   # another copy has replaced the file since
+  if !regular(fd) { poke8(OWN, 0) }                    # nothing else can be replaced
+  poke(OWN_MODE, peek(SCRATCH + 24) & 0777) poke(OWN_UID, number_at(SCRATCH + 28)) poke(OWN_GID, number_at(SCRATCH + 32))
+}
+fn no_room() { s = "orbit: cannot reserve memory\n" put(2, addr(s), len(s)) quit(1) }
+fn boot() {                                            # the first thing a built program does if it carries the compiler
+  if !map(WORK, STACK_CAP, 3, FIXED | NOREPLACE) { no_room() }
+  p = peek(TAB_BASE + 8 * ARGS) name = addr("") p = p + 8 * peek(p) + 16
+  while peek(p) { p = p + 8 } p = p + 8                # behind argv and envp
+  while peek(p) { if peek(p) == 31 { name = peek(p + 8) } p = p + 16 }   # AT_EXECFN
+  fd = sys(SYS_open, "/proc/self/exe", 0x80000) if fd < 0 { fd = sys(SYS_open, name, 0x80000) }
+  if fd >= 0 { origin(fd, name) sys(SYS_close, fd) }
+}
+
+# ---------- a program that rewrites itself ----------
+$entry: int                                            # the top-level code of the last unit, 0 if there is none
+fixed fn refuse(code, f: str, a, b, c) { $entry = 0 $nmsg = compose(MSG, 0, f, a, b, c, 0, 0, 0) ret code }
+# A program starts with the tables as they were when it was built. Before the first rewrite, make
+# room behind them and build the others again.
+fixed fn wake() {
+  if $awake { ret 1 }
+  regions() enter_image(0) r = 0
+  while r < NREGION {
+    R = regionp(r) n = page(used(r)) if !map(R.at + n, R.cap - n, R.prot, FIXED | NOREPLACE) { refuse(0, "cannot reserve memory for a rewrite", 0, 0, 0) ret 0 }
+    r = r + 1
+  }
+  $here = page($here) $nlit = page($nlit)              # code came in pages that cannot be written
+  f = FIRSTFN while f < $nfn { F = fnp(f) f = f + 1 enter($text + F.name, F.nlen, f) }
+  k = 0 while k < $nconst { C = constp(k) enter($text + C.name, C.nlen, -1 - k) k = k + 1 }
+  setup() $awake = 1 ret 1
+}
+fixed fn rewrite_now(s: str) {                         # 0, or an error code and nothing has changed
+  $entry = 0 if !wake() { ret E_SYSTEM }
+  n = len(s) at = $ntext to = $text + at if n >= TEXT_CAP - 0x20000 - at { ret refuse(E_LIMIT, "the source is too large", 0, 0, 0) }
+  copy(to, addr(s), n) poke8(to + n, 0) if clen(to) != n { ret refuse(E_SYNTAX, "the source contains a zero byte", 0, 0, 0) }
+  $ntext = at + n + 1 force = $force $force = 0 e = compile(to) $force = force       # --force is for files; a rewrite is all or nothing
+  if e { $entry = 0 $ntext = at ret e }
+  $nmsg = 0 ret 0
+}
+fn refused() { complain("orbit: rewrite refused: %.\n", MSG, $nmsg, 0, 0) }
+fn last_message() -> str { ret str(MSG, $nmsg) }
+fn code_size() { wake() ret $here - CODE_BASE - HEADER }
+
+# The source of the whole program as it is now, or of its compiler: the original text with every
+# rewritten function in the place of the one it replaced, then whatever rewrites added. It is put
+# together behind the texts in use; the result is its length, -1 if there is no room.
+fn add(p, n) { if $into + n > $limit { $limit = 0 } else { copy($into, p, n) $into = $into + n } }
+fn add_text(w: str) { add(addr(w), len(w)) }
+fn whole(lib) {
+  out = $text + $ntext $into = out $limit = $text + TEXT_CAP - 0x10000 v = $undo n = 0 f = FIRSTFN      # $undo is not in use between units
+  while f < $nfn { F = fnp(f) if F.lib == lib && F.hlen && F.text != F.home { v[n] = f n = n + 1 } f = f + 1 }
+  gap = n / 2
+  while gap {                                          # in the order of the text
+    i = gap
+    while i < n {
+      f = v[i] F = fnp(f) j = i while j >= gap && fnp(v[j - gap]).home > F.home { v[j] = v[j - gap] j = j - gap }
+      v[j] = f i = i + 1
+    }
+    gap = gap / 2
+  }
+  from = $main end = from + $nmain if lib { from = $core end = from + $ncore }
+  i = 0 while i < n { F = fnp(v[i]) add($text + from, F.home - from) add($text + F.text, F.tlen) from = F.home + F.hlen i = i + 1 }
+  add($text + from, end - from) if $into > out && peek8($into - 1) != '\n' { add_text("\n") }
+  k = 0 while k < $nconst { C = constp(k) if C.lib == lib && C.text >= $added { add_text("const ") add($text + C.text, C.tlen) add_text("\n") } k = k + 1 }
+  k = 0 while k < $nstruct { S = structp(k) if S.lib == lib && S.text >= $added { add($text + S.text, S.tlen) add_text("\n") } k = k + 1 }
+  f = FIRSTFN
+  while f < $nfn {
+    F = fnp(f) ty = F.rty
+    if F.lib != lib || F.builtin { }
+    else if F.defined == 1 { if !F.hlen && F.tlen { add($text + F.text, F.tlen) add_text("\n") } }
+    else if ty != INT && !F.fix && (n || f >= $main_fns) {              # its first assignment may be gone
+      add($text + F.name, F.nlen) add_text(": ")
+      if ty == STR { add_text("str") } else if ty == FLOAT { add_text("float") } else { S = structp(ty - STRUCT) add($text + S.name, S.nlen) }
+      add_text("\n")
+    }
+    f = f + 1
+  }
+  if !$limit { ret -1 }
+  poke8($into, 0) ret $into - out
+}
+fn program_source() -> str { if wake() { n = whole(0) if n > 0 { ret str($text + $ntext, n) } } ret "" }
+fn source_of(name: str) -> str {                       # source("name"), or source("core name") for a part of the compiler
+  s = addr(name) n = len(name) if !n || !wake() { ret "" }
+  if n > 5 && starts(s, "core ") { s = s + 5 n = n - 5 $lib = 1 }
+  at = 0 size = 0 f = fn_find(s, n) k = struct_known(s, n) place = in_library(s, n) kind = place >> 32 $lib = 0
+  if f >= 0 && fnp(f).defined == 1 { F = fnp(f) at = F.text size = F.tlen }
+  else if k >= 0 { S = structp(k) at = S.text size = S.tlen }
+  else if kind == 'f' || kind == 'F' || kind == 's' {
+    at = (place & 0xffffffff) - 3 if kind == 'F' { at = at - 6 } if kind == 's' { at = at - 4 }
+    size = definition_end($text + at) - $text - at
+  }
+  ret str($text + at, size)
+}
+
+# ---------- try before adopting ----------
+# A child process, a copy of the whole program, installs the candidate and evaluates the check.
+# Whatever it does to memory is lost with it. A page shared with it brings back the verdict: the
+# state, an error code, how the program will know its saved file, and a message.
+const V_NONE = 0, V_REFUSED = 1, V_TRYING = 2, V_PASSED = 3, V_FAILED = 4
+fixed fn now() { sys(SYS_time, 1, BUF) ret peek(BUF) * 1000000000 + peek(BUF + 8) }
+# The child has no exit signal, so the program itself never sees it: not in a SIGCHLD handler, not in wait().
+fixed fn split() {
+  me = sys(SYS_getpid)                                 # if the program itself has forked, each process needs a page of its own
+  if !$verdict || $verdict_of != me { p = sys(SYS_mmap, 0, 4096, 3, 0x21, -1) if p < 0 && p > -4096 { ret p } $verdict = p $verdict_of = me }
+  $verdict[0] = V_NONE $verdict[3] = 0 pid = sys(SYS_clone)
+  if !pid { sys(SYS_prctl, 1, 9) if sys(SYS_getppid) != me { quit(0) } }   # die together with the parent
+  ret pid
+}
+fixed fn await(pid, ms) {                              # 1 if it had to be killed for being late; ms < 0: no limit. $status: how it ended
+  how = 0x40000001 if ms < 0 { how = 0x40000000 } if ms > 1000000000 { ms = 1000000000 }     # __WALL, WNOHANG
+  end = now() + ms * 1000000 nap = 40000 late = 0 poke(BUF + 32, 0)
+  while 1 {
+    r = sys(SYS_wait4, pid, BUF + 32, how) if r == pid || r < 0 && r != -4 { $status = number_at(BUF + 32) ret late }
+    if !r {
+      if now() >= end { sys(SYS_kill, pid, 9) late = 1 how = 0x40000000 }
+      else { poke(BUF, 0) poke(BUF + 8, nap) sys(SYS_nanosleep, BUF) if nap < 1000000 { nap = nap + nap / 4 } }
+    }
+  }
+}
+const LOAD = 0x20, EQ = 0x15, GT = 0x25, ANY = 0x45, END = 0x06, ALLOW = 0x7fff0000, KILL = 0x80000000   # a filter for system calls
+fixed fn rule(what, k, yes, no) { poke($rule, what | yes << 16 | no << 24 | k << 32) $rule = $rule + 8 }
+fixed fn allow(nr) { rule(EQ, nr, 0, 1) rule(END, ALLOW, 0, 0) }
+fixed fn allow_if(nr, arg, how, k) { rule(EQ, nr, 0, 4) rule(LOAD, 16 + 8 * arg, 0, 0) rule(how, k, 1, 0) rule(END, ALLOW, 0, 0) rule(END, KILL, 0, 0) }   # not if arg is `how` k
+# A trial may compute, allocate and read files. A system call that could reach outside of it ends it.
+fixed fn isolate() {
+  fd = sys(SYS_open, "/dev/null", 2) i = 0
+  while i < 3 { if fd < 0 { sys(SYS_close, i) } else { sys(SYS_dup2, fd, i) } i = i + 1 }
+  if sys(SYS_close_range, 3, 0xffffffff) < 0 { while i < 4096 { sys(SYS_close, i) i = i + 1 } }
+  # 1 GB more memory than now: find the limit that just allows that
+  lim = BUF sys(SYS_prlimit, 0, 9, 0, lim) low = 0 high = lim[0] if high < 0 || high > 1 << 46 { high = 1 << 46 }
+  while high - low > 1 << 25 {
+    lim[0] = low + (high - low) / 2 sys(SYS_prlimit, 0, 9, lim) p = sys(SYS_mmap, 0, 1 << 30, 0, 0x4022, -1)
+    if p < 0 && p > -4096 { low = lim[0] } else { sys(SYS_munmap, p, 1 << 30) high = lim[0] }
+  }
+  lim[0] = high lim[1] = high sys(SYS_prlimit, 0, 9, lim)
+  sys(SYS_prctl, 4)                                    # no core dump
+  $rule = SCRATCH rule(LOAD, 4, 0, 0) rule(EQ, 0xc000003e, 1, 0) rule(END, KILL, 0, 0) rule(LOAD, 0, 0, 0)
+  allow(SYS_read) allow(SYS_close) allow(4) allow(SYS_fstat) allow(8) allow(SYS_mmap) allow(SYS_mprotect) allow(SYS_munmap) allow(12) allow(17)
+  allow(SYS_nanosleep) allow(SYS_getpid) allow(SYS_exit) allow(96) allow(201) allow(SYS_time) allow(SYS_exit_group) allow(SYS_getrandom)
+  allow_if(SYS_write, 0, GT, 2)                        # printing, into /dev/null
+  allow_if(SYS_open, 1, ANY, 0x400643) allow_if(SYS_openat, 2, ANY, 0x400643)     # open for reading
+  rule(END, KILL, 0, 0)                                # everything else, x32 numbers included
+  poke(BUF, ($rule - SCRATCH) / 8) poke(BUF + 8, SCRATCH)
+  ret sys(SYS_prctl, 38, 1) == 0 && sys(SYS_prctl, 22, 2, BUF) == 0
+}
+fixed fn report_back(state, code) {                    # the last thing a child does
+  v = $verdict sys(SYS_mprotect, v, 4096, 3) v[1] = code v[7] = $nmsg copy(v + 64, MSG, 1024) v[0] = state quit(0)
+}
+fixed fn hear() { n = $verdict[7] & 1023 copy(MSG, $verdict + 64, n) $nmsg = n ret $verdict[1] }     # what the child had to say
+fixed fn trial_begin(s: str) {                         # 0 in the child; in the parent the child's number for trial_end
+  $entry = 0 if $trying { ret refuse(-1, "a trial cannot start another trial", 0, 0, 0) }
+  if !wake() { ret -1 }
+  pid = split() if pid < 0 { ret refuse(-1, "cannot start a trial: %s", addr(errtext(pid)), 0, 0) }
+  if pid { ret pid }
+  $trying = 1 if !isolate() { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot isolate a trial: this system has no seccomp filters", 0, 0, 0)) }
+  e = rewrite_now(s) if e { report_back(V_REFUSED, e) }
+  $verdict[0] = V_TRYING sys(SYS_mprotect, $verdict, 4096, 1)           # a stray write must not look like a verdict
+  ret 0
+}
+fixed fn trial_verdict(ok) { if ok { report_back(V_PASSED, 0) } report_back(V_FAILED, 0) }
+fn signal_text(n) -> str {
+  if n == 4 { ret "illegal instruction" } if n == 7 || n == 11 { ret "bad memory address" } if n == 8 { ret "division by zero or overflow" }
+  if n == 9 { ret "killed by the system" } if n == 31 { ret "a system call that is not allowed in a trial" }
+  ret "signal"
+}
+fixed fn trial_end(s: str, ms, pid) {
+  $entry = 0 if pid < 0 { ret E_SYSTEM }
+  limit = ms if limit < 0 { limit = 0 } late = await(pid, limit) state = $verdict[0] n = $status & 0x7f code = $status >> 8 & 255
+  if state == V_PASSED { ret rewrite_now(s) }          # the same source in the same state gives the same code
+  if state == V_REFUSED { ret hear() }
+  if state == V_FAILED { ret refuse(E_WRONG, "the check did not hold", 0, 0, 0) }
+  if late { ret refuse(E_SLOW, "still running after %d ms", ms, 0, 0) }
+  who = "the candidate" if state == V_NONE { who = "compiling the candidate" }
+  if n { ret refuse(E_CRASH, "%s crashed: %s (signal %d)", addr(who), addr(signal_text(n)), n) }
+  more = "" if code == 70 { more = " (out of memory)" }
+  ret refuse(E_CRASH, "%s ended the process with exit code %d%s", addr(who), code, addr(more))
+}
+
+# ---------- save the current version to the program's own file ----------
+# The new file is written without a name, so an interrupted save leaves nothing behind, and it is
+# complete on the disk before it takes the place of the old one in a single step.
+fixed fn replace_file(text, n, start) {                # 0, a negative error number, or 1: the file is not the one this program came from
+  id = BUF + 512 fd = sys(SYS_open, OWN, 0xa0000) if fd < 0 { ret fd }                       # O_CLOEXEC|O_NOFOLLOW
+  identify(fd, id) sys(SYS_close, fd) if !same(id, OWN_ID, ID) { ret 1 }
+  size = clen(OWN) copy(DIR, OWN, size + 1) k = size while k > 1 && peek8(DIR + k) != '/' { k = k - 1 } poke8(DIR + k, 0)
+  poke(BUF, 0) sys(SYS_getrandom, BUF, 8) r = peek(BUF) k = 0 while k < 16 { poke8(BUF + 16 + k, "0123456789abcdef"[r >> 4 * k & 15]) k = k + 1 }
+  copy(TMP, OWN, size) compose(TMP + size, 0, ".%..tmp", BUF + 16, 16, 0, 0, 0, 0) named = 0 e = 0
+  while named < 2 {                                    # with a name only where the file system knows no other way
+    if named { fd = sys(SYS_open, TMP, 0xa00c1, 0600) } else { fd = sys(SYS_open, DIR, 0x490001, 0600) }   # O_WRONLY|O_CLOEXEC, O_CREAT|O_EXCL|O_NOFOLLOW or O_TMPFILE
+    ok = fd >= 0
+    if ok {
+      sys(SYS_fchown, fd, peek(OWN_UID), peek(OWN_GID)) sys(SYS_fchmod, fd, peek(OWN_MODE))
+      if text { e = put(fd, text, n) } else { e = write_elf(fd, start) } if !e { e = sys(SYS_fsync, fd) }
+      if !e && !named {
+        compose(BUF, 0, "/proc/self/fd/%d", fd, 0, 0, 0, 0, 0)
+        ok = sys(SYS_linkat, fd, "", -100, TMP, 0x1000) >= 0 || sys(SYS_linkat, -100, BUF, -100, TMP, 0x400) >= 0
+      }
+      identify(fd, id) if ok { copy($verdict + 16, id, ID) }                                 # how the program will know its new file
+      sys(SYS_close, fd)                               # first: a file that is open for writing cannot be started
+    } else { e = fd }
+    if ok {
+      if !e { e = sys(SYS_rename, TMP, OWN) } if e { sys(SYS_unlink, TMP) ret e }
+      fd = sys(SYS_open, DIR, 0x90000) if fd < 0 { ret fd } ret sys(SYS_fsync, fd)
+    }
+    named = named + 1
+  }
+  ret e
+}
+fixed fn save_child() {                                # works on a copy, so the running program is not touched
+  main = $text + $ntext n = whole(0) $ntext = $ntext + n + 1 own = $text + $ntext m = -1 if n >= 0 { m = whole(1) }
+  if m < 0 { report_back(V_REFUSED, refuse(E_LIMIT, "the program is too large", 0, 0, 0)) }
+  changed = m != $ncore || !same(own, $text + $core, m)
+  if changed && !$image { report_back(V_REFUSED, refuse(E_SYSTEM, "a program that has changed its compiler can only be saved as a built one", 0, 0, 0)) }
+  if !empty_image() { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot reserve memory to save", 0, 0, 0)) }
+  place_texts(own, m, main, n) $quiet = 1 e = program()              # what is saved is what `build` would make of the source
+  if e { copy(OUT, MSG, 1024) report_back(V_REFUSED, refuse(e, "the saved program would not compile: %.", OUT, $nmsg, 0)) }
+  if $image { r = replace_file(0, 0, start_code(1)) } else { r = replace_file($text + $main, n, 0) }
+  if r > 0 { refuse(0, "the file has changed since this program started", 0, 0, 0) } else if r { refuse(0, "cannot save: %s", addr(errtext(r)), 0, 0) }
+  if r { report_back(V_REFUSED, E_SYSTEM) }
+  $nmsg = 0 report_back(V_PASSED, 0)
+}
+fn place_texts(own, nown, main, nmain) {               # into an empty image: the source of the compiler, then that of the program
+  $core = 0 $ncore = nown $main = nown + 1 $nmain = nmain $ntext = $main + nmain + 1
+  copy($text, own, nown) poke8($text + nown, 0) if main { copy($text + $main, main, nmain) poke8($text + $main + nmain, 0) }
+}
+fixed fn save_program() {                              # 0, or an error code
+  if $trying { ret refuse(E_SYSTEM, "a trial cannot save", 0, 0, 0) } if !wake() { ret E_SYSTEM }
+  if peek8(OWN) != '/' { ret refuse(E_SYSTEM, "cannot tell which file this program came from", 0, 0, 0) }
+  pid = split() if !pid { save_child() } if pid < 0 { ret refuse(E_SYSTEM, "cannot save: %s", addr(errtext(pid)), 0, 0) }
+  await(pid, -1) id = BUF + 512 clear(id, ID) fd = sys(SYS_open, OWN, 0xa0000)       # the new file can be in place even if something failed after that
+  if fd >= 0 { identify(fd, id) sys(SYS_close, fd) } if same(id, $verdict + 16, ID) { copy(OWN_ID, id, ID) }
+  if $verdict[0] == V_PASSED { $nmsg = 0 ret 0 }
+  if $verdict[0] == V_REFUSED { ret hear() }
+  ret refuse(E_SYSTEM, "saving was interrupted", 0, 0, 0)
+}
+
+# ---------- the compiler as a program ----------
+# `run` has put the program together APART from the compiler. A few system calls in a page of their
+# own drop the compiler and move the program to where it belongs. The top-level code of the compiler
+# returns into that page instead of ending the process.
+fn later(nr, a, b, c, d, e) {
+  eb(0xbf) e32(a) eb(0xbe) e32(b) eb(0xba) e32(c) emit("\x41\xba") e32(d) emit("\x41\xb8") e32(e) eb(0xb8) e32(nr) emit("\x0f\x05")
+}
+fn launch(start, sp) {
+  at = sys(SYS_mmap, 0, 4096, 7, 0x22, -1) if at < 0 && at > -4096 { no_room() }
+  code = page(used(R_CODE)) last = stored() $here = at $end = at + 4000 r = 0
+  later(SYS_munmap, CODE_BASE, WORK - CODE_BASE, 0, 0, 0) later(SYS_munmap, STACK_TOP, LAST - STACK_TOP, 0, 0, 0)
+  if !$carries { later(SYS_munmap, WORK, STACK_CAP, 0, 0, 0) }
+  while r <= last { R = regionp(r) n = code if r { n = page(used(r)) } if n { later(SYS_mremap, R.at + APART, n, n, 3, R.at) } r = r + 1 }
+  later(SYS_munmap, CODE_BASE + APART, LAST - CODE_BASE, 0, 0, 0)
+  emit("\x48\xbc") e64(sp) eb(0xb8) e32(start) emit("\xff\xe0")         # mov rsp,sp; mov eax,start; jmp rax
+  poke(peek(TAB_BASE + 8 * ARGS) - 8, at)
+}
+fn command_line() {
+  sp = peek(TAB_BASE + 8 * ARGS) argc = peek(sp) run = arg(1) == "run" build = arg(1) == "build" ok = run || build
+  i = 2 rest = 0 out = 0 if !map(WORK, STACK_CAP, 3, FIXED | NOREPLACE) { no_room() }
+  while i < argc && !(run && rest) {                   # after the file, the rest is for the program
+    if arg(i) == "--force" { $force = 1 }
+    else if arg(i) == "-o" && i + 1 < argc { i = i + 1 out = i }
+    else if rest { ok = 0 } else { rest = i }
+    i = i + 1
+  }
+  if !ok || !rest || build != (out > 0) { complain("usage: orbit run [--force] FILE [ARGUMENTS] | orbit build [--force] FILE -o OUT\n", 0, 0, 0, 0) quit(2) }
+  if !empty_image() { no_room() }
+  file = arg(rest) library = source() place_texts(addr(library), len(library), 0, 0) $ntext = $main
+  fd = sys(SYS_open, file, 0x80000) n = fd
+  if fd >= 0 { n = 1 while n > 0 { n = sys(SYS_read, fd, $text + $ntext, TEXT_CAP - $ntext - 0x20000) if n > 0 { $ntext = $ntext + n } } }
+  if n >= 0 && $ntext >= TEXT_CAP - 0x20000 { n = -27 }
+  if n < 0 { complain("%s: %s\n", addr(file), addr(errtext(n)), 0, 0) quit(1) }
+  origin(fd, addr(file)) sys(SYS_close, fd) $nmain = $ntext - $main poke8($text + $ntext, 0) $ntext = $ntext + 1
+  if program() { show() quit(1) }
+  if $problems { complain("orbit: %d problem(s) reported above; the rest was compiled\n", $problems, 0, 0, 0) }
+  start = start_code(build) if $failed { show() quit(1) }
+  if run { sp = sp + 8 * rest poke(sp, argc - rest) ret launch(start, sp) }    # the program sees the command line as if it were the file
+  fd = sys(SYS_open, arg(out), 0x80241, 0755) e = fd   # O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC
+  if fd >= 0 { e = write_elf(fd, start) if regular(fd) { sys(SYS_fchmod, fd, 0755) } }
+  if e < 0 { complain("%s: %s\n", addr(arg(out)), addr(errtext(e)), 0, 0) quit(1) }
+}
+command_line()
