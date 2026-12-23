@@ -396,6 +396,33 @@ static size_t jump_false(void) {
 }
 static void truth(void) { if (cm.end!=len) E("\x48\x85\xc0\x0f\x95\xc0\x0f\xb6\xc0"); }   /* rax = rax != 0 */
 static void compared(int prec, int cc) { if (prec==6 || prec==7) { cm.end = len; cm.at = len-6; cm.cc = cc; } }
+/* rax = rax op b for a constant b, where that beats the general code */
+static int by_constant(const char *o, int64_t b) {
+    int k = 0; while (k<62 && (1LL<<k)<b) k++;                /* k = ceil(log2 b) */
+    if (o[0]=='*' && b==(int32_t)b) { E("\x48\x69\xc0"); e32(b); return 1; }          /* imul rax,rax,b */
+    if (o[0]=='<' && o[1]=='<') { E("\x48\xc1\xe0"); eb(b&63); return 1; }            /* shl rax,b */
+    if (o[0]=='>' && o[1]=='>') { E("\x48\xc1\xf8"); eb(b&63); return 1; }            /* sar rax,b */
+    if ((o[0]!='/' && o[0]!='%') || b<1 || b>=(1LL<<62)) return 0;
+    int rem = o[0]=='%';
+    if (b==1) { if (rem) E("\x31\xc0"); return 1; }
+    if ((1LL<<k)==b && k<32) {                                /* power of two, rounding toward zero */
+        E("\x48\x8d\x88"); e32(b-1);                          /* lea rcx,[rax+b-1] */
+        E("\x48\x85\xc0\x48\x0f\x49\xc8\x48\xc1\xf9"); eb(k); /* test rax,rax; cmovns rcx,rax; sar rcx,k */
+        if (rem) { E("\x48\xc1\xe1"); eb(k); E("\x48\x29\xc8"); }                     /* shl rcx,k; sub rax,rcx */
+        else E("\x48\x89\xc8");
+        return 1;
+    }
+    /* Granlund & Montgomery, "Division by Invariant Integers using Multiplication", fig. 5.1 */
+    uint64_t m = (uint64_t)(((unsigned __int128)1<<(63+k))/(uint64_t)b + 1);
+    E("\x48\x89\xc1\x48\xba"); e64(m);                        /* mov rcx,rax; mov rdx,m */
+    E("\x48\xf7\xea\x48\x01\xca\x48\xc1\xfa"); eb(k-1);       /* imul rdx; add rdx,rcx; sar rdx,k-1 */
+    E("\x48\x89\xc8\x48\xc1\xf8\x3f\x48\x29\xc2");            /* rdx -= rcx>>63: rdx = quotient */
+    if (!rem) { E("\x48\x89\xd0"); return 1; }
+    if (b==(int32_t)b) { E("\x48\x69\xd2"); e32(b); }         /* imul rdx,rdx,b */
+    else { E("\x48\xb8"); e64(b); E("\x48\x0f\xaf\xd0"); }    /* mov rax,b; imul rdx,rax */
+    E("\x48\x29\xd1\x48\x89\xc8");                            /* rax = rcx - rdx */
+    return 1;
+}
 static int fold(const char *o, int64_t a, int64_t b, int64_t *r) {
     uint64_t x = a, y = b;
     switch (o[0]) {
@@ -451,6 +478,8 @@ static int climb(int min) {
         int64_t r, b = lc.val; int v = lv.v, p = bin[i].prec, cc = p==6||p==7 ? (uint8_t)bin[i].code[4] : 0;
         int rconst = lc.at==mid && lc.end==len, rvar = lv.at==mid && lv.end==len;
         if (lconst && rconst && fold(bin[i].op,a,b,&r)) { rewind_to(begin); constant(r); }
+        else if (rconst && !bin[i].imm && (rewind_to(save), by_constant(bin[i].op,b))) ;
+        else if (rconst && !bin[i].imm) { rcx_const(b); emit(bin[i].code, bin[i].n); }
         else if (bin[i].imm && rconst && b==(int32_t)b) {     /* op rax,imm32 */
             rewind_to(save); eb(0x48); eb(bin[i].imm); e32(b);
             if (p==6||p==7) emit(bin[i].code+3, 6);
