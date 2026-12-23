@@ -430,7 +430,7 @@ fn eat(c) { if $op == c { next() ret 1 } ret 0 }
 fn want(c) {
   if $op == c { ret next() }
   # --force: a closer missing at the end of a line has one obvious place to go
-  if $force && (c == ')' || c == ']') && ($t == T_EOF || $errline > $prevline || $op == '{' || $op == '}') {
+  if $force && !$failed && (c == ')' || c == ']') && ($t == T_EOF || $errline > $prevline || $op == '{' || $op == '}') {
     at = $errline $errline = $prevline warn("repaired: added '%.'", spelled(c), 1) $errline = at ret 0
   }
   die2(E_SYNTAX, "expected '%.'", spelled(c), 1)
@@ -843,7 +843,7 @@ fn name() {                                            # a variable, a constant,
   if F.builtin { ret builtin(builtp(F.builtin - 1)) }
   types = 0 if F.types { types = $text + F.types }
   c = args(types, 1) $calls = $calls + 1
-  if F.arity < 0 { F.arity = c } else if F.arity != c { die3(E_TYPE, "'%.' takes %d argument(s)", s, n, F.arity) }
+  if F.arity < 0 && !$failed { F.arity = c } if F.arity != c { die3(E_TYPE, "'%.' takes %d argument(s)", s, n, F.arity) }
   call_slot(k, c)
   ret F.rty
 }
@@ -1102,7 +1102,8 @@ fn core_call() {
   patch(over, $here)
 }
 fn hook(name: str, nargs) {
-  if $lib { ret die(E_SYNTAX, "the compiler cannot do this to itself while it runs") }
+  if $lib { die(E_SYNTAX, "the compiler cannot do this to itself while it runs") }
+  if $failed { ret 0 }
   if !$rt_core { core_call() }
   if !$carries { $carries = 1 lib_slot("boot") }       # a built program has to begin with that
   $calls = $calls + 1 f = lib_slot(name)
@@ -1399,8 +1400,10 @@ fn skip_block() {                                      # to behind the '}' that 
 # fields, then every signature and "$x: type". Mistakes are left for the real pass to report.
 fn learn(pass) {
   t = $t if t == K_CONST { ret constants() }           # one may be made of another: three passes, three chances
-  if t == K_STRUCT && pass == 1 { ret structure(0) }
-  if t == K_STRUCT && pass == 0 { next() if $t == T_ID && find_struct($s, $n) < 0 { add_struct($s, $n) } ret 0 }
+  if t == K_STRUCT {
+    if pass == 1 { structure(0) } if pass == 0 { next() if $t == T_ID && find_struct($s, $n) < 0 { add_struct($s, $n) } }
+    ret 0
+  }
   s = $s n = $n if pass < 2 { ret 0 }
   next()
   if t == T_GLO { if $op == ':' { next() global(s, n, type_name()) } ret 0 }
