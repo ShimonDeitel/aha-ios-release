@@ -1,0 +1,61 @@
+# Damages its own source at random, thousands of times in one process, and offers the
+# result to itself. Whatever was refused must have changed nothing.
+$seed = 1                                          # tests/rewrite.py puts other numbers here
+fn rnd(n) { $seed = ($seed * 1103515245 + 12345) & 2147483647  ret ($seed >> 8) % n }
+
+$g = 7  $f = 2.5  $s = "glob"
+# the functions that get damaged
+struct P { a, b: float, s: str, next: P }
+fn add(a, b) { ret a + b }
+fn mix(a, x: float) -> float { y = x * 2.0  if a > 3 { y = y + a } else { y = -y }  while a > 0 { y = y + 0.5  a = a - 1 }  ret y }
+fn word(s: str, n) -> str { r = ""  while n > 0 { r = r + s  n = n - 1 }  ret r + str(n) + str(1.5) }
+fn point(n) -> P { p = P()  p.a = n  p.b = 1.5  p.s = "p" + str(n)  if n { p.next = point(n - 1) }  ret p }
+fn sum(p: P) { t = 0  while p { t = t + p.a + int(p.b) + len(p.s)  p = p.next }  ret t }
+fn table(n) { a = alloc(8 * n + 8)  i = 0  while i < n { a[i] = i * i  i = i + 1 }  ret a[n - 1] + peek8(addr("xyz") + 1) + "abc"[1] }
+fn glob(k) { $g = $g + k  $f = $f + 0.5  $s = cut($s + "!", 0, 5)  ret $g * 10 + int($f) + len($s) + find("needle", "dle") }
+函 tail(a, b) { 若 a == 0 || b >= 10 && !b { 返 0x1f } 否 若 b % 3 { 返 a / 7 << 2 } 返 整("12") }
+
+fixed fn state() -> str {                          # what all of them do, as one string
+  $g = 7  $f = 2.5  $s = "glob"
+  ret str(add(3, 4)) + "," + str(mix(5, 1.25)) + "," + word("ab", 3) + "," + str(sum(point(4))) + "," + str(table(9)) + "," + str(glob(5)) + "," + str(tail(9, 4))
+}
+fn name(i) -> str { ret cut("add  mix  word pointsum  tableglob tail P    ", i * 5, i * 5 + find("    ", " ") + size(i)) }
+fn size(i) { if i == 0 || i == 1 || i == 4 { ret 3 } if i == 3 || i == 5 { ret 5 } if i == 8 { ret 1 } ret 4 }
+fn piece(i) -> str {                               # something to put in the wrong place
+  if i < 9 { ret source(name(i)) }
+  ret cut("{   }   (   )   \"   fn  if  ret while-   1.5 $s  $q =:  floatstr 9999\\   #   \n   [0] .s  ,   struct;  ->  &&  \xff   改   函   ", (i - 9) * 4, (i - 9) * 4 + 4)
+}
+fn damage(s: str) -> str {
+  k = rnd(5)  a = rnd(len(s) + 1)  b = a + rnd(9)
+  if k == 0 { ret cut(s, 0, a) + cut(s, b, len(s)) }                          # drop some
+  if k == 1 { ret cut(s, 0, a) + piece(rnd(43)) + cut(s, a, len(s)) }         # insert
+  if k == 2 { ret cut(s, 0, b) + cut(s, a, len(s)) }                          # repeat some
+  if k == 3 { c = rnd(len(s) + 1) ret cut(s, 0, a) + cut(s, c, c + 9) + cut(s, b, len(s)) }   # copy from elsewhere
+  ret cut(s, 0, a)                                                            # cut off
+}
+fn fail(what: str, s: str) { pt "FAILED:", what, "after offering:"  pt s  pt "why:", why()  sys(60, 1) }
+
+want = state()  whole = source()  adopted = 0  refused = alloc(80)  i = 0
+while i < 4000 {
+  good = source(name(rnd(8)))  s = damage(good)  n = rnd(3)
+  while n { s = damage(s)  n = n - 1 }
+  e = rewrite s try 1 within 300
+  if e == 0 {                                      # still a program: put the good one back
+    adopted = adopted + 1
+    if rewrite good { fail("cannot go back", s) }
+    whole = source()
+  } else {
+    refused[e] = refused[e] + 1
+    if e <= 5 {                                    # refused by the compiler: without a trial the answer must be the same
+      m = why()  size = codesize()
+      if (rewrite s) != e || why() != m { fail("another answer without a trial", s) }
+      if codesize() != size { fail("code was left behind", s) }
+    }
+    if source() != whole { fail("the source changed", s) }
+  }
+  if state() != want { fail("the functions changed", s) }
+  i = i + 1
+}
+pt "adopted", adopted, "refused for syntax", refused[1], "types", refused[2], "signature", refused[3], "undefined", refused[4], "limit", refused[5], "crash", refused[7], "time", refused[8]
+if adopted == 0 || refused[1] == 0 || refused[2] == 0 || refused[3] == 0 || refused[4] == 0 { fail("one kind never happened", "") }
+pt "selffuzz ok"

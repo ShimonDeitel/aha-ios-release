@@ -90,12 +90,12 @@ enum { INT, FLOAT, STR, STRUCT };
 typedef struct {
     const char *name, *text;                                  /* text: the current source, "fn name(...) {...}" */
     int nlen, tlen, arity, defined, line, home, hlen;         /* home, hlen: where the first unit defines it, from TEXT_BASE */
-    int16_t rty, pty[MAXARG]; uint8_t lib, builtin, fixed;    /* lib: belongs to the library, not to the program */
+    int16_t rty, pty[MAXARG]; uint8_t lib, builtin, fixed;    /* lib: belongs to the library, not to the program;
+                                                                 fixed, for a global variable: the program declares its type */
 } Fn;
 enum { GLOBAL = 2 };                                          /* `defined` of a global variable: its slot holds the value */
 #define MAXSTRUCT 4096
-#define MAXFIELD  64
-typedef struct { const char *name, *text; int nlen, tlen, n, done; struct { const char *s; int n, ty; } f[MAXFIELD]; } Struct;
+typedef struct { const char *name, *text; int nlen, tlen, n, done; struct { const char *s; int n, ty; } f[MAXARG]; } Struct;
 static Struct *const structs = (Struct*)STR_BASE; static int nstruct;
 static Fn *const fns = (Fn*)FNS_BASE; static int nfn;         /* slots 0 and 1 hold the heap cells, 2 where print goes */
 enum { SINK = 2, FIRSTFN = 3 };
@@ -103,7 +103,8 @@ static int *const hmap = (int*)HASH_BASE;                     /* open addressing
 _Static_assert(MAXFN*sizeof(Fn) <= STR_BASE-FNS_BASE && MAXSTRUCT*sizeof(Struct) <= HASH_BASE-STR_BASE, "tables overlap");
 
 static const char *src; static int line = 1, errline = 1, prevline = 1;
-static int force, problems, lib, quiet, carries;             /* carries: the program needs the compiler while it runs */
+static int force, problems, lib, quiet, first, carries;      /* first: compiling the program itself, not a rewrite */
+/* carries: the program needs the compiler while it runs */
 static void **recover;                                        /* where die() goes; NULL ends the process */
 static char msg[1024]; static int errcode;                    /* the last error, for the program that caused it */
 /* error codes a running program sees; the message says the rest */
@@ -388,7 +389,8 @@ static void runtime(void) {
       "\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8\xc9\xc3");
     /* rt_keep: rsi=ptr, rdx=len -> rax=new string holding a copy */
     rt_keep = len;
-    E("\x56\x52\x48\x8d\x42\x09");                           /* push rsi; push rdx; lea rax,[rdx+9] */
+    E("\x48\x85\xd2\x79\x02\x31\xd2"                       /* test rdx,rdx; jns +2; xor edx,edx */
+      "\x56\x52\x48\x8d\x42\x09");                         /* push rsi; push rdx; lea rax,[rdx+9] */
     patch(jmp32("\xe8",1), rt_alloc);
     E("\x59\x5e\x48\x89\x08\x48\x8d\x78\x08"                /* pop rcx; pop rsi; mov [rax],rcx; lea rdi,[rax+8] */
       "\x48\x89\xf8\xf3\xa4\xc3");                           /* mov rax,rdi; rep movsb; ret (memory is zeroed: a 0 follows) */
@@ -622,6 +624,7 @@ static int global_set(void) {                                 /* $x: type, $x = 
         Token t = tk; next(); next(); int ty = type_name(); Token after = tk;
         tk = t; int f = global(ty); tk = after;
         if (fns[f].rty!=ty) die("'%.*s' holds %s since line %d; declare it before it is used", nl, name, type_text(fns[f].rty), fns[f].line);
+        if (first) fns[f].fixed = 1;
         if (!eat("=")) return 1;
     } else { next(); next(); }
     int ty = expr(), f = fn_find(name,nl);
@@ -671,7 +674,7 @@ static int atom(void) {
         }
         int k = find_struct(s,n);
         if (k>=0) {                                           /* Name() or Name(every field) */
-            int16_t want_ty[MAXFIELD]; Struct *S = &structs[k];
+            int16_t want_ty[MAXARG]; Struct *S = &structs[k];
             for (int i=0;i<MAXARG;i++) want_ty[i] = i<S->n ? S->f[i].ty : INT;
             int c = args(want_ty,0); calls++;
             if (c && c!=S->n) die("'%.*s' takes 0 or %d values", n, s, S->n);
@@ -692,7 +695,7 @@ static int atom(void) {
 static int primary(void) {
     room();
     if (eat("-")) {
-        size_t at = len; int ty = primary();
+        size_t at = len; int ty = primary(); if (ty==STR) coerce(ty,INT);
         if (ty>=STRUCT) die("a struct is not a number");
         if (ty==FLOAT) E("\x48\xb8\0\0\0\0\0\0\0\x80\x66\x48\x0f\x6e\xc8\x66\x0f\x57\xc1");
         else if (lc.at==at && lc.end==len) { int64_t v = lc.val; rewind_to(at); constant((int64_t)-(uint64_t)v); }
@@ -975,7 +978,7 @@ static void warn_code(const char *what, int ln) {              /* print to stder
    began, and every function it replaces is noted here first. */
 typedef struct { int f; uint64_t at; Fn old; } Undo;
 static Undo *const undo = (Undo*)UNDO_BASE; static int nundo;
-static struct { size_t len, nlit; int nfn, nstruct; } base; static int first;   /* first: this unit is the program itself */
+static struct { size_t len, nlit; int nfn, nstruct; } base;
 _Static_assert(MAXFN*sizeof(Undo) <= TEXT_BASE-UNDO_BASE, "tables overlap");
 static void rollback(void) {
     while (nundo) { Undo *u = &undo[--nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
@@ -995,12 +998,13 @@ static void structure(void) {                                 /* struct Name { a
     }
     Struct S = {.name=name,.text=text,.nlen=nl,.done=1}; want("{");
     while (!isop("}")) {
-        if (tk.t!=T_ID || S.n==MAXFIELD) die("bad field in struct");
+        if (tk.t!=T_ID) die("bad field in struct");
+        if (S.n==MAXARG) die("too many fields");
         S.f[S.n].s = tk.s; S.f[S.n].n = tk.n; next();
         S.f[S.n++].ty = eat(":") ? type_name() : INT;
         eat(",");
     }
-    S.tlen = src-text; next(); if (S.n>MAXARG) die("too many fields");
+    S.tlen = src-text; next();
     if (!known) { structs[k] = S; return; }
     int eq = S.n==structs[k].n;                               /* saying the same again is fine */
     for (int i=0;eq && i<S.n;i++) eq = S.f[i].ty==structs[k].f[i].ty && S.f[i].n==structs[k].f[i].n && same(S.f[i].s,structs[k].f[i].s,S.f[i].n);
@@ -1012,7 +1016,8 @@ static void signature(Params *p) {                            /* (a, b: type) ->
     want("(");
     if (!eat(")")) {
         do {
-            if (tk.t!=T_ID || p->count==MAXARG) die("bad parameter");
+            if (tk.t!=T_ID) die("bad parameter");
+            if (p->count==MAXARG) die("too many parameters");
             for (int i=0;i<p->count;i++) if (p->n[i]==tk.n && same(p->s[i],tk.s,tk.n)) die("parameter '%.*s' is repeated", tk.n, tk.s);
             p->s[p->count] = tk.s; p->n[p->count] = tk.n; next();
             if (eat(":")) p->ty[p->count] = type_name();
@@ -1039,7 +1044,10 @@ static void function(void) {
     if (F->arity>=0 && F->arity!=p.count) die("'%.*s' has a different argument count elsewhere", nl, name);
     if (F->arity>=0 && !same_types(F,&p))
         die(F->defined ? "'%.*s' was defined with other types" : "'%.*s' uses types, so define it before calling it", nl, name);
-    if (f<base.nfn) undo[nundo++] = (Undo){f,tab[f],*F};      /* older than this unit: be ready to put it back */
+    if (f<base.nfn) {                                         /* older than this unit: be ready to put it back */
+        if (nundo==MAXFN) die("too many functions");
+        undo[nundo++] = (Undo){f,tab[f],*F};
+    }
     F->arity = p.count; F->rty = p.rty; memcpy(F->pty,p.ty,sizeof p.ty);
     Scope s, *outer = sc; open_scope(&s,p.rty,-1);            /* block() makes the nesting 0 */
     size_t entry = len, fr = prologue(); int n = p.count;
@@ -1223,7 +1231,7 @@ static int compile(const char *text, size_t *entry) {
 /* ---------- memory and files ---------- */
 enum { R_CODE, R_TAB, R_LIT, R_FNS, R_STRUCT, R_TEXT, R_HASH, R_UNDO, R_STACK, NREGION, STORED = R_HASH };
 static const struct { uint64_t at; size_t cap; int prot, elf; } region[NREGION] = {   /* prot: 1 read, 2 write, 4 execute; elf: 4 r, 2 w, 1 x */
-    {CODE_BASE, CODE_CAP, 7, 5}, {TAB_BASE, MAXFN*8UL, 3, 6}, {LIT_BASE, LIT_CAP, 3, 4},
+    {CODE_BASE, CODE_CAP, 7, 5}, {TAB_BASE, MAXFN*8UL, 3, 6}, {LIT_BASE, LIT_CAP, 3, 6},
     {FNS_BASE, MAXFN*sizeof(Fn), 3, 6}, {STR_BASE, MAXSTRUCT*sizeof(Struct), 3, 6}, {TEXT_BASE, TEXT_CAP, 3, 6},
     {HASH_BASE, MAXFN*2*sizeof(int), 3, 0}, {UNDO_BASE, MAXFN*sizeof(Undo), 3, 0}, {STACK_TOP-STACK_CAP, STACK_CAP, 3, 0},
 };
@@ -1292,11 +1300,12 @@ static int awake, image, trying;                              /* tables ready fo
 static const char *main_text; static int main_fns, main_structs;   /* the first unit, and what existed after it */
 
 /* The file this program came from: the source for `run`, the executable for a built binary. */
-static struct { char path[4000]; int64_t id[5]; int mode, uid, gid; } own;
+typedef struct { char path[4000]; int64_t id[5]; int mode, uid, gid; } Origin; static Origin own;
 static void identify(int fd, int64_t *id) {                   /* tells two versions of a file apart */
     int64_t st[18] = {0}; S3(SYS_fstat,fd,st,0);
     id[0] = st[0]; id[1] = st[1]; id[2] = st[6]; id[3] = st[11]; id[4] = st[12];   /* device, inode, size, time of last change */
 }
+static int regular(int fd) { int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); return (st[6] & 0170000) == 0100000; }
 static void origin(int fd, const char *name) {                /* full path without symbolic links, so a later chdir does not matter */
     char link[32]; snprintf(link,sizeof link,"/proc/self/fd/%d",fd);
     long n = S3(SYS_readlink,link,own.path,sizeof own.path-1);
@@ -1307,6 +1316,7 @@ static void origin(int fd, const char *name) {                /* full path witho
     }
     own.path[n] = 0; identify(fd,own.id);
     int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); own.mode = st[6] & 0777; own.uid = st[7]; own.gid = st[8];
+    if (!regular(fd)) own.path[0] = 0;                        /* nothing else can be replaced */
 }
 /* The first thing a built binary that carries the compiler does, on the process's own stack. */
 static void boot(long *sp) {
@@ -1320,7 +1330,7 @@ static void boot(long *sp) {
 static int wake(void) {
     if (awake) return 1;
     for (int r=0;r<R_STACK;r++) if (!map(r,PAGE(used(r)),FIXED|NOREPLACE)) { refuse(0,"cannot reserve memory for a rewrite"); return 0; }
-    len = PAGE(len); nlit = PAGE(nlit);                       /* these two came in pages that cannot be written */
+    len = PAGE(len); nlit = PAGE(nlit);                       /* code came in pages that cannot be written */
     for (int f=FIRSTFN;f<nfn;f++) enter(f);
     return awake = 1;
 }
@@ -1349,12 +1359,12 @@ static long split(void) {
 }
 static int64_t now(void) { int64_t t[2]; S3(SYS_time,1,t,0); return t[0]*1000000000 + t[1]; }
 static int await(long pid, long ms, int *status) {            /* 1 if it had to be killed for being late; ms<0: no limit */
-    int64_t end = now() + (ms>1000000000 ? 1000000000 : ms)*1000000, nap[2] = {0,20000};
+    int64_t end = now() + (ms>1000000000 ? 1000000000 : ms)*1000000, nap[2] = {0,40000};
     for (;;) {
         long r = S4(SYS_wait4,pid,status,ms<0 ? 0x40000000 : 0x40000001,0);   /* __WALL, WNOHANG */
         if (r==pid || (r<0 && r!=-4)) return 0;
         if (r==0 && now()>=end) { S3(SYS_kill,pid,9,0); while (S4(SYS_wait4,pid,status,0x40000000,0)==-4) ; return 1; }
-        if (r==0) { S3(SYS_nanosleep,nap,0,0); if (nap[1]<1000000) nap[1] *= 2; }
+        if (r==0) { S3(SYS_nanosleep,nap,0,0); if (nap[1]<1000000) nap[1] += nap[1]/4; }
     }
 }
 /* A trial may compute, allocate and read files. A system call that could reach outside of it ends it. */
@@ -1364,7 +1374,7 @@ static int isolate(void) {
     if (S3(SYS_close_range,3,~0U,0)<0) for (int i=3;i<4096;i++) S1(SYS_close,i);
     /* 1 GB more memory than now: find the limit that just allows that */
     int64_t old[2], lim[2], lo = 0, hi; S4(SYS_prlimit,0,9,0,old); lim[1] = old[1]; hi = old[0]<0 || old[0]>1L<<46 ? 1L<<46 : old[0];
-    while (hi-lo > 1<<20) {
+    while (hi-lo > 1<<25) {
         lim[0] = lo+(hi-lo)/2; S4(SYS_prlimit,0,9,lim,0);
         long p = sys(SYS_mmap,0,1L<<30,0,0x4022,-1,0);
         if (p<0 && p>-4096) lo = lim[0]; else { S3(SYS_munmap,p,1L<<30,0); hi = lim[0]; }
@@ -1375,7 +1385,7 @@ static int isolate(void) {
     enum { LOAD = 0x20, EQ = 0x15, GT = 0x25, ANY = 0x45, END = 0x06 }; const uint32_t OK = 0x7fff0000, KILL = 0x80000000;
     #define F(o,v,y,n) (f[c].op = (o), f[c].k = (v), f[c].yes = (y), f[c++].no = (n))
     F(LOAD,4,0,0); F(EQ,0xc000003e,1,0); F(END,KILL,0,0); F(LOAD,0,0,0);
-    static const uint16_t fine[] = {SYS_read,SYS_close,4,SYS_fstat,8,SYS_mmap,SYS_mprotect,SYS_munmap,12,17,28,SYS_nanosleep,SYS_getpid,SYS_exit,96,201,SYS_time,SYS_exit_group,318};
+    static const uint16_t fine[] = {SYS_read,SYS_close,4,SYS_fstat,8,SYS_mmap,SYS_mprotect,SYS_munmap,12,17,SYS_nanosleep,SYS_getpid,SYS_exit,96,201,SYS_time,SYS_exit_group,318};
     for (size_t i=0;i<sizeof fine/sizeof *fine;i++) { F(EQ,fine[i],0,1); F(END,OK,0,0); }
     F(EQ,SYS_write,0,4); F(LOAD,16,0,0); F(GT,2,1,0); F(END,OK,0,0); F(END,KILL,0,0);          /* printing, into /dev/null */
     F(EQ,SYS_open,0,4);  F(LOAD,24,0,0); F(ANY,0x400643,1,0); F(END,OK,0,0); F(END,KILL,0,0);  /* open for reading */
@@ -1445,7 +1455,7 @@ static char *program_text(size_t *size) {
     for (int f=FIRSTFN;f<nfn;f++) {
         const Fn *F = &fns[f]; int ty = F->rty;
         if (F->defined==1 && !F->lib && !F->builtin && !F->hlen && F->tlen) { ADD(F->text,F->tlen); ADD("\n",1); }
-        else if (F->defined==GLOBAL && f>=main_fns && ty!=INT) {
+        else if (F->defined==GLOBAL && ty!=INT && !F->fixed && (n || f>=main_fns)) {   /* its first assignment may be gone */
             ADD(F->name,F->nlen); ADD(": ",2);
             if (ty>=STRUCT) ADD(structs[ty-STRUCT].name,structs[ty-STRUCT].nlen); else if (ty==STR) ADD("str",3); else ADD("float",5);
             ADD("\n",1);
@@ -1462,7 +1472,7 @@ static const char *source(const char *name, long given) {     /* source("name"),
 }
 static const char *why(void) { return keep(msg,strlen(msg)); }
 static void refused(void) { complain("orbit: rewrite refused: %s\n", msg); }
-static long codesize(void) { return len-HEADER; }
+static long codesize(void) { wake(); return len-HEADER; }
 
 /* A whole program from scratch: what `run`, `build` and save() all begin with. */
 static void builtins(void);
@@ -1486,6 +1496,7 @@ static void asleep(void) {                                    /* nothing in the 
    before it takes the place of the old one in a single step. */
 static long replace_file(const char *t, size_t n, size_t start) {
     char dir[sizeof own.path], tmp[sizeof own.path+32], link[32]; int64_t id[5], r = 0; long e = 0, slash = 0;
+    Origin me = own; volatile Verdict *v = verdict;           /* write_elf() clears them for the copy in the file */
     long old = S3(SYS_open,own.path,0xa0000,0); if (old<0) return old;       /* O_CLOEXEC|O_NOFOLLOW */
     identify(old,id); S1(SYS_close,old);
     for (int i=0;i<5;i++) if (id[i]!=own.id[i]) return 1;
@@ -1496,13 +1507,13 @@ static long replace_file(const char *t, size_t n, size_t start) {
         long fd = named ? S3(SYS_open,tmp,0xa00c1,0600) : S3(SYS_open,dir,0x490001,0600);   /* O_WRONLY|O_CLOEXEC, O_CREAT|O_EXCL|O_NOFOLLOW or O_TMPFILE */
         if (fd<0) { e = fd; continue; }
         S3(SYS_fchown,fd,own.uid,own.gid); S3(SYS_fchmod,fd,own.mode,0);
-        e = t ? put(fd,t,n) : write_elf(fd,start); if (!e) e = S1(SYS_fsync,fd);
+        e = t ? put(fd,t,n) : write_elf(fd,start); own = me; verdict = v; if (!e) e = S1(SYS_fsync,fd);
         if (!e && !named) {
             snprintf(link,sizeof link,"/proc/self/fd/%d",(int)fd);
             if (sys(SYS_linkat,fd,(long)"",-100,(long)tmp,0x1000,0)<0 && sys(SYS_linkat,-100,(long)link,-100,(long)tmp,0x400,0)<0) { S1(SYS_close,fd); continue; }
         }
         if (!e) e = S3(SYS_rename,tmp,own.path,0);
-        if (e) { if (named) S1(SYS_unlink,tmp); return e; }
+        if (e) { S1(SYS_unlink,tmp); return e; }
         identify(fd,id); for (int i=0;i<5;i++) verdict->id[i] = id[i];
         fd = S3(SYS_open,dir,0x90000,0); return fd<0 ? fd : S1(SYS_fsync,fd);
     }
@@ -1511,8 +1522,8 @@ static long replace_file(const char *t, size_t n, size_t start) {
 static void save_child(void) {                                /* works on a copy, so the running program is not touched */
     size_t n = 0, at; char *t = program_text(&n); if (!t) { refuse(0,"the program is too large"); report_back(V_REFUSED,E_LIMIT); }
     char *text = (char*)TEXT_BASE; memcpy(text,t,n+1);        /* from high to low, so overlapping is fine */
-    { __typeof__(own) o = own; volatile Verdict *v = verdict; int f = force, i = image;
-      memset(__bss_start,0,_end-__bss_start); asm volatile("" ::: "memory"); own = o; verdict = v; force = f; image = i; }
+    Origin me = own; volatile Verdict *v = verdict; int f = force, i = image;
+    memset(__bss_start,0,_end-__bss_start); asm volatile("" ::: "memory"); own = me; verdict = v; force = f; image = i;
     for (int r=0;r<R_STACK;r++) if (r!=R_TEXT && !map(r,0,FIXED)) { refuse(0,"cannot reserve memory to save"); report_back(V_REFUSED,E_SYSTEM); }
     ntext = n+1; quiet = 1; int e = program(text,&at);        /* what is saved is what `build` would make of the source */
     if (e) { char m[sizeof msg]; memcpy(m,msg,sizeof m); refuse(0,"the saved program would not compile: %s", m); report_back(V_REFUSED,e); }
@@ -1588,7 +1599,8 @@ static uint64_t compile_file(long argc, char **argv) {        /* returns the cod
     fd = S3(SYS_open,out,0x80241,0755); long e = fd;          /* O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC */
     if (fd>=0) e = write_elf(fd,start_code(at));
     if (e<0) { complain("%s: %s\n", out, errtext(e)); quit(1); }
-    S3(SYS_fchmod,fd,0755,0); quit(0);
+    if (regular(fd)) S3(SYS_fchmod,fd,0755,0);
+    quit(0);
 }
 __attribute__((used)) static void main_(long *sp) {
     for (int r=0;r<NREGION;r++) if (!map(r,0,FIXED|NOREPLACE)) { complain("orbit: cannot reserve memory\n"); quit(1); }

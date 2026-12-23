@@ -1,0 +1,497 @@
+"""Programs that rewrite themselves: tests for A1 to A6 of SELF_REWRITE.md.
+   Usage: rewrite.py [word...]   run only the tests whose name contains one of the words.
+   ORBIT=path picks another compiler binary. Every program runs twice, live with `run`
+   and as a binary from `build`, and must do exactly the same in both."""
+import os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
+from concurrent.futures import ThreadPoolExecutor
+ORBIT = os.path.abspath(os.environ.get('ORBIT', './orbit'))
+here = os.path.dirname(os.path.abspath(__file__))
+top = tempfile.mkdtemp(prefix='orbit-rewrite-')
+tests, count = [], [0]
+class Fail(Exception): pass
+def test(f): tests.append(f); return f
+def folder():
+    count[0] += 1; d = f'{top}/{count[0]}-{threading.get_ident()}'; os.mkdir(d); return d
+def sh(cmd, timeout=60, **k):
+    try: r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, **k)
+    except subprocess.TimeoutExpired: raise Fail(f'{cmd} still running after {timeout} s')
+    return r.stdout, r.stderr, r.returncode
+def same(what, got, want):
+    if got != want: raise Fail(f'{what}:\n--- got\n{str(got)[-3000:]}\n--- want\n{str(want)[-3000:]}')
+def build(src, name='prog'):
+    d = folder(); open(f'{d}/{name}.orb', 'w').write(src)
+    same('build', sh([ORBIT, 'build', f'{d}/{name}.orb', '-o', f'{d}/{name}']), ('', '', 0)); return f'{d}/{name}'
+def both(src, want, err=''):
+    """the program prints `want`, live and built, and its error output is `err`"""
+    b = build(src); want = want.strip('\n') + '\n'
+    same('orbit run', sh([ORBIT, 'run', b + '.orb']), (want, err, 0))
+    same('built binary', sh([b]), (want, err, 0)); return b
+
+# ---------- A1: new source, computed at run time ----------
+@test
+def A1_computed_source():
+    both('''
+fn f(x) { ret x + 1 }
+i = 2
+while i < 6 { e = rewrite "fn f(x) { ret x * " + str(i) + " }"  pt e, f(10)  i = i + 1 }
+op = "+" name = "f"                                  # every piece can be computed
+if f(1) == 5 { op = "-" }
+rewrite "fn " + name + "(x) { ret 100 " + op + " x }"
+pt f(1)
+rewrite "fn a(x) -> float { ret x * 0.5 }  fn b(s: str) -> str { ret s + s }  fn f(x) { pt a(x), b(\\"ab\\") ret 7 }"
+pt f(3)''', '0 20\n0 30\n0 40\n0 50\n99\n1.500000 abab\n7')
+@test
+def A1_in_the_middle_of_its_own_execution():
+    both('''
+struct P { x: float, name: str }
+fn step(n, w: float) {
+  a = n * 2  b = w * 3.0  c = "text" + str(n)  p = P(w, c)  d = 4 e = 5 f = 6 g = 7
+  rewrite "fn step(n, w: float) { ret n + " + str(n) + " }"
+  pt a, b, c, p.x, p.name, d, e, f, g               # the old code goes on with all its variables
+  ret a + step(1, 0.0)                              # and its next call reaches the new code
+}
+pt step(10, 1.5)
+pt step(1, 0.0)
+fn inner() { rewrite "fn outer(n) { ret n + 1000 }" ret 1 }
+fn outer(n) { r = inner()  ret n + r }              # replaced by something it calls
+pt outer(5), outer(5)
+pt 1 + outer(1) * (3 + (rewrite "fn outer(n) { ret n }") + outer(4)) - outer(2)   # operands wait while it happens''',
+'20 4.500000 text10 1.500000 text10 4 5 6 7\n31\n11\n6 1005\n7006')
+@test
+def A1_inside_a_loop():
+    both('''
+fn part(i) { ret 0 }
+fn squares(n) {
+  total = 0  i = 0
+  while i < n { rewrite "fn part(i) { ret i * " + str(i) + " }"  total = total + part(i)  i = i + 1 }
+  ret total
+}
+pt squares(100)
+fn self(n) {                                        # rewrites itself again and again while its own loop runs
+  t = 0  i = 0
+  while i < n { rewrite "fn self(n) { ret " + str(i) + " }"  t = t + self(0)  i = i + 1 }
+  ret t
+}
+pt self(100), self(0)''', f'{sum(i*i for i in range(100))}\n{sum(range(100))} 99')
+@test
+def A1_in_recursion():
+    def deep(n): return 0 if n == 0 else deep(n-1)*2 + 1000 + n
+    both('''
+fn deep(n) {                                        # rewritten at the bottom; the frames above finish the old code
+  if n == 0 { rewrite "fn deep(n) { ret 1000 + n }"  ret 0 }
+  below = deep(n - 1)
+  ret below * 2 + deep(n)
+}
+pt deep(6), deep(6)
+fn level(n) {                                       # every level installs the next version and calls it
+  k = 1
+  if n == 0 { ret k }
+  s = source("level")  at = find(s, "k = ") + 4
+  rewrite cut(s, 0, at) + str(k + 1) + cut(s, find(s, "\\n", at), len(s))
+  ret k * 100 + level(n - 1)
+}
+pt level(20)
+pt level(0)''', f'{deep(6)} 1006\n{sum(k*100 for k in range(1, 21)) + 21}\n21')
+
+# ---------- A2: reads its own source, version N makes version N+1 ----------
+GENERATIONS = '''
+fn f(x) { ret x * 3 + 0 }
+fn next_version() -> str {                          # reads version N, returns the text of version N+1
+  s = source("f")  at = find(s, "+ ") + 2
+  ret cut(s, 0, at) + str(int(cut(s, at, len(s))) + 1) + " }"
+}
+n = %d  i = 1  good = 0  start = codesize()
+while i <= n {
+  if rewrite next_version() { pt "refused:", why() }
+  if f(i) == i * 3 + i && f(0) == i { good = good + 1 }
+  i = i + 1
+}
+pt good, source("f")
+pt "code bytes per generation:", (codesize() - start) / n
+'''
+@test
+def A2_thousands_of_generations():
+    n = 20000; b = build(GENERATIONS % n)
+    for how in ([ORBIT, 'run', b + '.orb'], [b]):
+        out, err, code = sh(how); lines = out.split('\n')
+        same(how, (lines[0], err, code), (f'{n} fn f(x) {{ ret x * 3 + {n} }}', '', 0))
+        per = int(lines[1].split(': ')[1])
+        if not 0 < per < 200: raise Fail(f'{per} bytes of code per generation')
+@test
+def A2_source_of_everything():
+    src = '''# a comment
+struct P { a, b: float }
+fixed fn check() { ret one() == 1 }
+fn one() { ret 1 }   # another
+fn two(p: P) -> float { ret p.b }
+$t: str
+$u = 1.5
+pt source("one") + "|" + source("two") + "|" + source("P") + "|" + source("check") + "|" + source("nothing") + "|"
+all = source()
+if rewrite "fn three() { ret 3 }  # added\\nfn one() {\\n  ret 1 + 0 }  struct Q { z }  $v: float" { pt why() }
+pt source("one") + "|" + source("three") + "|" + source("Q") + "|"
+pt cut(source(), 0, len(all) - 1) == cut(all, 0, len(all) - 1)
+rewrite "fn one() { ret 1 }"
+pt cut(source(), 0, len(all)) == all
+pt cut(source(), len(all), len(source()) - 1)
+'''
+    both(src, '''fn one() { ret 1 }|fn two(p: P) -> float { ret p.b }|struct P { a, b: float }|fixed fn check() { ret one() == 1 }||
+fn one() {
+  ret 1 + 0 }|fn three() { ret 3 }|struct Q { z }|
+0
+1
+struct Q { z }
+$u: float
+fn three() { ret 3 }
+$v: float''')
+
+# ---------- A3: all or nothing ----------
+@test
+def A3_refused_rewrites_change_nothing():
+    cases = [   # (new source, code, message); f and g are fine in all of them, the mistake comes later
+        ('fn h(x) { ret x + }', 1, "line 3: expected a value"),
+        ('fn h(x) { ret (x }', 1, "line 3: expected ')'"),
+        ('fn h(x) { ret x', 1, "line 3: missing '}'"),
+        ('pt \\"never closed', 1, 'line 3: unterminated string'),
+        ('fn h(x) { ret ~x }', 1, 'line 3: expected a value'),
+        ('fn h(x) { ret x } }', 1, 'line 3: expected a value'),
+        ('fn h(x) { ret x * 1.5 }', 2, 'line 3: this needs an integer, not a float; convert with int(x)'),
+        ('fn h(x) { ret x + \\"a\\" }', 2, "line 3: '+' needs a string on both sides; convert with str(x)"),
+        ('fn h(x) { ret f(\\"a\\") }', 2, 'line 3: this is a string, not a number'),
+        ('fn h(x) { ret -\\"a\\" }', 2, 'line 3: this is a string, not a number'),
+        ('fn h(x) { $n = \\"a\\" }', 2, "line 3: '$n' holds integers since line 1; declare it first: $n: str"),
+        ('fn h(x) { ret f(1, 2) }', 2, "line 3: 'f' takes 1 argument(s)"),
+        ('fn h(x, y) { ret x }', 3, "line 3: 'h' has a different argument count elsewhere"),
+        ('fn h(x: float) { ret 1 }', 3, "line 3: 'h' was defined with other types"),
+        ('fn h(x) -> float { ret 1.5 }', 3, "line 3: 'h' was defined with other types"),
+        ('fn keep_out() { ret 1 }', 3, "line 3: 'keep_out' is fixed and cannot be replaced"),
+        ('fn len(s: str) { ret 1 }', 3, "line 3: 'len' is built in"),
+        ('struct P { a, b, c }', 3, "line 3: struct 'P' already exists with other fields"),
+        ('fn h(x) { ret nowhere(x) }', 4, "line 3: function 'nowhere' is never defined"),
+        ('fn h(x) { ret y }', 4, "line 3: unknown variable 'y'"),
+        ('fn h(p: Nope) { ret 1 }', 4, "line 3: unknown type 'Nope'"),
+        ('fn h(x) { p = P() ret p.zz }', 4, "line 3: 'P' has no field 'zz'")]
+    src = '''$n = 5  struct P { a, b }
+fn f(x) { ret x + 1 }  fn g(x) { ret x + 2 }  fn h(x) { ret x + 3 }  fixed fn keep_out() { ret 4 }
+fn state() -> str { ret str(f(0)) + str(g(0)) + str(h(0)) + str(keep_out()) + str($n) + " " + str(codesize()) + source() }
+fn attempt(what: str) {
+  before = state()
+  e = rewrite "fn f(x) { ret 100 }\\nfn g(x) { ret 200 } fn new() { ret 300 } $n2 = 6\\n" + what
+  pt e, why()
+  if state() != before { pt "SOMETHING CHANGED" }
+}
+''' + ''.join(f'attempt("{c[0]}")\n' for c in cases) + 'pt f(0), g(0), h(0), keep_out(), rewrite "fn f(x) { ret 9 }", why() + "|", f(0)\n'
+    both(src, ''.join(f'{c[1]} {c[2]}\n' for c in cases) + '1 2 3 4 0 | 9')
+@test
+def A3_as_a_statement_it_complains_and_goes_on():
+    both('fn f() { ret 1 }\nrewrite "fn f() { ret }"\npt f()', '1', 'orbit: rewrite refused: line 1: expected a value\n')
+@test
+def A3_absurd_input():
+    """source that is enormous, bottomless or full of zero bytes is refused as well"""
+    both('''
+fn f() { ret 1 }
+fn times(s: str, n) -> str { r = "" while n { if n & 1 { r = r + s } s = s + s n = n >> 1 } ret r }
+fn attempt(s: str) { e = rewrite s  pt e, why(), f() }
+attempt("fn f() { ret " + times("(", 3000000) + "1" + times(")", 3000000) + " }")
+attempt("fn f() { ret " + times("-", 3000000) + "1 }")
+attempt("fn f() { ret " + times("!", 3000000) + "1 }")
+attempt("fn f() { " + times("if 1 { ", 1000000) + times("} ", 1000000) + "ret 2 }")
+attempt("fn f() { if 0 { }" + times(" else if 0 { }", 1000000) + "ret 2 }")
+attempt("fn f() { ret 1" + times(" + (2", 1000000) + times(")", 1000000) + " }")
+attempt("fn f() { ret 2 }\\x00 fn g() { }")
+attempt("fn f() { " + times("a = 1 ", 100000) + "ret 1 }")
+i = 0 s = "" while i < 50 { s = s + "v" + str(i) + ", " i = i + 1 }
+attempt("fn f(" + s + "b) { ret 1 }")
+i = 0 s = "" while i < 300 { s = s + "v" + str(i) + " = 1 " i = i + 1 }
+attempt("fn f() { " + s + "ret 2 }")
+attempt("\\xff\\xfe\\x80")
+attempt("")
+attempt(times("fn f() { ret 1 }", 600000))
+''', '''5 line 1: nested too deeply 1
+5 line 1: nested too deeply 1
+5 line 1: nested too deeply 1
+5 line 1: nested too deeply 1
+5 line 1: nested too deeply 1
+5 line 1: nested too deeply 1
+1 the source contains a zero byte 1
+0  1
+5 line 1: too many parameters 1
+5 line 1: too many variables 1
+1 line 1: unknown symbol 1
+0  1
+5 line 1: too many functions 1''')
+@test
+def A3_out_of_code_memory():
+    """when the 512 MB for code are used up, rewrites are refused and the program goes on"""
+    both('''
+fn f() { ret 0 }
+body = ",1" i = 0
+while i < 16 { body = body + body i = i + 1 }
+fn times(n) { }
+i = 0 e = 0
+while e == 0 { i = i + 1 e = rewrite "fn f() { ret " + str(i) + " pt 1" + body + " }" }
+pt e, why(), f() == i - 1, i > 100, codesize() < 536870912
+e = rewrite "fn f() { ret 5 pt 1" + body + " }" pt e, f() == i - 1''', '5 line 1: program too large 1 1 1\n5 1')
+FUZZ = open(f'{here}/selffuzz.orb').read()
+def fuzz(seed):
+    if FUZZ.count('$seed = 1 ') != 1: raise Fail('no place for the seed')
+    b = build(FUZZ.replace('$seed = 1 ', f'$seed = {seed} '))
+    out, err, code = sh([b] if seed % 2 else [ORBIT, 'run', b + '.orb'], timeout=120)
+    if code or err or not out.endswith('selffuzz ok\n'): raise Fail(f'seed {seed}: exit {code}\n{out[-1500:]}{err[-500:]}')
+for seed in range(1, 5):
+    def one(seed=seed): fuzz(seed)
+    one.__name__ = f'A3_A4_random_damage_to_its_own_source_{seed}'; test(one)
+
+# ---------- A4: try before adopting ----------
+HOSTILE = [   # (new f, code, message)
+    ('ret x + x', 6, 'the check did not hold'),
+    ('ret peek(0)', 7, 'the candidate crashed: bad memory address (signal 11)'),
+    ('poke(99, 1) ret x * x', 7, 'the candidate crashed: bad memory address (signal 11)'),
+    ('ret x / (x - x)', 7, 'the candidate crashed: division by zero or overflow (signal 8)'),
+    ('ret x % (x - x)', 7, 'the candidate crashed: division by zero or overflow (signal 8)'),
+    ('while 1 { } ret 0', 8, 'still running after 100 ms'),
+    ('t = alloc(16) t[0] = 1000 while 1 { sys(35, t, 0) } ret 0', 8, 'still running after 100 ms'),
+    ('ret f(x) + 1', 7, 'the candidate crashed: bad memory address (signal 11)'),
+    ('while 1 { a = alloc(50000000) } ret 0', 7, 'the candidate ended the process with exit code 70 (out of memory)'),
+    ('sys(60, 0) ret x * x', 7, 'the candidate ended the process with exit code 0'),
+    ('sys(231, 3) ret x * x', 7, 'the candidate ended the process with exit code 3'),
+    ('sys(62, $me, 9) ret x * x', 7, NOT := 'the candidate crashed: a system call that is not allowed in a trial (signal 31)'),
+    ('sys(62, 0 - 1, 9) ret x * x', 7, NOT), ('sys(200, sys(39), 9) ret x * x', 7, NOT),
+    ('sys(87, \\"FILE\\") ret x * x', 7, NOT), ('sys(82, \\"FILE\\", \\"FILE2\\") ret x * x', 7, NOT),
+    ('sys(2, \\"FILE\\", 1) ret x * x', 7, NOT), ('sys(2, \\"FILE\\", 577, 438) ret x * x', 7, NOT), ('sys(2, \\"FILE\\", 512) ret x * x', 7, NOT),
+    ('sys(257, 0 - 100, \\"FILE\\", 2) ret x * x', 7, NOT), ('sys(76, \\"FILE\\", 0) ret x * x', 7, NOT), ('sys(1, 3, \\"x\\", 1) ret x * x', 7, NOT),
+    ('while 1 { sys(57) } ret 0', 7, NOT), ('sys(59, \\"/bin/true\\", 0, 0) ret x * x', 7, NOT), ('sys(41, 2, 1, 0) ret x * x', 7, NOT),
+    ('sys(101, 16, $me, 0, 0) ret x * x', 7, NOT), ('sys(1073741863) ret x * x', 7, NOT),
+    ('$data[3] = 0 i = 3 while i < 60 { poke(1073741824 + i * 8, 0) i = i + 1 } ret g(x)', 7, 'the candidate crashed: bad memory address (signal 11)')]   # wrecks the call table
+@test
+def A4_hostile_candidates():
+    """wrong, crashing, endless and hostile candidates are refused, and the running program is untouched"""
+    d = folder(); f = f'{d}/file'; open(f, 'w').write('precious contents')
+    src = '''
+fn f(x) { ret x * x }
+fn g(x) { ret x * 3 }
+fixed fn check() { ret f(0) == 0 && f(3) == 9 && f(1 - 5) == 16 }
+$me = sys(39)  $data = alloc(8000) i = 0 while i < 1000 { $data[i] = i * 7 i = i + 1 }
+fd = sys(2, "FILE", 0) buf = alloc(16) sys(0, fd, buf, 4)        # an open file, at position 4
+fn state() -> str {
+  t = 0 i = 0 while i < 1000 { t = t * 31 + $data[i] i = i + 1 }
+  ret str(t) + " " + str(f(12)) + " " + str(g(5)) + " " + str(codesize()) + source()
+}
+fn attempt(body: str) {
+  before = state()
+  e = rewrite "fn f(x) { " + body + " }" try check() within 100
+  pt e, why()
+  if state() != before { pt "SOMETHING CHANGED" }
+}
+''' + ''.join(f'attempt("{c[0]}")\n' for c in HOSTILE) + '''
+sys(0, fd, buf, 4) pt str(buf, 4), sys(8, fd, 0, 1), sys(39) == sys(39)
+e = rewrite "fn f(x) { y = x ret y * y }" try check()  pt e, why() + "|", f(12), source("f")
+'''
+    want = ''.join(f'{c[1]} {c[2]}\n' for c in HOSTILE) + 'ious 8 1\n0 | 144 fn f(x) { y = x ret y * y }'
+    both(src.replace('FILE', f), want)
+    same('file', (open(f).read(), sorted(os.listdir(d))), ('precious contents', ['file']))
+@test
+def A4_output_of_a_trial_is_not_shown():
+    both('''
+fn f(x) { ret 1 }
+e = rewrite "fn f(x) { pt \\"noise\\" sys(1, 2, \\"noise\\", 5) ret 2 }" try f(0) == 2
+pt e, "quiet so far"  f(0)
+e = rewrite "fn f(x) { ret 3 }  pt \\"top level\\"" try f(0) == 3       # runs in the trial and once for real
+pt e, f(0)''', '0 quiet so far\nnoise\ntop level\n0 3', 'noise')
+@test
+def A4_the_check_can_use_everything_in_scope():
+    both('''
+struct Case { x, want }
+fn f(x) { ret 0 }  fn helper(x) { ret 0 }
+fn all(cases, n) { i = 0 while i < n { if f(cases[i * 2]) != cases[i * 2 + 1] { ret 0 } i = i + 1 } ret 1 }
+fn improve(text: str, limit) {
+  cases = alloc(48) cases[0] = 2 cases[1] = 5 cases[2] = 3 cases[3] = 10 cases[4] = 10 cases[5] = 101
+  local = 41
+  ret (rewrite text try all(cases, 3) && local == 41 && (rewrite "fn helper(x) { ret 7 }") == 0 && helper(0) == 7 within limit * 2) * 100 + local
+}
+pt improve("fn f(x) { ret x * x }", 500), improve("fn f(x) { ret x * x + 1 }", 500), f(20), helper(0)
+e = rewrite "fn f(x) { ret 1 }" try (rewrite "fn f(x) { ret 2 }" try 1) == 9 && why() == "a trial cannot start another trial" && f(0) == 1
+pt e, f(0)
+e = rewrite "fn f(x) { ret 3 }" try save() == 9 && why() == "a trial cannot save"
+pt e, f(0)''', '641 41 401 0\n0 1\n0 3')
+@test
+def A4_leaves_no_processes_behind():
+    b = build('''
+fn f() { ret 1 }  i = 0
+while i < 30 { e = rewrite "fn f() { while 1 { } ret 1 }" try f() within 1  if e != 8 { pt e, why() } i = i + 1 }
+pt sys(61, 0 - 1, 0, 1)''')                                        # wait for any child: there is none
+    same('children', sh([b]), ('-10\n', '', 0))
+    p = subprocess.Popen([build('fn f() { ret 1 }  pt "go"  rewrite "fn f() { while 1 { } ret 1 }" try f() within 60000')], stdout=subprocess.PIPE)
+    p.stdout.readline(); time.sleep(.2); kids = lambda pid: open(f'/proc/{pid}/task/{pid}/children').read().split()
+    k = kids(p.pid); p.kill(); p.wait(); time.sleep(.2)            # the program is killed while a trial runs
+    try: state = re.search(r'State:\s+(\w)', open(f'/proc/{k[0]}/status').read())[1]
+    except FileNotFoundError: state = 'gone'
+    if state not in ('Z', 'gone'): raise Fail(f'trial {k} outlived its program: {state}')   # Z: dead, process 1 has not collected it yet
+
+# ---------- A5: without a compiler on the machine ----------
+def alone(binary, *more, keep=None):
+    """run it in a directory tree that holds this one file and nothing else: no compiler, no libraries, no /proc, no /dev"""
+    d = keep or folder()
+    if not keep: shutil.copy(binary, f'{d}/prog')
+    root = [] if os.geteuid() == 0 else ['unshare', '-r']
+    return d, sh(root + ['chroot', d, '/prog', *more])
+@test
+def A5_alone_in_an_empty_file_system():
+    _, r = alone(build(GENERATIONS % 3000)); same('generations', (r[0].split('\n')[0], r[1], r[2]), ('3000 fn f(x) { ret x * 3 + 3000 }', '', 0))
+    b = build('''
+fn f(x) { ret x }
+fixed fn check() { ret f(7) == 49 }
+fn attempt(body: str) { e = rewrite "fn f(x) { " + body + " }" try check() within 100  pt e, why() }
+attempt("ret x +") attempt("ret x + 1") attempt("ret peek(0)") attempt("while 1 { } ret 0") attempt("while 1 { alloc(50000000) } ret 0") attempt("ret x * x")
+pt f(9), source("f"), sys(2, "/proc/self/exe", 0), save(), why()''')
+    d, r = alone(b)
+    same('trials', r, ('1 line 1: expected a value\n6 the check did not hold\n7 the candidate crashed: bad memory address (signal 11)\n'
+        '8 still running after 100 ms\n7 the candidate ended the process with exit code 70 (out of memory)\n0 \n81 fn f(x) { ret x * x } -2 0 \n', '', 0))
+    same('files', os.listdir(d), ['prog'])
+@test
+def A5_the_compiler_is_only_carried_when_needed():
+    small, big = (os.path.getsize(build(s)) for s in ('pt "hello" + str(5)', 'pt "hello" rewrite "fn f() { }"'))
+    if small > 16384 or big > 300000: raise Fail(f'{small} and {big} bytes')
+
+# ---------- A6: saving ----------
+COUNTER = '''# counts its own starts
+fn starts() { ret 0 }
+n = starts() + 1
+e = rewrite "fn starts() { ret " + str(n) + " }"
+pt n, e, save(), why()
+'''
+@test
+def A6_the_next_start_begins_from_the_saved_version():
+    b = build(COUNTER)
+    for i in range(1, 6): same('built', sh([b]), (f'{i} 0 0 \n', '', 0))
+    for i in range(1, 6): same('source', sh([ORBIT, 'run', b + '.orb']), (f'{i} 0 0 \n', '', 0))
+    same('source file', open(b + '.orb').read(), COUNTER.replace('ret 0 }', 'ret 5 }'))
+    same('saved binary is what build makes of the saved source', open(b, 'rb').read() == open(build(COUNTER.replace('ret 0 }', 'ret 5 }')), 'rb').read(), True)
+    d, r = alone(b); same('alone', r, ('6 0 0 \n', '', 0)); same('alone again', alone(b, keep=d)[1], ('7 0 0 \n', '', 0))
+    same('files', sorted(os.listdir(os.path.dirname(b))), ['prog', 'prog.orb'])
+@test
+def A6_saves_everything_a_program_consists_of():
+    src = '''struct P { a }
+fn use(p: P) { ret p.a }
+$note = "first"
+fn note() -> str { $note = "x" + $note ret $note }
+runs = starts()
+if runs == 0 {
+  if rewrite "struct Q { s: str, next: Q }  $q: Q  $rate: float  $k = 5
+    fn push(s: str) { $q = Q(s, $q) }  fn first() -> str { ret $q.s }
+    fn rate() -> float { ret $rate + 0.25 }  fn note() -> str { ret $note + first() }" { pt why() }
+  if rewrite "fn use(p: P) { push(\\"n\\" + str(p.a)) $rate = 2.0 ret rate() * 4 == 9 }" { pt why() }
+}
+fn starts() { ret 0 }
+rewrite "fn starts() { ret " + str(runs + 1) + " }"
+pt runs, use(P(6)), note(), save(), why()
+'''
+    b = build(src)
+    for i in range(4):
+        for how in ([b], [ORBIT, 'run', b + '.orb']): same(how, sh(how), (f'{i} 1 firstn6 0 \n', '', 0))
+    text = open(b + '.orb').read(); same('type of $note declared once', text.count('$note: str'), 1)
+@test
+def A6_refuses_to_overwrite_what_it_did_not_load():
+    b = build(COUNTER.replace('pt n', 'pt "ready" t = alloc(8) sys(0, 0, t, 1) pt n'))
+    for how, path in (([b], b), ([ORBIT, 'run', b + '.orb'], b + '.orb')):
+        p = subprocess.Popen(how, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True); p.stdout.readline()
+        os.unlink(path); open(path, 'w').write('edited by someone else')
+        same('answer', p.communicate('x')[0], '1 0 9 the file has changed since this program started\n')
+        same('file', open(path).read(), 'edited by someone else')
+@test
+def A6_keeps_name_mode_and_links():
+    b = build(COUNTER); os.chmod(b, 0o741); os.symlink(b, b + '-link')
+    same('through a link', sh([b + '-link'], cwd='/'), ('1 0 0 \n', '', 0)); same('again', sh(['./prog'], cwd=os.path.dirname(b)), ('2 0 0 \n', '', 0))
+    same('mode and link', (oct(os.stat(b).st_mode & 0o7777), os.path.islink(b + '-link')), ('0o741', True))
+@test
+def A6_twice_in_one_run():
+    b = build(COUNTER + 'rewrite "fn starts() { ret 50 }" pt save()\n')
+    same('first', sh([b])[0], '1 0 0 \n0\n'); same('second', sh([b])[0], '51 0 0 \n0\n')
+def intact(b, old, news, what):
+    """the program's file is the old or the new version, complete, and it starts"""
+    data = open(b, 'rb').read()
+    if data != old and data not in news: raise Fail(f'{what}: the file is neither the old nor the new version ({len(data)} bytes)')
+    for f in os.listdir(os.path.dirname(b)):                       # what a kill between naming and renaming can leave is a complete copy
+        if f.endswith('.tmp') and open(f'{os.path.dirname(b)}/{f}', 'rb').read() not in news: raise Fail(f'{what}: left a broken {f}')
+    return data != old
+def stages(src=COUNTER):
+    return build(src), build(src.replace('ret 0 }', 'ret 1 }'))
+@test
+def A6_killed_at_every_system_call():
+    """strace kills program and saver at their 1st, 2nd, 3rd... system call"""
+    if not shutil.which('strace'): return print('     (strace is not installed: only the kills at random moments were tested)')
+    first, second = stages(); old, new = open(first, 'rb').read(), open(second, 'rb').read()
+    def run(job):
+        call, k = job; d = folder(); b = f'{d}/prog'; shutil.copy(first, b); what = f'a kill at {call} number {k}'
+        sh(['strace', '-f', '-o', f'{d}/trace', '-e', f'inject={call}:signal=KILL:when={k}', b])
+        changed = intact(b, old, (new,), what)
+        same(f'start after {what}', sh([b])[0], '2 0 0 \n' if changed else '1 0 0 \n')
+        if 'killed by SIGKILL' not in open(f'{d}/trace').read(): raise Fail(f'{what} missed')
+        return changed
+    b = f'{folder()}/prog'; shutil.copy(first, b); sh(['strace', '-f', '-o', b + '.trace', b]); calls = {}
+    for pid, call in re.findall(r'^(\d+) +(\w+)\(', open(b + '.trace').read(), re.M): calls[pid, call] = calls.get((pid, call), 0) + 1
+    most = {c: max(n for (_, c2), n in calls.items() if c2 == c) for _, c in calls if c not in ('execve', 'nanosleep', 'clock_gettime', 'wait4')}
+    with ThreadPoolExecutor(4) as pool: r = list(pool.map(run, [(c, k) for c, n in most.items() for k in range(1, n + 1)]))   # strace counts each call by itself
+    if len(r) < 40 or not any(r) or all(r): raise Fail(f'the kills missed: {len(r)} {sum(r)}')
+@test
+def A6_every_system_call_of_a_save_can_fail():
+    if not shutil.which('strace'): return
+    first, second = stages('fn starts() { ret 0 }\nrewrite "fn starts() { ret " + str(starts() + 1) + " }"\nsys(60, save())\n')
+    old, new = open(first, 'rb').read(), open(second, 'rb').read()
+    calls = [('open', 13, 2), ('open', 95, 3), ('open', 28, 3), ('write', 28, 1), ('write', 28, 2), ('write', 5, 3), ('write', 4, 2), ('fsync', 5, 1), ('linkat', 2, 1), ('rename', 1, 1),
+             ('fchown', 1, 1), ('mmap', 12, 9), ('fsync', 5, 2), ('getrandom', 38, 1)]
+    names = {1: 'EPERM', 2: 'ENOENT', 4: 'EINTR', 5: 'EIO', 12: 'ENOMEM', 13: 'EACCES', 28: 'ENOSPC', 38: 'ENOSYS', 95: 'EOPNOTSUPP'}
+    def run(job):
+        call, err, k = job; d = folder(); b = f'{d}/prog'; shutil.copy(first, b); what = f'{names[err]} from {call} number {k}'
+        r = sh(['strace', '-f', '-o', f'{d}.trace', '-e', f'inject={call}:error={names[err]}:when={k}', b])
+        changed = intact(b, old, (new,), what); same(f'files after {what}', os.listdir(d), ['prog'])
+        if 'INJECTED' not in open(f'{d}.trace').read(): raise Fail(f'{what} missed')
+        if r[0] or (r[1] and not re.fullmatch('orbit: rewrite refused: cannot reserve memory.*\n', r[1])) or r[2] not in (0, 9) or (r[2] == 0 and not changed): raise Fail(f'{what}: answer {r}, changed: {changed}')
+        return r[2]
+    with ThreadPoolExecutor(4) as pool: r = list(pool.map(run, calls))
+    if 0 not in r or 9 not in r: raise Fail(f'all the same: {r}')
+@test
+def A6_is_on_disk_before_it_replaces_the_old_file():
+    if not shutil.which('strace'): return
+    first, _ = stages(); trace = first + '.trace'; sh(['strace', '-f', '-o', trace, first])
+    order = [m for m in re.findall(r'\b(write|fsync|linkat|rename)\(', open(trace).read())]
+    i = order.index('rename'); same('order', (order[i-2:i+2], 'fsync' in order[:i-2] or 'rename' in order[i+1:]), (['fsync', 'linkat', 'rename', 'fsync'], False))
+def kill_at_random(seed):
+    """saves as fast as it can and is killed at some moment, many times over"""
+    rnd = random.Random(seed); src = 'fn v() { ret 0 }\nn = v()\nwhile 1 { n = n + 1 rewrite "fn v() { ret " + str(n) + " }" if save() { pt why() } }\n'
+    b = build(src); path = b + '.orb' if seed % 2 else b; how = [ORBIT, 'run', path] if seed % 2 else [path]; seen = -1
+    for i in range(60):
+        p = subprocess.Popen(how, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); time.sleep(rnd.uniform(.001, .06))
+        p.kill(); out = p.communicate()[0]; same('output', out, '')
+        for f in [f for f in os.listdir(os.path.dirname(path)) if f.endswith('.tmp')]:   # complete, or it would not start
+            f = f'{os.path.dirname(path)}/{f}'; same('left over copy', version(f, seed) > 0, True); os.unlink(f)
+        v = version(path, seed)
+        if v < seen: raise Fail(f'went back from version {seen} to {v}')
+        seen = v
+    if seen < 60: raise Fail(f'only {seen} versions were saved')
+def version(path, seed):
+    if seed % 2:
+        m = re.fullmatch(r'fn v\(\) \{ ret (\d+) \}\nn = v\(\)\nwhile 1 \{ .* \}\n', open(path).read())
+        if not m: raise Fail('broken source file')
+        return int(m[1])
+    data = open(path, 'rb').read(); m = re.search(rb'fn v\(\) \{ ret (\d+) \}\nn = v', data)
+    if not m or data != known(int(m[1])): raise Fail('broken binary')
+    return int(m[1])
+def known(n):
+    return open(build('fn v() { ret %d }\nn = v()\nwhile 1 { n = n + 1 rewrite "fn v() { ret " + str(n) + " }" if save() { pt why() } }\n' % n), 'rb').read()
+for seed in range(1, 5):
+    def one(seed=seed): kill_at_random(seed)
+    one.__name__ = f'A6_killed_at_random_moments_{seed}'; test(one)
+
+# ---------- run them ----------
+def run(f):
+    t = time.time()
+    try: f(); return f'ok   {f.__name__.replace("_", " ")} ({time.time()-t:.1f} s)'
+    except Fail as e: return f'FAIL {f.__name__}: {e}'
+    except Exception as e: return f'FAIL {f.__name__}: {type(e).__name__}: {e} (line {e.__traceback__.tb_next.tb_lineno})'
+chosen = [f for f in tests if not sys.argv[1:] or any(w in f.__name__ for w in sys.argv[1:])]
+bad = 0
+with ThreadPoolExecutor(os.cpu_count()) as pool:
+    for line in pool.map(run, chosen): print(line, flush=True); bad += line.startswith('FAIL')
+shutil.rmtree(top)
+print('rewrite tests ok' if not bad else f'rewrite tests FAILED: {bad} of {len(chosen)}'); sys.exit(bad > 0)
