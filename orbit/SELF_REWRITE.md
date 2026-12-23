@@ -72,16 +72,16 @@ started, the save is refused.
 
 ## Measured
 
-Intel Xeon 2.1 GHz, 4 cores, Linux 6.18:
+`python3 bench/rewrite.py` on an Intel Xeon 2.1 GHz, 4 cores, Linux 6.18:
 
-- A rewrite of a one-line function takes 0.5 µs. Reading version N, making version N+1
-  from its text and installing it takes 1.1 to 1.6 µs.
+- A rewrite of a one-line function takes 0.4 to 0.5 µs. Reading version N, making version
+  N+1 from its text and installing it takes 1.1 to 1.6 µs.
 - Code memory grows in a straight line: 72 bytes for each version of
   `fn f(x) { ret x * 3 + N }`, the same after 1,000 and after 1,000,000 versions. With
-  source text and strings it is 290 bytes. The 512 MB for code were full after 7,456,498
-  versions. The next rewrite got code 5 and the program kept running.
-- A trial takes 0.4 to 0.6 ms, 1.8 ms with 100 MB of data in use and 13 ms with 1 GB.
-- A save takes about 1 ms on this machine's disk.
+  source text and strings it is about 295 bytes. The 512 MB for code were full after
+  7,456,501 versions. The next rewrite got code 5 and the program kept running.
+- A trial takes 0.4 to 0.6 ms, 1.9 ms with 100 MB of data in use and 13 ms with 1 GB.
+- A save of a built binary takes about 1 ms on this machine's disk.
 
 ## Why this design, and what was ruled out
 
