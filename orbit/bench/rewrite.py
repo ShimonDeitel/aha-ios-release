@@ -28,5 +28,10 @@ fn best(want) { i = 0 b = 1 << 60 while i < 40 { t = now() rewrite_ok = 0 == rew
 pt "a trial with %d MB of data in use:", best(3), "us if accepted,", best(4), "us if refused"''' % (mb, mb))
 run('''fn v() { ret 0 }  i = 0 b = 1 << 60
 while i < 50 { rewrite "fn v() { ret " + str(i) + " }" t = now() e = save() t = now() - t if t < b { b = t } if e { pt why() } i = i + 1 }
-pt "a save of a built binary:", b / 1000, "us"''', built=True)
+pt "a save of a built binary:", b / 1000, "us"
+s = source("core hook") if len(s) {                              # empty in the compiler written in C
+  rewrite "core " + s i = 0 b = 1 << 60
+  while i < 20 { t = now() e = save() t = now() - t if t < b { b = t } if e { pt why() } i = i + 1 }
+  pt "the same after a change of the compiler, with a test start of the new file:", b / 1000, "us"
+}''', built=True)
 shutil.rmtree(d)

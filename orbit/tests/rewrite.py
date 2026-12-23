@@ -149,6 +149,43 @@ $v: float''')
 
 # ---------- A3: all or nothing ----------
 @test
+def A3_every_name_is_found_however_many_there_are():
+    """The compiler looks names up in a table that grows. Here it does so in the middle of rewrites that are refused, and all older names must still be there"""
+    both("""fn all() { ret 0 } fn part() { ret 0 }
+fn these(from, to) -> str { s = "" i = from while i < to { s = s + "fn f" + str(i) + "() { ret " + str(i) + " } const C" + str(i) + " = " + str(i) + " " i = i + 1 } ret s }
+fn wrong(n) {                                          # how many of the first n functions and constants have another value, or are not found
+  i = 0 bad = 0
+  while i < n { s = "fn part() { ret 0" k = i while k < i + 60 { s = s + " + (f" + str(k) + "() != C" + str(k) + ") + (C" + str(k) + " != " + str(k) + ")" k = k + 1 } if rewrite s + " }" { bad = bad + 1 pt why() } bad = bad + part() i = i + 60 }
+  ret bad
+}
+n = 0 bad = 0
+while n < 9000 {
+  s = these(n, n + 60) look = n < 700 || n > 7900 && n < 8300                  # 1/4 of 4096 and of 65536 places are used by then
+  bad = bad + (4 != rewrite s + "fn last() { ret unknown }") if look { bad = bad + wrong(n) }
+  bad = bad + (0 != rewrite s) n = n + 60 if look { bad = bad + wrong(n) }
+}
+bad = bad + wrong(n)
+pt n, bad""", '9000 0')
+    both("""# These names share places in the tables of both compilers, so that taking the functions away again matters for the constants.
+fn all() { ret 0 }
+fn list(a: str, from, to, b: str) -> str { r = "" while from < to { s = "" k = from from = from + 100 while k < from { s = s + a + str(k) + b k = k + 1 } r = r + s } ret r }
+fn wrong(n) { bad = 0 i = 0 while i < n { bad = bad + (0 != rewrite "fn all() { ret 0" + list(" + const_", i, i + 100, "") + " }") + (all() != 0) i = i + 100 } ret bad }
+fn refused(n, k) -> str {                              # k new functions, and none of them is known afterwards
+  e = rewrite list("fn fn_", 0, k, "_new() { }") + "unknown()" i = 0 known = 0 while i < k { known = known + (4 != rewrite "fn_" + str(i) + "_new()") i = i + 1 }
+  ret str(e) + " " + str(wrong(n)) + " " + str(known)
+}
+n = 0 while n < 8000 { if n == 500 { pt refused(n, 900) } if rewrite "const const_" + str(n) + " = 0" + list(", const_", n + 1, n + 101, " = 0") { pt why() } n = n + 100 }
+pt refused(n, 9000)""", '4 0 0\n4 0 0')
+@test
+def A3_every_name_is_found_in_files_of_all_sizes():
+    """functions and constants in any order, used before and after their definition, some in several ways"""
+    rnd = random.Random(3)
+    for n in 200, 520, 1100, 9000, 30000:
+        what = [f'const K{i} = {i * 7}\n' for i in range(n)] + [f'fn f{i}(x) {{ ret x + K{(j := rnd.randrange(n))} - {j * 7} }}\n' if i % 3 else f'fn f{i}(x) {{ ret f{rnd.choice([1, 2, 4, 5])}(x) + {i} }}\n' for i in range(n)]
+        rnd.shuffle(what); used = [rnd.randrange(n) for _ in range(300)]; what.insert(rnd.randrange(len(what)), 'pt ' + ' + '.join(f'f{i}(1)' for i in used) + '\n')
+        want = sum(1 + (0 if i % 3 else i) for i in used); path = f'{folder()}/a.orb'; open(path, 'w').write(''.join(what))
+        for more in [], ['--force']: same(f'{n} {more}', sh([ORBIT, 'run', *more, path]), (f'{want}\n', '', 0))
+@test
 def A3_refused_rewrites_change_nothing():
     cases = [   # (new source, code, message); f and g are fine in all of them, the mistake comes later
         ('fn h(x) { ret x + }', 1, "line 3: expected a value"),

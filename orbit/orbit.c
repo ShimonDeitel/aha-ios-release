@@ -77,6 +77,7 @@ static void complain(const char *f, ...) {                    /* to stderr */
 #define TEXT_BASE 0x5c000000UL                                /* every piece of source the program is made of */
 #define TEXT_CAP  (560UL<<20)
 #define MAXFN     (1<<19)
+#define MAXPLACES (1<<20)                                     /* for the names of functions and constants */
 #define MAXVAR    256
 #define MAXARG    32
 #define MAXCONST  (1<<16)
@@ -431,18 +432,32 @@ static void runtime(void) {
 }
 
 /* ---------- symbols ---------- */
-static uint32_t hash(const char *s, int n) { uint32_t h = 2166136261u; for (int i=0;i<n;i++) h = (h^(uint8_t)s[i])*16777619u; return h % (MAXFN*2); }
-static void enter(const char *s, int n, int id) { uint32_t i = hash(s,n); while (hmap[i]) i = (i+1) % (MAXFN*2); hmap[i] = id; }
-static void leave(const char *s, int n, int id) { uint32_t i = hash(s,n); while (hmap[i]!=id) i = (i+1) % (MAXFN*2); hmap[i] = 0; }
+/* hmap begins small, so that a small program touches only a few pages of it. */
+static int places;                                            /* in use, a power of 2; 1 if it is empty */
+static int next_place(int i) { return (i+1) & (places-1); }
+static int hash(const char *s, int n) { uint32_t h = 2166136261u; for (int i=0;i<n;i++) h = (h^(uint8_t)s[i])*16777619u; return h & (places-1); }
+static int first_place(int id) { return id>0 ? hash(fns[id-1].name,fns[id-1].nlen) : hash(consts[-1-id].name,consts[-1-id].nlen); }
+static void take_place(int id) { int i = first_place(id); while (hmap[i]) i = next_place(i); hmap[i] = id; }
+static void enter_all(void) {
+    memset(hmap,0,places*sizeof *hmap); places = 1<<12; while (places<MAXPLACES && nfn+nconst > places/4) places <<= 4;
+    for (int f=FIRSTFN;f<nfn;f++) take_place(f+1);
+    for (int c=0;c<nconst;c++) take_place(-1-c);
+}
+static void enter(int id) { if (places<MAXPLACES && nfn+nconst > places/4) enter_all(); else take_place(id); }
+static void leave(int id) {
+    int i = first_place(id); while (hmap[i]!=id) i = next_place(i);
+    hmap[i] = 0;
+    for (i=next_place(i);hmap[i];i=next_place(i)) { id = hmap[i]; hmap[i] = 0; take_place(id); }   /* the next ones may have wanted this place */
+}
 static int fn_find(const char *s, int n) {                    /* functions, and global variables as "$name"; -1 if unknown */
-    for (uint32_t i=hash(s,n); hmap[i]; i=(i+1) % (MAXFN*2)) if (hmap[i]>0) {
+    for (int i=hash(s,n);hmap[i];i=next_place(i)) if (hmap[i]>0) {
         Fn *f = &fns[hmap[i]-1];
         if (f->nlen==n && (f->lib==lib || f->builtin) && same(f->name,s,n)) return hmap[i]-1;
     }
     return -1;
 }
 static int const_find(const char *s, int n) {
-    for (uint32_t i=hash(s,n); hmap[i]; i=(i+1) % (MAXFN*2)) if (hmap[i]<0) {
+    for (int i=hash(s,n);hmap[i];i=next_place(i)) if (hmap[i]<0) {
         Const *c = &consts[-1-hmap[i]]; if (c->nlen==n && same(c->name,s,n)) return -1-hmap[i];
     }
     return -1;
@@ -450,7 +465,7 @@ static int const_find(const char *s, int n) {
 static int fn_slot(const char *s, int n) {                    /* names point into the source, which is kept */
     int f = fn_find(s,n); if (f>=0) return f;
     if (nfn >= MAXFN) die("too many functions");
-    fns[nfn] = (Fn){.name=s,.nlen=n,.arity=-1,.line=errline,.lib=lib}; tab[nfn] = 0; enter(s,n,nfn+1); return nfn++;
+    fns[nfn] = (Fn){.name=s,.nlen=n,.arity=-1,.line=errline,.lib=lib}; tab[nfn] = 0; enter(++nfn); return nfn-1;
 }
 typedef struct {
     struct { const char *s; int n, ty, r, zero; } v[MAXVAR];
@@ -1016,11 +1031,11 @@ typedef struct { int f; uint64_t at; Fn old; } Undo;
 static Undo *const undo = (Undo*)UNDO_BASE; static int nundo;
 static struct { size_t len, nlit; int nfn, nstruct, nconst; } base;
 _Static_assert(MAXFN*sizeof(Undo) <= TEXT_BASE-UNDO_BASE, "tables overlap");
-static void drop_names(int n) { while (nfn > n) { nfn--; leave(fns[nfn].name,fns[nfn].nlen,nfn+1); } }   /* older names never depend on newer ones */
+static void drop_names(int n) { while (nfn > n) leave(nfn--); }
 static void rollback(void) {
     while (nundo) { Undo *u = &undo[--nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
     drop_names(base.nfn);
-    while (nconst > base.nconst) { nconst--; leave(consts[nconst].name,consts[nconst].nlen,-1-nconst); }
+    while (nconst > base.nconst) leave(-nconst--);
     rewind_to(base.len); nlit = base.nlit; nstruct = base.nstruct;
 }
 
@@ -1060,7 +1075,7 @@ static void constants(void) {
         int c = const_find(name,nl);
         if (c<0) {
             if (nconst==MAXCONST) die("too many constants");
-            c = nconst++; consts[c] = (Const){name,name,nl,end-name,ty,at,v}; enter(name,nl,-1-c);
+            c = nconst++; consts[c] = (Const){name,name,nl,end-name,ty,at,v}; enter(-1-c);
         } else if (consts[c].ty!=ty || (ty==STR ? !same_text(consts[c].v,v) : consts[c].v!=v)) die("'%.*s' has another value since line %d", nl, name, consts[c].line);
         else nlit = strings;                                  /* saying the same again is fine */
         errline = here;
@@ -1314,7 +1329,7 @@ static const struct { uint64_t at; size_t cap; int prot, elf; } region[NREGION] 
     {CODE_BASE, CODE_CAP, 7, 5}, {TAB_BASE, MAXFN*8UL, 3, 6}, {LIT_BASE, LIT_CAP, 3, 6},
     {FNS_BASE, MAXFN*sizeof(Fn), 3, 6}, {STR_BASE, MAXSTRUCT*sizeof(Struct), 3, 6},
     {CONST_BASE, MAXCONST*sizeof(Const), 3, 6}, {TEXT_BASE, TEXT_CAP, 3, 6},
-    {HASH_BASE, MAXFN*2*sizeof(int), 3, 0}, {UNDO_BASE, MAXFN*sizeof(Undo), 3, 0}, {STACK_TOP-STACK_CAP, STACK_CAP, 3, 0},
+    {HASH_BASE, MAXPLACES*sizeof(int), 3, 0}, {UNDO_BASE, MAXFN*sizeof(Undo), 3, 0}, {STACK_TOP-STACK_CAP, STACK_CAP, 3, 0},
 };
 static size_t used(int r) {
     switch (r) {
@@ -1418,9 +1433,7 @@ static int wake(void) {
         refuse(0,"cannot reserve memory for a rewrite"); return 0;
     }
     len = PAGE(len); nlit = PAGE(nlit);                       /* code came in pages that cannot be written */
-    for (int f=FIRSTFN;f<nfn;f++) enter(fns[f].name,fns[f].nlen,f+1);
-    for (int c=0;c<nconst;c++) enter(consts[c].name,consts[c].nlen,-1-c);
-    return awake = 1;
+    enter_all(); return awake = 1;
 }
 static Answer rewrite_now(const char *s) {
     if (!wake()) return (Answer){E_SYSTEM,0};
@@ -1567,7 +1580,7 @@ static long codesize(void) { wake(); return len-HEADER; }
 /* A whole program from scratch: what `run`, `build` and save() all begin with. */
 static void builtins(void);
 static int program(const char *text, size_t *at) {
-    line = errline = prevline = 1; keywords(); len = HEADER; nfn = FIRSTFN; builtins(); runtime(); awake = 1;
+    line = errline = prevline = places = 1; keywords(); len = HEADER; nfn = FIRSTFN; builtins(); runtime(); awake = 1;
     main_text = text; first = 1; int e = compile(text,at); first = 0; if (e) return e;
     main_fns = nfn; main_structs = nstruct; main_consts = nconst; return 0;
 }
@@ -1578,7 +1591,7 @@ static size_t start_code(size_t at, int file) {               /* _start: keep th
     E("\x31\xff\xb8\x3c\0\0\0\x0f\x05"); return start;
 }
 static void asleep(void) {                                    /* nothing in the file may depend on this process */
-    awake = 0; image = 1; verdict = NULL; verdict_of = 0; recover = NULL; sc = NULL; src = NULL; quiet = 0; trying = 0;
+    awake = 0; places = 1; image = 1; verdict = NULL; verdict_of = 0; recover = NULL; sc = NULL; src = NULL; quiet = 0; trying = 0;
     memset(&own,0,sizeof own); memset(msg,0,sizeof msg); memset(&tk,0,sizeof tk);
 }
 /* Save the current version to the program's own file. The new file is written without a

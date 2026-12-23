@@ -521,6 +521,39 @@ fn last() { s = source("core hook") e = rewrite "fn last() { ret 7 } fn starts()
 if starts() { pt last(), rewrite "fn last() { ret 8 }", last(), len(source("core test_start")) } else { pt last(), why() }
 """); d = folder(); copy(b, f'{d}/prog'); r, calls = disturbed(d, 0, 'none', './prog'); same('the last save', (r, [c[:2] for c in calls].count((2, 'execve'))), (('0 \n', '', 0), 1))
     same('it goes on', sh([f'{d}/prog'])[0].split(' ')[:3], ['7', '0', '8']); same('a new version of it', sh([f'{d}/prog'])[2], 0)
+@test
+def B2_every_way_to_write_a_definition_survives_a_save():
+    """comments with braces between the words, the one-letter forms, a tab, a definition behind another one, fixed: saved twice, and always the same text again"""
+    b = build("""fn starts() { ret 0 }
+if starts() == 0 {
+  s = source("core num") t = source("core later")
+  pt rewrite "core fn   # a { comment\\n  num" + cut(s, 6, len(s)), rewrite "core 函\tlater # another { comment\\n" + cut(t, 8, len(t)), rewrite "core 型  Sample # {\\n { a, b } core 固 fn  sample_sum(t: Sample) { ret t.a }"
+}
+if starts() < 3 { e = rewrite "fn starts() { ret " + str(starts() + 1) + " }" if e || save() { pt why() } }
+pt source("core num"), source("core later"), source("core Sample"), source("core sample_sum"), rewrite "core fn sample_sum(t: Sample) { ret 1 }"
+"""); out = [sh([b]) for _ in range(4)]; same('adopted', out[0][0][:6], '0 0 0\n'); same('texts', [o[0] for o in out[1:]], [out[0][0][6:]] * 3); same('ends', {o[1:] for o in out}, {('', 0)})
+    b = build("""fn starts() { ret 0 }
+if starts() == 0 { pt rewrite "core const   ODD_ONE  =   3 ,ODD_TWO=4,\\tODD_TEXT = \\"a,b\\" # , c\\n core const ODD_X = 'x'  core $odd_name  :  str core $odd: int" }
+if starts() < 3 { e = rewrite "fn starts() { ret " + str(starts() + 1) + " }" if e || save() { pt why() } }
+pt rewrite "core fn odd() { ret ODD_ONE + ODD_TWO + ODD_X + len(ODD_TEXT) + len($odd_name) + $odd }", why()
+"""); same('constants and variables', [sh([b]) for _ in range(4)], [('0\n0 \n', '', 0)] + [('0 \n', '', 0)] * 3)
+    for part in 'fn   # a { comment\n  num(s: str) {\n', '函\tlater # another { comment\n(nr, a, b, c, d, e) {\n', '型  Sample # {\n { a, b }', '固 fn  sample_sum(t: Sample) { ret t.a } 3\n': same(part, part in out[0][0], True)
+@test
+def B2_a_program_may_use_the_names_of_its_compiler():
+    """The program's own names are not those of the compiler it carries, also not in the test start and in the small program that runs there"""
+    def one(own):
+        b = build(own + '\nfn starts() { ret 0 } s = source("core keyword") a = rewrite "fn starts() { ret 1 } core " + cut(s, 0, len(s) - 1) + "  }" c = save() pt starts(), a, c, why()\n')
+        same(own, [sh([b]) for _ in range(2)], [('1 0 0 \n', '', 0)] * 2)
+    own = [f'const {n} = 1' for n in ('p', 'to', 's', 'u', 'x', 'r', 't', 'f', 'n', 'most', 'TEST', 'OWN', 'T_ID')] + [f'fn {n}(a: str) -> str {{ ret a }}' for n in ('s', 'p', 'test_values', 'test_half', 'test_program', 'test_start', 'save_program', 'boot', 'has', 'unit', 'cat')]
+    with ThreadPoolExecutor(os.cpu_count()) as pool: list(pool.map(one, own + ['struct p { q }', 'struct Test { q: float }', 'struct Fn { a }', '$p = 1', '$testing = 7', '$altered = 1', '$here: str']))
+@test
+def B2_a_refused_rewrite_is_undone_even_if_the_compiler_forgot_a_name():
+    """here a new function is never entered into the table of names, so there is nothing to take away again"""
+    b = build("""fn old(x) { ret x }
+s = source("core fn_slot") at = find(s, "enter(f + 1)") pt rewrite "core " + cut(s, 0, at) + cut(s, at + 12, len(s))
+pt rewrite "fn fresh(x) { ret x + }", rewrite "fn old(x) { ret x + }", old(5)
+e = rewrite "fn old(x) { ret x + 1 }" pt e, old(5)
+"""); same('it goes on', sh([b], timeout=20), ('0\n1 1 5\n0 6\n', '', 0))
 def in_its_test_start(action):
     """a file that has forgotten about the test start runs as if it had been started normally. What it does then must be without effect"""
     first = build(f"""fn starts() {{ ret 0 }}
