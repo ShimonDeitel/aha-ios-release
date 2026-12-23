@@ -272,6 +272,10 @@ while i < 6000 {
   i = i + 1
 }
 pt full > 5000, fits > 0, bad, find(why(), "program too large") > 0''' % len(parts), '1 1 0 1')
+@test
+def A3_force_skips_what_does_not_fit():
+    d = folder(); open(f'{d}/a.orb', 'w').write('fn f(x) { ret x + 1 }\nfn g(x) { pt 1' + ',1' * 15500000 + ' }\ng(1) pt f(41)\n')
+    same('run', sh([ORBIT, 'run', '--force', f'{d}/a.orb']), ('42\n', 'orbit: line 2: program too large\norbit: 1 problem(s) reported above; the rest was compiled\norbit: skipped a broken statement (line 2)\n', 0))
 FILL = '''
 fn f(x) { ret x }  $b: int = alloc(1 << 20)  $n: int  $e: int  $i: int
 fn w(s: str) { i = 0 while i < len(s) { poke8($b + $n, s[i]) $n = $n + 1 i = i + 1 } }

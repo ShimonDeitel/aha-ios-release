@@ -1,5 +1,5 @@
 """The numbers in SELF_REWRITE.md: what it costs a program to rewrite, try and save itself.
-   Usage: rewrite.py; takes about 10 seconds. ORBIT=path picks another compiler binary."""
+   Usage: rewrite.py; takes 10 to 15 seconds. ORBIT=path picks another compiler binary."""
 import os, shutil, subprocess, tempfile
 ORBIT = os.path.abspath(os.environ.get('ORBIT', os.path.dirname(os.path.abspath(__file__)) + '/../orbit')); d = tempfile.mkdtemp()
 NOW = 'fn now() { t = alloc(16) sys(228, 1, t) ret peek(t) * 1000000000 + peek(t + 8) }\n'
@@ -16,6 +16,9 @@ fn resident() { fd = sys(2, "/proc/self/statm", 0) b = alloc(64) s = str(b, sys(
 n = %d i = 1 good = 0 rewrite "fn f(x) { ret x * 3 + 0 }" code = codesize() mem = resident() t = now()
 while i <= n { rewrite next_version() good = good + (f(i) == i * 3 + i) i = i + 1 }
 pt n, "generations, each made from the text of the one before:", good, "correct,", (now() - t) / n, "ns each, code grew by", (codesize() - code) / n, "bytes each, all memory by", (resident() - mem) / n''' % n)
+run('''s = source("core operators") n = 5000 t = now() i = 0          # empty in the compiler written in C
+while i < n && len(s) { if rewrite "core " + s { pt why() } i = i + 1 }
+if len(s) { pt "one rewrite of the compiler's table of operators:", (now() - t) / n / 1000, "us" }''')
 run('''fn f(x) { ret x * 3 + 0 }  i = 0 e = 0
 while e == 0 { i = i + 1 e = rewrite "fn f(x) { ret x * 3 + " + str(i) + " }" }
 pt "code memory full after", i - 1, "rewrites: code", e, why() + ". The program goes on, f(1) is still", f(1)''')

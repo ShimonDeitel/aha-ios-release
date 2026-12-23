@@ -2,11 +2,13 @@
 
 A small compiled language meant to be written by AI agents. Orbit source goes
 straight to x86-64 machine code: no LLVM, no assembler, no linker, no libc.
-The compiler is one C file.
+The compiler is one C file, `orbit.c`. `orbit.orb` is the same compiler written in Orbit;
+it compiles itself.
 
     make test
     ./orbit run examples/fib.orb
     ./orbit build examples/hello.orb -o hello && ./hello
+    make self && build/orbit2 run examples/fib.orb     # the compiler from orbit.orb
 
 Linux x86-64 only.
 
@@ -31,6 +33,9 @@ Each keyword has a one-character form and an ASCII form.
 | 长 / 段 | len(s) / cut(s, from, to) | length of a string / bytes from..to-1 of it |
 | 寻 | find(s, t) or find(s, t, from) | where t begins in s, or -1 |
 | 址 | addr(s) | address of a string's bytes; a zero byte follows them |
+| 串 | str_at(p) | the string whose bytes begin at address p, without a copy; the 8 bytes before p hold its length |
+| 恒 | const | a name for a value that is known when the program is compiled |
+| 参 | arg(i) | word i of the command line, an empty string after the last one; arg(0) is the program |
 
 Values are 64-bit integers, 64-bit floats (`1.5`), strings, or pointers to structs. A
 variable's type is fixed by its first assignment, and one that is first set inside a
@@ -45,7 +50,14 @@ unless marked:
 
 `a[i]` is the i-th 8-byte integer at address `a`; it can be read or assigned.
 Operators: `+ - * / % == != < <= > >= && || ! & | ^ << >>`. `#` starts a comment.
-Functions and structs may be defined in any order.
+Functions and structs may be defined in any order. `'a'` is the number of a character.
+
+    const SIZE = 64 << 10, LAST = SIZE - 1, GREETING = "hello"
+
+The value of a `const` is a number, a character, a string or a constant defined before it,
+or integers combined with any operator except `/ % && || !`.
+
+In `orbit run FILE one two`, the words after the file are for the program: `arg(1)` is "one".
 
 Strings are bytes that never change. `+` joins them, comparisons compare them, and `s[i]`
 is a byte. `str(address, n)` copies n bytes from memory. Escapes: `\n \t \" \\ \x41`.
@@ -64,7 +76,9 @@ a copy of itself, install it while running, and save itself to its own file:
     e = rewrite "fn price(n) { ret n * 5 / 2 }" try check() within 200
     if e { pt "refused:", why() } else { save() }
 
-A rewrite that does not compile or does not pass its check changes nothing.
+A rewrite that does not compile or does not pass its check changes nothing. In programs
+compiled with `orbit.orb`, the same works for the compiler that the program carries: it can
+add an operator or a keyword and go on in the new language.
 [SELF_REWRITE.md](SELF_REWRITE.md) has the details and the limits.
 
 ### Broken code: `--force`
@@ -99,6 +113,7 @@ ahead on `fib` (function calls) and `collatz` (integer loops).
 
 A generated file of about 1 million lines (166k small functions) compiles and runs in
 0.13 s. `gcc -O0` took 99.5 s to compile the C version of it (measured once).
+The compiler from `orbit.orb` makes the same code in about twice the time.
 
 ## How it is tested
 
@@ -112,6 +127,12 @@ can also be run alone:
 - `tests/rewrite.py`: programs that rewrite and save themselves, live and built. They are
   given broken, crashing, endless and hostile candidates, and are killed at every system
   call of a save.
+- `tests/selfhost.py`: `orbit.orb` compiles itself to the same bytes, gives the same answers
+  as `orbit.c` for 6,000 damaged programs and 320 random programs that rewrite themselves,
+  and keeps its promises when a running program changes it, 8,000 times at random.
+
+Then everything except the last one runs again with the compiler that `orbit.orb` has
+built of itself.
 
 `fuzz.py` and `values.py` take a number for a different random set. `ORBIT=path` tests
 another compiler binary.
