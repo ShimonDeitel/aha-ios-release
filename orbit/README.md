@@ -92,6 +92,7 @@ file. The old one stays as `FILE~`, or `FILE~2` if there is one already, and so 
 
     ./orbit run better.orb examples/slow.orb 10     # 10 seconds: the same answers with less work
     ./orbit run better.orb goals/leap.orb 10        # better means what the goal file says
+    ./orbit run better.orb --ideas examples/slow_ideas.orb examples/slow.orb 2     # with ideas, right or wrong
 
 **A program without a goal** is run once, to see what its functions are asked for. From then on
 better means: the same answers with less work. After 10 seconds with the first line above:
@@ -99,9 +100,29 @@ better means: the same answers with less work. After 10 seconds with the first l
     fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }    # before
     fn sum(n) { ret n + n * n >> 1 }                                        # after
 
-    sum(0..200001): the same answer in 808 cases chosen at random
-    prime(0..19999): the same answer in all 20,000 cases
-    the whole program: 9.73 ms -> 5.18 ms, the same output
+    prime(0..19999): 1.3 % of its work, the same answer in all 20,000 cases
+    sum(0..200001): 0.0 % of its work, the same answer in 808 cases chosen at random
+    the whole program: 10.00 ms -> 0.69 ms, the same output
+
+It is a matter of luck how far it gets in a given time: five such runs ended at 0.5, 0.7, 0.7, 1.9
+and 5.2 ms.
+
+**With ideas from an AI** or a person it gets further, and sooner. An AI knows quicker ways to write a
+function, but gets details wrong. So `--ideas FILE` takes other versions of the functions, as many as
+you like, and they need not be right. All three in `examples/slow_ideas.orb` are wrong:
+
+    slow_ideas.orb, line 3, sum: wrong, sum(1) is 0, not 1
+    slow_ideas.orb, line 4, prime: wrong, prime(4) is 1, not 0
+    slow_ideas.orb, line 5, gcd: wrong, gcd(2142, 462) is 0, not 42
+    ...
+    the whole program: 9.91 ms -> 0.62 ms, the same output
+
+It says of each idea how much work it takes if it is right, and otherwise a case that it gets wrong.
+What is right and quicker it takes. Then it tries all that is one change away from each idea: another
+operator, name or number, one statement, condition or pair of parentheses more or less. This repaired
+all three here, in 2 seconds. Of 88 ideas with one mistake each it repaired 87, in 3 seconds each on
+one processor (`python3 bench/ideas.py`), and with two mistakes in each 20 of 60. For the others there
+is the case that they get wrong: it tells the author what to look at.
 
 **A goal file** says in Orbit what better means. This one asks for a line through some points:
 
@@ -139,8 +160,9 @@ What to know before using it:
   text or global variables stay as they are: write a goal for them.
 - It does what the reward says and not what you meant. Everything that a version could do wrong
   has to cost something in `reward()` or `check()`.
-- It finds steps, not ideas. A loop becomes a formula, a test moves to the right place, a rule
-  is found from examples. It will not invent a new algorithm for a long function.
+- By itself it finds steps, not ideas. A loop becomes a formula, a test moves to the right place, a
+  rule is found from examples. It will not invent a new algorithm for a long function: give it one
+  with `--ideas`.
 - What it finds can also be hard to read.
 - Without a goal the program is run several times, with its output kept back. Do not do this
   with one that deletes, sends or orders something. Versions that are only tried are locked

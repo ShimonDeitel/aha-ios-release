@@ -1,0 +1,5 @@
+# Ideas for slow.orb: how somebody would write these functions who knows a quicker way, but gets a detail wrong. Try it with a copy:
+#   cp examples/slow.orb try.orb && ./orbit run better.orb --ideas examples/slow_ideas.orb try.orb 2
+fn sum(n) { ret n * (n - 1) / 2 }
+fn prime(n) { if n < 2 { ret 0 } i = 2 while i * i < n { if n % i == 0 { ret 0 } i = i + 1 } ret 1 }
+fn gcd(a, b) { while b { t = a % b b = t a = b } ret a }

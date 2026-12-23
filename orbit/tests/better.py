@@ -92,7 +92,7 @@ def improves_a_program_without_a_goal():
     """the same answers with less work, and nothing else changes: not what it prints, not the other functions, not the comments"""
     prog = '''# all in the simplest way
 const NAME = "abc", STEP = 2
-fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }   # a loop
+fn sum(n) { t = 0 i = 1 while i <= n { t = t + i * 1 i = i + 1 } ret t }   # a loop
 fixed fn slow(n) { i = 0 while i < n { i = i + 1 } ret i }
 fn cube(x) { r = 0 i = 0 while i < x { j = 0 while j < x { r = r + x j = j + 1 } i = i + 1 } ret r }
 fn main(rnd) { ret slow(rnd) * STEP }                  # better.orb has functions of these names itself
@@ -100,7 +100,7 @@ fn half(x: float) -> float { i = 0 while i < 40 { x = x * 1.0 i = i + 1 } ret x 
 fn unused(x) { ret x * 1 } fn say(s: str) { pt s }
 $fuel = 5 i = 0 while i < 60 { $fuel = $fuel + sum(i) + cube(i) + main(i) i = i + 1 } say(NAME) pt $fuel, half(3.0), half(5.5), arg(1), arg(2)
 '''; d = folder(); put(d, prog=prog); r = improve(d, 'prog', 6, 'one', '2'); same('ends', r[1:], ('', 0)); new = got(d, 'prog.orb')
-    has('what it says', r[0], r'^better: prog.orb ran for .* called: sum \(60\) cube \(60\) main \(60\) half \(2\)$', r'^work 100 % -> \d\d?\.\d %', r'^sum\(0\.\.119\): the same answer in all 120 cases$', r'^cube\(0\.\.119\): the same answer in all 120 cases$', r'^the whole program: .* ms -> .* ms, the same output$')
+    has('what it says', r[0], r'^better: prog.orb ran for .* called: sum \(60\) cube \(60\) main \(60\) half \(2\)$', r'^work 100 % -> \d\d?\.\d %', r'^sum\(0\.\.119\): [\d.]+ % of its work, the same answer in all 120 cases$', r'^cube\(0\.\.119\): [\d.]+ % of its work, the same answer in all 120 cases$', r'^the whole program: .* ms -> .* ms, the same output$')
     same('what it prints', [sh([ORBIT, 'run', f'{d}/prog.orb{e}', 'one', '2']) for e in ('', '~')], [('abc\n3172435 1.500000 2.750000 one 2\n', '', 0)] * 2)
     keep = [l for l in prog.split('\n') if not re.match('fn (sum|cube|main|half)', l)]; same('the rest', [l for l in new.split('\n') if l in keep], keep); has('comments', new, '# a loop$', '# better.orb has functions of these names itself$')
     if float(re.search(r'^work 100 % -> ([\d.]+)', r[0], re.M)[1]) > 70: raise Fail('hardly anything found:\n' + r[0])
@@ -110,7 +110,7 @@ def a_rare_case_is_not_lost():
     prog = 'fn f(n) { if n == 54321 { ret 7 } i = 0 while i < 20 { i = i + 1 } ret n + i }\ni = 0 s = 0 while i < 300 { s = s ^ f(i * 337) i = i + 1 }\npt s, f(1)\n'
     def one(stop):
         d = folder(); put(d, prog=prog)
-        try: r = improve(d, 'prog', 60 if stop else 5, timeout=stop or 60); has('what was compared', r[0], r'^f\(0\.\.201527\): the same answer in all 201,528 cases$')
+        try: r = improve(d, 'prog', 60 if stop else 5, timeout=stop or 60); has('what was compared', r[0], r'^f\(0\.\.201527\): [\d.]+ % of its work, the same answer in all 201,528 cases$')
         except Fail as e:
             if not stop: raise
         put(d, use=got(d, 'prog.orb') + 'pt f(54321), f(54320), f(54322), f(0)\n'); same(f'stopped after {stop}', sh([ORBIT, 'run', f'{d}/use.orb'])[0].split('\n')[1:], ['7 54340 54342 20', '']); same('left', left_running(d), []); return got(d, 'prog.orb') != prog
@@ -151,11 +151,78 @@ again() adopt(swap($first, LOOP, "if n == " + a + " { ret 5 } " + LOOP)) adopt(s
         lines = [re.sub('^.* %  ', '', l) for l in part.strip().split('\n')]
         if len(lines) != len(want) or not all(re.fullmatch(w, l) for w, l in zip(want, lines)): raise Fail(f'situation {i + 1}: {part}\n--- want {want}')
 @test
+def ideas_are_judged_and_taken_and_repaired():
+    """what it says about each idea, for all kinds of ideas. rnd is also the name of a function in better.orb"""
+    d = folder(); put(d, prog='''const TEN = 10
+fn rnd(n) { s = 0 i = 1 while i <= n { s = s + n / i % 10 i = i * TEN } ret s }
+fn half(x: float) -> float { i = 0 while i < 9 { i = i + 1 } ret x / 2 }
+fn user(n) { ret rnd(n) + 1 }
+s = 0 i = 0 while i < 3000 { s = s + user(i * 37) i = i + 1 } pt s, half(1.5), half(100.0)
+''', ideas='''# line 1
+fn rnd(n) { s = 0 while n { s = s + n % TEN n = n / TEN } ret s }
+const NOT = 1, AN = 2 pt "idea"
+fn half(x: float) -> float { i = 0 while i < 20 { i = i + 1 } ret x / 2 }
+fn rnd(n) { ret n } fn half ( x : float ) -> float {
+  ret x * 2 }
+
+fn user(n) { ret rnd(n, 1) }
+fn user(n) { ret 1 + rnd(n) }
+fn rnd(n) { while 1 { } }
+fn rnd(n) { ret n / (n - n) }
+fn rnd(n) { pt n ret 1 }
+fn rnd(n) { ret peek(n) }
+fn rnd(n) { ret n + $x }
+fn rnd(n) { p = alloc(8) ret p[0] }
+fn rnd(n) { ret sys(39) }
+fn rnd(m) { ret 1 }
+fn prime(n) { ret 1 }
+fn rnd(n) { ret (n }
+'''); r = sh([ORBIT, 'run', better, '--ideas', 'ideas.orb', 'prog.orb', '1'], cwd=d); same('ends', r[1:], ('', 0)); said = [l for l in r[0].split('\n') if l.startswith('ideas.orb')]
+    for line, want in zip(said, [r'line 2, rnd: right, [67]\d\.\d % of its work, taken', r'line 4, half: right, \d\d\d\.\d % of its work', r'line 5, rnd: wrong, rnd\(\d+\) is (\d+), not \d+', r'line 5, half: wrong, half\((1\.500000\) is 3\.000000, not 0\.750000|100\.000000\) is 200\.000000, not 50\.000000)', r"line 8, user: .*'rnd'.*",
+        r'line 9, user: right, .* % of its work(, taken)?', 'line 10, rnd: it takes too much work', 'line 11, rnd: it divides by zero', *[f'line {i}, rnd: it does more than compute' for i in range(12, 17)], r'line 17, rnd: it has to begin like this: fn rnd\(n\) ', 'line 18, prime: no function of this name is open in prog.orb', 'line 19, rnd: cannot be read'], strict=True):
+        if not re.fullmatch('ideas.orb, ' + want, line): raise Fail(f'{line}\n--- want {want}')
+    has('the best one stays', got(d, 'prog.orb'), r'^fn rnd\(n\) \{ s = 0 while n \{ .* n = n / (TEN|10) .*\}$'); same('answers', sh([ORBIT, 'run', 'prog.orb'], cwd=d), (f'{sum(sum(map(int, str(i * 37))) + 1 for i in range(3000))} 0.750000 50.000000\n', '', 0))
+    # eight functions, and an idea for each that is one change away from right: % 10, a condition, = or parentheses are missing, or it is the
+    # wrong operator or order. They are repaired at the same time, and none may get lost
+    put(d, prog='''fn digits(n) { s = 0 i = 1 while i <= n { s = s + n / i % 10 i = i * 10 } ret s }
+fn power(b, n, m) { r = 1 i = 0 while i < n { r = r * b % m i = i + 1 } ret r }
+fn prime(n) { if n < 2 { ret 0 } i = 2 while i < n { if n % i == 0 { ret 0 } i = i + 1 } ret 1 }
+fn ones(n) { c = 0 i = 0 while i < 16 { if n & 1 << i { c = c + 1 } i = i + 1 } ret c }
+fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }
+fn squares(n) { t = 0 i = 1 while i <= n { t = t + i * i i = i + 1 } ret t }
+fn root(n) { i = 0 while (i + 1) * (i + 1) <= n { i = i + 1 } ret i }
+fn gcd(a, b) { while a != b { if a > b { a = a - b } else { b = b - a } } ret a }
+s = 0 i = 1 while i < 1000 { s = s + digits(i * 37) + power(i, i % 60, 1009) + prime(i) + ones(i * 31) + sum(i) + squares(i) + root(i * 5) + gcd(i, i * 7 % 101 + 1) i = i + 1 } pt s
+''', ideas='''fn digits(n) { s = 0 while n { s = s + n n = n / 10 } ret s }
+fn power(b, n, m) { r = 1 while n { r = r * b % m b = b * b % m n = n / 2 } ret r }
+fn prime(n) { if n < 2 { ret 0 } i = 2 while i * i < n { if n % i == 0 { ret 0 } i = i + 1 } ret 1 }
+fn ones(n) { n = n - n >> 1 & 0x5555 n = (n & 0x3333) + (n >> 2 & 0x3333) n = n + (n >> 4) & 0x0f0f ret n + (n >> 8) & 31 }
+fn sum(n) { ret n * (n - 1) / 2 }
+fn squares(n) { ret n * (n + 1) * 2 * n + 1 / 6 }
+fn root(n) { a = 0 b = n + 1 while b - a > 1 { m = a + b / 2 if m * m <= n { a = m } else { b = m } } ret a }
+fn gcd(a, b) { while b { t = a % b b = t a = b } ret a }
+'''); r = sh([ORBIT, 'run', better, '--ideas', 'ideas.orb', 'prog.orb', '5'], cwd=d)
+    most = dict(digits=75, power=40, prime=12, ones=15, sum=5, squares=5, root=60, gcd=30)
+    has('all wrong', r[0], *[rf'^ideas.orb, line {i}, {f}: (wrong, {f}\([\d, ]+\) is -?\d+, not \d+|it .*)$' for i, f in enumerate(most, 1)], ', the same output$')
+    for f in most:
+        left = re.search(rf'^{f}\(.*\): ([\d.]+) % of its work, the same answer', r[0], re.M)
+        if not left or float(left[1]) > most[f]: raise Fail(f'{f} was not repaired:\n{r[0]}')
+    put(d, goal='''# improve prog.orb: f
+fixed fn reward() { r = 0 i = 0 while i < 9 { r = r + (f(i) == i * i + 1) i = i + 1 } ret r }
+fixed fn enough() { ret 9 }
+fixed fn check() { ret -(f(20) != 401) }
+''', prog='fn f(n) { ret 0 }\n', ideas='''fn f(n) { ret 1 } fn f(n) { if n < 5 { ret n * n + 1 } ret 0 } fn f(n) { if n == 20 { ret 7 } ret n * n + 1 }
+fn f(n) { ret f(n) } fn f(n) { if n == 3 { ret n / (n - 3) } ret 1 } fn f(n) { ret n * n + 1 } fn f(n) { ret 0 }''')
+    r = sh([ORBIT, 'run', better, '--ideas', 'ideas.orb', 'goal.orb', '5'], cwd=d); said = re.findall('^ideas.orb, (.*)', r[0], re.M)
+    same('with a goal', said, ['line 1, f: reward 1, taken', 'line 1, f: reward 5, taken', 'line 1, f: reward 9, taken', 'line 2, f: it crashes', 'line 2, f: it divides by zero', 'line 2, f: reward 9, taken', 'line 2, f: reward 0'])
+    for args, want in ((['ideas.orb'], 'no idea in ideas.orb can be used'), (['none.orb'], 'cannot read none.orb')):
+        put(d, ideas='# fn f(n) { ret 1 }\nfn g(n) { ret 1 }\n'); same(want, sh([ORBIT, 'run', better, '--ideas', *args, 'goal.orb', '1'], cwd=d)[1:], (f'better: {want}\n', 1))
+@test
 def large_programs_and_links():
-    d = folder(); f = 'fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }\n'
+    d = folder(); f = 'fn sum(n) { t = 0 i = 1 while i <= n { t = t + i * 1 i = i + 1 } ret t }\n'
     put(d, big=f + ''.join(f'fn f{i}(p, q) {{ $x{i} = p[{i}] + q x = p + q y = x * 3 if y > {i} {{ ret x }} ret y - p }}\n' for i in range(1500)) + 'pt sum(40)\n', large=f + ('#' * 99 + '\n') * 21000 + 'pt sum(40)\n',
         many=''.join(f'fn f{i}(x) {{ ret x + {i} }}\n' for i in range(300)) + 'fixed fn reward() { ret f1(1) }\n', names=f + ''.join(f'$v{i} = {i}\n' for i in range(120000)) + 'pt sum(40)\n')
-    os.mkdir(f'{d}/x'); os.symlink('../big.orb', f'{d}/x/link.orb'); old = got(d, 'big.orb'); r = improve(d, 'x/link', 3); same('ends', r[1:], ('', 0)); has('link', r[0], r'^sum\(0\.\.81\): the same answer in all 82 cases$', '^written to x/../big.orb, the old one is x/../big.orb~$')
+    os.mkdir(f'{d}/x'); os.symlink('../big.orb', f'{d}/x/link.orb'); old = got(d, 'big.orb'); r = improve(d, 'x/link', 3); same('ends', r[1:], ('', 0)); has('link', r[0], r'^sum\(0\.\.81\): [\d.]+ % of its work, the same answer in all 82 cases$', '^written to x/../big.orb, the old one is x/../big.orb~$')
     same('the link', os.readlink(f'{d}/x/link.orb'), '../big.orb'); same('the rest', got(d, 'big.orb').split('\n')[1:], old.split('\n')[1:]); same('the old one', got(d, 'big.orb~'), old); same('it is new', got(d, 'big.orb') != old, True)
     for name, want in ('large', 'large.orb is too large: more than 2 MB'), ('names', 'too many names: this program is too large'), ('many', 'more than 200 open functions. Name some of them in the first line of the goal'): same(name, improve(d, name, 1), ('', f'better: {want}\n', 1))
 @test
@@ -165,7 +232,7 @@ def leaves_alone_what_does_more_than_compute():
     cases = [('fn shout(s: str) -> str { ret s + "!" } fn first(s: str) { ret s[0] } fn count(x) { $n = $n + x ret $n } fn at(p) { ret p[0] } fn pid(x) { ret sys(39) + x }\npt shout("a"), first("b"), count(1), at("12345678"), pid(1) > 1\n', 'no function in prog.orb only computes a number from numbers', 1),
              ('fn twice(x) { ret x * 2 }\npt 1\n', 'no function that only computes was asked for anything', 1),
              ('fn f(x) { ret x + 1 }\n\npt f(1)\ny = "a" + 1\n', r"^better: prog.orb, line 4: '\+' needs a string on both sides", 1), ('fn f(x) { ret x + 1 }\npt f(1), g(2)\n', "^better: prog.orb, line 2: function 'g' is never defined", 1),
-             ('fn f(x) { ret x + 0 }\ni = 0 while 1 { i = f(i) + 1 & 0xff }\n', r'did not end in this time.*\n(.*\n)*f\(0\.\.511\): the same answer in all 512 cases$', 0), ('fn f(x) { ret x + 0 }\npt f(1)\npoke(8, 1)\n', 'It crashed.*\n(.*\n)*^f\\(0..3\\): the same answer in all 4 cases$', 0),
+             ('fn f(x) { ret x + 0 }\ni = 0 while 1 { i = f(i) + 1 & 0xff }\n', r'did not end in this time.*\n(.*\n)*f\(0\.\.511\): [\d.]+ % of its work, the same answer in all 512 cases$', 0), ('fn f(x) { ret x + 0 }\npt f(1)\npoke(8, 1)\n', r'It crashed.*\n(.*\n)*^f\(0\.\.3\): [\d.]+ % of its work, the same answer in all 4 cases$', 0),
              ('fn f(x) { ret x + 0 } fn now() { t = alloc(16) sys(228, 1, t) ret t[1] }\npt f(1), now()\n', 'what it says is different every time', 0),
              ('fn f(x) { ret x + 0 }\npt f(1), source("f")\n', '^nothing better found$', None)]
     for c in cases[:-1]: one(c)
