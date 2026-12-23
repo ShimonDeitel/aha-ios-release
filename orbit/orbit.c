@@ -153,7 +153,7 @@ static const struct { const char *sym, *word; int tok; } kw[] = {
     /* built-in functions: the symbol is another spelling of the name */
     {"长","len",T_ID}, {"段","cut",T_ID}, {"寻","find",T_ID}, {"址","addr",T_ID},
     {"源","source",T_ID}, {"误","why",T_ID}, {"保","save",T_ID}, {"码","codesize",T_ID},
-    {"参","arg",T_ID},
+    {"参","arg",T_ID}, {"串","str_at",T_ID},
 };
 enum { NKW = sizeof kw/sizeof *kw };
 static uint8_t kwfind[256];                                   /* hash of a keyword -> its index+1 */
@@ -550,7 +550,7 @@ static void to_float(int x) {                                 /* xmm0 or xmm1 = 
 }
 static void coerce(int from, int to) {
     if (from==STR || to==STR) {
-        if (from==to || (lib && from!=FLOAT)) return;         /* the library handles raw addresses */
+        if (from==to) return;
         if (to==STR) die("this needs a string; convert with str(x)");
         die("this is a string, not a number");
     }
@@ -605,7 +605,7 @@ static void libcall(const char *name, int nargs) {
     E("\xff\x14\x25"); e32(TAB_BASE + 8*f); if (nargs>1) { E("\x48\x81\xc4"); e32(8*(nargs-1)); }
 }
 static int64_t lit_end(char *at, char *d) {                   /* the bytes of a string constant are written: finish it */
-    int64_t n = d-at; memcpy(at-8,&n,8); *d = 0; nlit = (nlit+8+n+1+7) & ~7UL; return (int64_t)at;
+    int64_t n = d-at, zero = 0; memcpy(at-8,&n,8); memcpy(d,&zero,8); nlit = (nlit+8+n+1+7) & ~7UL; return (int64_t)at;
 }
 static int64_t literal(void) {                                /* store the string token; returns its address */
     if (nlit+tk.n+32 >= LIT_CAP) die("program too large");
@@ -615,7 +615,6 @@ static int64_t literal(void) {                                /* store the strin
 }
 /* left is waiting on the stack, right is in rax: "+" joins two strings, comparisons compare their bytes */
 static int str_op(const char *op, int prec, int cc, int l, int r) {
-    if (lib && (l!=STR || r!=STR)) die("internal: use addr()");
     if (l!=STR || r!=STR) die("'%s' needs a string on both sides; convert with str(x)", op);
     if (prec!=6 && prec!=7 && *op!='+') die("'%s' needs numbers, not strings", op);
     waiting[0]--; libcall(*op=='+' ? "cat" : "cmp", 2);
@@ -1156,13 +1155,13 @@ static void guarded(int top) {
 }
 
 /* The library: Orbit source for what strings need. A function is compiled into a program
-   when the program first uses it. In here strings and addresses mix freely. */
+   when the program first uses it. */
 static const char library[] =
 "fn cat(a: str, b: str) -> str {\n"
 "  n = len(a) m = len(b) p = alloc(n + m + 9) + 8\n"
 "  poke(p - 8, n + m)\n"
-"  copy(p, a, n) copy(p + n, b, m)\n"
-"  ret p\n"
+"  copy(p, addr(a), n) copy(p + n, addr(b), m)\n"
+"  ret str_at(p)\n"
 "}\n"
 "fn copy(to, from, n) {\n"
 "  i = 0\n"
@@ -1204,7 +1203,7 @@ static const char library[] =
 "}\n"
 "fn argument(i) -> str {\n"
 "  a = peek(0x40000018)\n"
-"  if i < 0 || i >= peek(a) { ret 0 }\n"
+"  if i < 0 || i >= peek(a) { ret str_at(0) }\n"
 "  p = peek(a + 8 + i * 8) n = 0\n"
 "  while peek8(p + n) { n = n + 1 }\n"
 "  ret str(p, n)\n"
@@ -1562,9 +1561,9 @@ static int program(const char *text, size_t *at) {
     main_text = text; first = 1; int e = compile(text,at); first = 0; if (e) return e;
     main_fns = nfn; main_structs = nstruct; main_consts = nconst; return 0;
 }
-static size_t start_code(size_t at) {                         /* _start: keep the command line, call boot(rsp) and the top-level code; exit(0) */
-    size_t start = len; if (uses_args) { E("\x48\x89\x24\x25"); e32(TAB_BASE+8*ARGS); }   /* mov [slot],rsp */
-    if (carries) { E("\x48\x89\xe7\xb8"); e32((uint32_t)(uintptr_t)boot); E("\xff\xd0"); }
+static size_t start_code(size_t at, int file) {               /* _start: keep the command line, call boot(rsp) and the top-level code; exit(0) */
+    size_t start = len; if (uses_args || carries) { E("\x48\x89\x24\x25"); e32(TAB_BASE+8*ARGS); }   /* mov [slot],rsp */
+    if (carries && file) { E("\x48\x89\xe7\xb8"); e32((uint32_t)(uintptr_t)boot); E("\xff\xd0"); }
     if (at) patch(jmp32("\xe8",1), at);
     E("\x31\xff\xb8\x3c\0\0\0\x0f\x05"); return start;
 }
@@ -1609,7 +1608,7 @@ static void save_child(void) {                                /* works on a copy
     for (int r=0;r<R_STACK;r++) if (r!=R_TEXT && !map(r,0,FIXED)) { refuse(0,"cannot reserve memory to save"); report_back(V_REFUSED,E_SYSTEM); }
     ntext = n+1; quiet = 1; int e = program(text,&at);        /* what is saved is what `build` would make of the source */
     if (e) { char m[sizeof msg]; memcpy(m,msg,sizeof m); refuse(0,"the saved program would not compile: %s", m); report_back(V_REFUSED,e); }
-    long r = image ? replace_file(NULL,0,start_code(at)) : replace_file(text,n,0);
+    long r = image ? replace_file(NULL,0,start_code(at,1)) : replace_file(text,n,0);
     if (r) { if (r>0) refuse(0,"the file has changed since this program started"); else refuse(0,"cannot save: %s", errtext(r)); report_back(V_REFUSED,E_SYSTEM); }
     msg[0] = 0; report_back(V_PASSED,0);
 }
@@ -1647,7 +1646,7 @@ static int rewrite(void) {
 static const struct { const char *name; int min, max, rty; int16_t ty[3]; void *fn; } bi[] = {
     {"len",1,1,INT,{STR},0}, {"addr",1,1,INT,{STR},0}, {"cut",3,3,STR,{STR,INT,INT},0}, {"find",2,3,INT,{STR,STR,INT},0},
     {"source",0,1,STR,{STR},source}, {"why",0,0,STR,{0},why}, {"save",0,0,INT,{0},save}, {"codesize",0,0,INT,{0},codesize},
-    {"arg",1,1,STR,{INT},0},
+    {"arg",1,1,STR,{INT},0}, {"str_at",1,1,STR,{INT},0},
 };
 static void source_hook(void) { E("\x31\xff\x31\xf6"); hook(source); }   /* xor edi,edi; xor esi,esi */
 static void builtins(void) { for (size_t i=0;i<sizeof bi/sizeof *bi;i++) { Fn *F = &fns[fn_slot(bi[i].name,strlen(bi[i].name))]; F->builtin = i+1; F->defined = 1; } }
@@ -1661,11 +1660,13 @@ static int builtin(int f) {
     else if (i==3) { if (n==2) E("\x50\x31\xc0"); libcall("search",3); }   /* push rax; xor eax,eax */
     else if (i==4 && !n) libcall("own_source",0);
     else if (i==8) { uses_args = 1; libcall("argument",1); }
+    else if (i==9) ;                                          /* str_at(p): what is at p is a string already */
     else { E("\x48\x89\xc7\xbe"); e32(n); hook(bi[i].fn); }  /* mov rdi,rax; mov esi,n */
     return bi[i].rty;
 }
 
 /* ---------- the compiler as a program ---------- */
+static long *args_from;                                       /* the command line of the program */
 static uint64_t compile_file(long argc, char **argv) {        /* returns the code to run; `build` ends here */
     const char *file = NULL, *out = NULL; int ok = argc>2, rest = 0;
     int run = ok && strlen(argv[1])==3 && same(argv[1],"run",3), build = ok && strlen(argv[1])==5 && same(argv[1],"build",5);
@@ -1687,10 +1688,10 @@ static uint64_t compile_file(long argc, char **argv) {        /* returns the cod
     size_t at; if (program(text,&at)) { show(); quit(1); }
     if (problems) complain("orbit: %d problem(s) reported above; the rest was compiled\n", problems);
     if (run) {                                                /* the program sees the command line as if it were the file */
-        long *a = (long*)argv+rest-1; *a = argc-rest; tab[ARGS] = (uint64_t)a; return at ? CODE_BASE+at : 0;
+        args_from = (long*)argv+rest-1; *args_from = argc-rest; return CODE_BASE+start_code(at,0);
     }
     fd = S3(SYS_open,out,0x80241,0755); long e = fd;          /* O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC */
-    if (fd>=0) e = write_elf(fd,start_code(at));
+    if (fd>=0) e = write_elf(fd,start_code(at,1));
     if (e<0) { complain("%s: %s\n", out, errtext(e)); quit(1); }
     if (regular(fd)) S3(SYS_fchmod,fd,0755,0);
     quit(0);
@@ -1700,7 +1701,6 @@ __attribute__((used)) static void main_(long *sp) {
     uint64_t entry; long argc = *sp; char **argv = (char**)sp+1;
     asm volatile("mov %%rsp,%%rbx\n\tmov %[top],%%rsp\n\tcall *%[f]\n\tmov %%rbx,%%rsp"   /* compile on the compiler's own stack */
         : "=a"(entry), "+D"(argc), "+S"(argv) : [f]"r"(compile_file), [top]"r"(STACK_TOP) : "rbx","rcx","rdx","r8","r9","r10","r11","memory","cc");
-    if (entry) ((void(*)(void))entry)();
-    quit(0);
+    asm volatile("mov %0,%%rsp\n\tjmp *%1" :: "r"(args_from), "r"(entry)); __builtin_unreachable();
 }
 asm(".globl _start\n_start:\n\tmov %rsp,%rdi\n\tand $-16,%rsp\n\tcall main_\n");
