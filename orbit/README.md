@@ -69,10 +69,10 @@ every language must print the same answer:
     particles         9.4      7.9       15      8.2      9.6       67       47      281
     compile, ms       1.7     51.7     34.4    134.7    161.6    484.4        -        -
 
-Orbit compiles 20 to 300 times faster than the other compilers here. Its programs
-beat every other language on `sieve` and are close to C and Rust on the two
-floating-point tests, but C and Rust are still well ahead on `fib` (function calls)
-and `collatz` (integer loops).
+Orbit compiles 20 to 300 times faster than the other compilers here. Its programs run
+about as fast as C, Rust and Go on `sieve`, `mandelbrot` and `particles`; timings move
+by up to a third between runs, so small gaps mean nothing. C, Rust and Go are clearly
+ahead on `fib` (function calls), and C and Rust on `collatz` (integer loops).
 
 A generated file of about 1 million lines (166k small functions) compiles and runs in
 0.35 s. `gcc -O0` took 99.5 s to compile the C version of it (measured once).
