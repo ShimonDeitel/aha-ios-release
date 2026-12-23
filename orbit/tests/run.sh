@@ -10,11 +10,13 @@ declare -A want=(
   [ascii]="ok 5050 -3"
   [structs]=$'dist2 = 18.250000\nsum = 55\n7 0.333333 1\n100000000000000000.000000e13 inf -inf nan 123456789.125000'
   [sieve]="78498"
+  [zero]="1669 19"
+  [keep]=$'1.500000 199.500000\n1 2 3 4 5 6 0.500000 1.500000 2.500000 3.500000 4.500000 5.500000 6.500000'
   [rewrite]=$'version 1\nversion 2'
 )
 for n in "${!want[@]}"; do
   check "run $n" "$(./orbit run examples/$n.orb)" "${want[$n]}"
-  [ $n = rewrite ] && continue
+  [[ $n = rewrite || $n = keep ]] && continue
   ./orbit build examples/$n.orb -o $tmp/$n && check "build $n" "$($tmp/$n)" "${want[$n]}"
 done
 printf 'x = y\n' > $tmp/bad.orb

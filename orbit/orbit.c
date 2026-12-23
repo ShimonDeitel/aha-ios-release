@@ -137,7 +137,7 @@ static void movimm(int64_t v) {
 }
 
 /* ---------- runtime routines, emitted as machine code ---------- */
-static size_t rt_int, rt_str, rt_flt, rt_alloc;
+static size_t rt_int, rt_str, rt_flt, rt_alloc, rt_ccall;
 static void runtime(void) {
     /* rt_str: rsi=ptr, rdx=len -> write(1, ...) */
     rt_str = len;
@@ -192,6 +192,17 @@ static void runtime(void) {
       "\x30\x48\x89\x14\x25\x08\x00\x00\x40\x48\x8d\x14\x08\x48\x89\x14"
       "\x25\x00\x00\x00\x40\xc3\xbf\x46\x00\x00\x00\xb8\x3c\x00\x00\x00"
       "\x0f\x05");
+    /* rt_ccall: call the C function in rax(rdi, rsi). C may change xmm8-xmm13 and needs an
+       aligned stack; Orbit code relies on the first and does not promise the second. */
+    rt_ccall = len;
+    E(
+      "\x55\x48\x89\xe5\x48\x83\xec\x30\x48\x83\xe4\xf0\xf2\x44\x0f\x11"
+      "\x04\x24\xf2\x44\x0f\x11\x4c\x24\x08\xf2\x44\x0f\x11\x54\x24\x10"
+      "\xf2\x44\x0f\x11\x5c\x24\x18\xf2\x44\x0f\x11\x64\x24\x20\xf2\x44"
+      "\x0f\x11\x6c\x24\x28\xff\xd0\xf2\x44\x0f\x10\x04\x24\xf2\x44\x0f"
+      "\x10\x4c\x24\x08\xf2\x44\x0f\x10\x54\x24\x10\xf2\x44\x0f\x10\x5c"
+      "\x24\x18\xf2\x44\x0f\x10\x64\x24\x20\xf2\x44\x0f\x10\x6c\x24\x28"
+      "\xc9\xc3");
 }
 
 /* ---------- symbols ---------- */
@@ -207,30 +218,55 @@ static int fn_slot(const char *s, int n) {
         if (f->nlen==n && !memcmp(f->name,s,n)) return hmap[i]-1;
     }
 }
-typedef struct { struct { const char *s; int n, ty; } v[MAXVAR]; int n, rty; size_t rets; } Scope;
+typedef struct {
+    struct { const char *s; int n, ty, r, zero; } v[MAXVAR];
+    int n, ni, nf, nest, rty; size_t rets;
+} Scope;
 static Scope *sc;
-static int var(const char *s, int n, int create) {
+/* Variables live in registers while there are any left: integers in rbx r12-r15, floats
+   in xmm8-xmm13. Every Orbit function preserves those, and a variable's stack slot holds
+   the caller's copy of its register. Later variables live in their stack slots. */
+enum { NREG = 5, NXMM = 6 };
+static const uint8_t reg[NREG] = {3,12,13,14,15};
+static int find_var(const char *s, int n) {
     for (int i=0;i<sc->n;i++) if (sc->v[i].n==n && !memcmp(sc->v[i].s,s,n)) return i;
-    if (!create) die("unknown variable '%.*s'", n, s);
-    if (sc->n==MAXVAR) die("too many variables");
-    sc->v[sc->n].s=s; sc->v[sc->n].n=n; sc->v[sc->n].ty=INT; return sc->n++;
+    return -1;
 }
-/* The first NREG variables of a function live in callee-saved registers; their
-   stack slots hold the caller's copies. The rest live in their stack slots. */
-enum { NREG = 5 };
-static const uint8_t reg[NREG] = {3,12,13,14,15};             /* rbx r12 r13 r14 r15 */
+static int new_var(const char *s, int n, int ty) {
+    if (sc->n==MAXVAR) die("too many variables");
+    int i = sc->n++, r = -1;
+    if (i<16) {                                               /* slot within reach of a one-byte offset */
+        if (ty==FLOAT) { if (sc->nf<NXMM) r = 8 + sc->nf++; }
+        else if (sc->ni<NREG) r = reg[sc->ni++];
+    }
+    sc->v[i].s = s; sc->v[i].n = n; sc->v[i].ty = ty; sc->v[i].r = r;
+    sc->v[i].zero = sc->nest>0;                               /* first set in a branch or loop: starts at 0 */
+    return i;
+}
+static int R(int v) { return sc->v[v].r; }
 static int off(int v) { return -8*(v+1); }
 static void op3(int rex, int op, int modrm) { eb(rex); eb(op); eb(modrm); }
 static void load_to(int r, int v) {                           /* r: 0 = rax, 1 = rcx */
-    if (v<NREG) op3(0x48|(reg[v]>>3)<<2, 0x89, 0xc0|(reg[v]&7)<<3|r);
+    if (R(v)>=0) op3(0x48|(R(v)>>3)<<2, 0x89, 0xc0|(R(v)&7)<<3|r);
     else { op3(0x48, 0x8b, 0x85|r<<3); e32(off(v)); }
 }
-static void load(int v) { load_to(0,v); }
-static void store(int v) {
-    if (v<NREG) op3(0x48|reg[v]>>3, 0x89, 0xc0|(reg[v]&7));
-    else { E("\x48\x89\x85"); e32(off(v)); }
+static void store(int v) {                                    /* v = rax */
+    if (R(v)>=0) op3(0x48|R(v)>>3, 0x89, 0xc0|(R(v)&7));
+    else { op3(0x48, 0x89, 0x85); e32(off(v)); }
 }
-static void save_reg(int op, int v) { op3(0x48|(reg[v]>>3)<<2, op, 0x45|(reg[v]&7)<<3); eb(off(v)); }
+static void fload_to(int x, int v) {                          /* x: 0 = xmm0, 1 = xmm1 */
+    if (R(v)>=0) { E("\x66\x41\x0f\x28"); eb(0xc0|x<<3|(R(v)&7)); }
+    else { E("\xf2\x0f\x10"); eb(0x85|x<<3); e32(off(v)); }
+}
+static void fstore(int v) {                                   /* v = xmm0 */
+    if (R(v)>=0) { E("\x66\x44\x0f\x28"); eb(0xc0|(R(v)&7)<<3); }
+    else { E("\xf2\x0f\x11\x85"); e32(off(v)); }
+}
+static void keep_reg(int v, int restore) {                    /* save or restore the caller's register */
+    if (sc->v[v].ty==FLOAT) { E("\xf2\x44\x0f"); eb(restore ? 0x10 : 0x11); eb(0x45|(R(v)&7)<<3); }
+    else op3(0x48|(R(v)>>3)<<2, restore ? 0x8b : 0x89, 0x45|(R(v)&7)<<3);
+    eb(off(v));
+}
 
 /* ---------- expressions: integers and pointers in rax, floats in xmm0 ---------- */
 /* Position of the last constant, variable load and field/element load. They let
@@ -248,17 +284,46 @@ static void constant(int64_t v) { lc.at = len; movimm(v); lc.end = len; lc.val =
 static void to_bits(int ty)   { if (ty==FLOAT) E("\x66\x48\x0f\x7e\xc0"); }   /* movq rax,xmm0 */
 static void from_bits(int ty) { if (ty==FLOAT) E("\x66\x48\x0f\x6e\xc0"); }   /* movq xmm0,rax */
 static void push(int ty) { to_bits(ty); eb(0x50); }
+
+/* A left operand waiting while the right one is computed. It waits in a scratch register
+   if the code in between turns out to make no call, else on the stack: spill() leaves room
+   for either, and the end of the wait decides. */
+typedef struct { size_t at; int calls, flt, depth; } Spill;
+enum { NTMP = 6 };
+static const uint8_t tmp[NTMP] = {6,7,8,9,10,11};             /* rsi rdi r8-r11; floats: xmm2-xmm7 */
+static int waiting[2], calls;
+static Spill spill(int ty) {
+    int f = ty==FLOAT; Spill s = {len, calls, f, waiting[f]++};
+    if (f) E("\x66\x48\x0f\x7e\xc0\x50"); else E("\x50\x66\x90");
+    return s;
+}
+static void drop(Spill s) { waiting[s.flt]--; rewind_to(s.at); }   /* it never had to leave */
+static int in_tmp(Spill s) { return s.calls==calls && s.depth<NTMP; }
+static int use_tmp(Spill s) {                                 /* ends the wait; returns the register */
+    waiting[s.flt]--;
+    if (s.flt) { int t = 2+s.depth; memcpy(code+s.at, (char[]){0x66,0x0f,0x28,(char)(0xc0|t<<3),0x66,(char)0x90}, 6); return t; }
+    int t = tmp[s.depth]; memcpy(code+s.at, (char[]){(char)(0x48|t>>3),(char)0x89,(char)(0xc0|(t&7))}, 3); return t;
+}
+static void unspill(Spill s, int r) {                         /* back to rax (r=0), rcx (r=1) or xmm0 */
+    if (!in_tmp(s)) { waiting[s.flt]--; eb(0x58|r); from_bits(s.flt ? FLOAT : INT); return; }
+    int t = use_tmp(s);
+    if (s.flt) { E("\x66\x0f\x28"); eb(0xc0|t); }
+    else op3(0x48|(t>>3)<<2, 0x89, 0xc0|(t&7)<<3|r);
+}
+static void to_float(int x) {                                 /* xmm0 or xmm1 = rax */
+    if (x) E("\x66\x0f\xef\xc9\xf2\x48\x0f\x2a\xc8"); else E("\x66\x0f\xef\xc0\xf2\x48\x0f\x2a\xc0");
+}
 static void coerce(int from, int to) {
     if (to==FLOAT && from!=FLOAT) {
         if (from>=STRUCT) die("a struct is not a number");
-        E("\xf2\x48\x0f\x2a\xc0");                            /* cvtsi2sd xmm0,rax */
+        to_float(0);
     } else if (to!=FLOAT && from==FLOAT) die("this needs an integer, not a float; convert with int(x)");
     else if (from>=STRUCT && to>=STRUCT && from!=to) die("this is a different struct type");
 }
 static int expr(void);
 static void int_expr(void) { coerce(expr(), INT); }
 
-static void to_rcx(size_t save, size_t mid);
+static void to_rcx(Spill s, size_t mid);
 static int find_struct(const char *s, int n) {
     for (int i=0;i<nstruct;i++) if (structs[i].nlen==n && !memcmp(structs[i].name,s,n)) return i;
     return -1;
@@ -270,17 +335,20 @@ static int type_name(void) {
     else if (tk.t!=K_INT) die("expected a type");
     next(); return ty;
 }
-/* evaluate "(a, b, ...)", pushing each value; pty gives wanted types or NULL for all integers */
-static int args(const int16_t *pty) {
+/* Evaluate "(a, b, ...)" and push the values; with keep, the last one stays in rax or xmm0.
+   pty gives the wanted types, or NULL for all integers. */
+static int args(const int16_t *pty, int keep) {
     int n = 0; want("(");
-    if (!eat(")")) {
-        do {
-            if (n==MAXARG) die("too many arguments");
-            int to = pty ? pty[n] : INT, ty = expr();
-            coerce(ty,to); push(to); n++;
-        } while (eat(","));
-        want(")");
+    if (eat(")")) return 0;
+    for (;;) {
+        if (n==MAXARG) die("too many arguments");
+        int to = pty ? pty[n] : INT; coerce(expr(),to); n++;
+        int more = isop(",");
+        if (more || !keep) push(to);
+        if (!more) break;
+        next();
     }
+    want(")");
     return n;
 }
 static void arity(int n, int need, const char *what) { if (n!=need) die("%s takes %d argument(s)", what, need); }
@@ -292,13 +360,13 @@ static int atom(void) {
     if (eat("(")) { int ty = expr(); want(")"); return ty; }
     if (t==K_FLOAT) { next(); want("("); int ty = expr(); want(")"); coerce(ty,FLOAT); return FLOAT; }
     if (t==K_INT)   { next(); want("("); int ty = expr(); want(")"); if (ty==FLOAT) E("\xf2\x48\x0f\x2c\xc0"); return INT; }
-    if (t==K_PEEK8) { next(); arity(args(0),1,"peek8"); E("\x58\x48\x0f\xb6\x00"); return INT; }
-    if (t==K_PEEK)  { next(); arity(args(0),1,"peek");  E("\x58\x48\x8b\x00"); return INT; }
-    if (t==K_POKE8) { next(); arity(args(0),2,"poke8"); E("\x59\x58\x88\x08\x48\x89\xc8"); return INT; }
-    if (t==K_POKE)  { next(); arity(args(0),2,"poke");  E("\x59\x58\x48\x89\x08\x48\x89\xc8"); return INT; }
-    if (t==K_ALLOC) { next(); arity(args(0),1,"alloc"); eb(0x58); patch(jmp32("\xe8",1), rt_alloc); return INT; }
+    if (t==K_PEEK8) { next(); arity(args(0,1),1,"peek8"); E("\x48\x0f\xb6\x00"); return INT; }
+    if (t==K_PEEK)  { next(); arity(args(0,1),1,"peek");  E("\x48\x8b\x00"); return INT; }
+    if (t==K_POKE8) { next(); arity(args(0,1),2,"poke8"); E("\x59\x88\x01"); return INT; }
+    if (t==K_POKE)  { next(); arity(args(0,1),2,"poke");  E("\x59\x48\x89\x01"); return INT; }
+    if (t==K_ALLOC) { next(); arity(args(0,1),1,"alloc"); calls++; patch(jmp32("\xe8",1), rt_alloc); return INT; }
     if (t==K_SYS) { /* sys(nr, up to 6 args): any Linux system call */
-        next(); int n = args(0); if (n<1||n>7) die("sys takes 1 to 7 arguments");
+        next(); int n = args(0,0); calls++; if (n<1||n>7) die("sys takes 1 to 7 arguments");
         /* pop into rax rdi rsi rdx r10 r8 r9 */
         static const char *pop[] = {"\x58","\x5f","\x5e","\x5a","\x41\x5a","\x41\x58","\x41\x59"};
         for (int i=n-1;i>=0;i--) emit(pop[i], strlen(pop[i]));
@@ -307,27 +375,28 @@ static int atom(void) {
     if (t==T_ID) {
         const char *s = tk.s; int n = tk.n, at = errline; next();
         if (!isop("(")) {
-            int after = errline; errline = at; int v = var(s,n,0); errline = after;
-            size_t from = len; load(v);
-            if (sc->v[v].ty==FLOAT) { from_bits(FLOAT); lf.at = from; lf.end = len; lf.v = v; }
-            else { lv.at = from; lv.end = len; lv.v = v; }
+            int v = find_var(s,n);
+            if (v<0) { errline = at; die("unknown variable '%.*s'", n, s); }
+            size_t from = len;
+            if (sc->v[v].ty==FLOAT) { fload_to(0,v); lf.at = from; lf.end = len; lf.v = v; }
+            else { load_to(0,v); lv.at = from; lv.end = len; lv.v = v; }
             return sc->v[v].ty;
         }
         int k = find_struct(s,n);
         if (k>=0) {                                           /* Name() or Name(every field) */
             int16_t want_ty[MAXFIELD]; Struct *S = &structs[k];
             for (int i=0;i<MAXARG;i++) want_ty[i] = i<S->n ? S->f[i].ty : INT;
-            int c = args(want_ty);
+            int c = args(want_ty,0); calls++;
             if (c && c!=S->n) die("'%.*s' takes 0 or %d values", n, s, S->n);
             movimm(8*(S->n?S->n:1)); patch(jmp32("\xe8",1), rt_alloc);
             for (int i=c-1;i>=0;i--) { E("\x59\x48\x89\x88"); e32(8*i); }   /* pop rcx; mov [rax+8i],rcx */
             return STRUCT+k;
         }
-        int f = fn_slot(s,n), c = args(fns[f].pty);
+        int f = fn_slot(s,n), c = args(fns[f].pty,1); calls++;
         if (fns[f].arity<0) fns[f].arity = c;
         else if (fns[f].arity!=c) die("'%.*s' takes %d argument(s)", n, s, fns[f].arity);
         E("\xff\x14\x25"); e32(TAB_BASE + 8*f);               /* call [slot] */
-        if (c) { E("\x48\x81\xc4"); e32(8*c); }
+        if (c>1) { E("\x48\x81\xc4"); e32(8*(c-1)); }         /* the last one was not pushed */
         return fns[f].rty;
     }
     die("expected a value");
@@ -350,11 +419,11 @@ static int primary(void) {
             for (i=0;i<S->n;i++) if (S->f[i].n==tk.n && !memcmp(S->f[i].s,tk.s,tk.n)) break;
             if (i==S->n) die("'%.*s' has no field '%.*s'", S->nlen, S->name, tk.n, tk.s);
             ty = S->f[i].ty; next();
-            lm.at = len; E("\x48\x8b\x80"); e32(8*i); from_bits(ty);
+            lm.at = len; if (ty==FLOAT) E("\xf2\x0f\x10\x80"); else E("\x48\x8b\x80"); e32(8*i);
             lm.end = len; lm.elem = 0; lm.d = 8*i; lm.ty = ty;
         } else if (isop("[") && errline==prevline) {          /* a[i]: 8-byte integer element */
             coerce(ty,INT); next();
-            size_t save = len; eb(0x50); size_t mid = len; int_expr(); want("]"); to_rcx(save,mid);
+            Spill s = spill(INT); size_t mid = len; int_expr(); want("]"); to_rcx(s,mid);
             lm.at = len; E("\x48\x8b\x04\xc8"); lm.end = len; lm.elem = 1; lm.ty = ty = INT;
         } else return ty;
     }
@@ -381,13 +450,13 @@ static const struct { const char *op; int prec; const char *code; int n; const c
     B("%",10,DIV "\x48\x89\xd0",""),
 };
 static void rcx_const(int64_t b) { if (b>=0 && b<=0x7fffffff) { eb(0xb9); e32(b); } else { E("\x48\xb9"); e64(b); } }
-/* The value just compiled since `mid` belongs in rcx, and the value pushed at
-   `save` back in rax. A constant or variable needs no trip through the stack. */
-static void to_rcx(size_t save, size_t mid) {
+/* The value compiled since `mid` belongs in rcx and the waiting one in rax. A constant or
+   variable is simply loaded into rcx instead, so the other one never has to wait. */
+static void to_rcx(Spill s, size_t mid) {
     int64_t b = lc.val; int v = lv.v;
-    if (lc.at==mid && lc.end==len) { rewind_to(save); rcx_const(b); }
-    else if (lv.at==mid && lv.end==len) { rewind_to(save); load_to(1,v); }
-    else E("\x48\x89\xc1\x58");
+    if (lc.at==mid && lc.end==len) { drop(s); rcx_const(b); }
+    else if (lv.at==mid && lv.end==len) { drop(s); load_to(1,v); }
+    else { E("\x48\x89\xc1"); unspill(s,0); }
 }
 /* jump taken when the condition just compiled is false; returns the patch site */
 static size_t jump_false(void) {
@@ -454,21 +523,20 @@ static int climb(int min) {
             truth(); label(j); ty = INT; continue;
         }
         int lconst = ty==INT && lc.at==begin && lc.end==len; int64_t a = lc.val;
-        size_t save = len; push(ty);
-        size_t mid = len; int rt = climb(bin[i].prec+1);
+        Spill s = spill(ty); size_t mid = len; int rt = climb(bin[i].prec+1);
         if (ty==FLOAT || rt==FLOAT) {
             if (!bin[i].fn) die("'%s' needs integers", bin[i].op);
             if (ty>=STRUCT || rt>=STRUCT) die("a struct is not a number");
             int var_r = lf.at==mid && lf.end==len, const_r = fc.at==mid && fc.end==len, v = lf.v; int64_t bits = fc.bits;
-            if (var_r || const_r) {                           /* left never leaves its register */
-                rewind_to(save); if (ty!=FLOAT) E("\xf2\x48\x0f\x2a\xc0");
+            if (var_r || const_r) {
+                drop(s); if (ty!=FLOAT) to_float(0);
                 if (const_r) { movimm(bits); E("\x66\x48\x0f\x6e\xc8"); }
-                else if (v<NREG) { eb(0x66); eb(0x48|reg[v]>>3); E("\x0f\x6e"); eb(0xc8|(reg[v]&7)); }
-                else { E("\xf2\x0f\x10\x8d"); e32(off(v)); }
+                else if (R(v)>=0 && bin[i].prec>=9) {         /* op xmm0,xmmN */
+                    E("\xf2\x41\x0f"); eb(bin[i].fcode[2]); eb(0xc0|(R(v)&7)); ty = FLOAT; continue;
+                } else fload_to(1,v);
             } else {
-                if (rt==FLOAT) E("\x66\x0f\x28\xc8"); else E("\xf2\x48\x0f\x2a\xc8");   /* right -> xmm1 */
-                eb(0x58);
-                if (ty==FLOAT) from_bits(FLOAT); else E("\xf2\x48\x0f\x2a\xc0");        /* left -> xmm0 */
+                if (rt==FLOAT) E("\x66\x0f\x28\xc8"); else to_float(1);
+                unspill(s,0); if (ty!=FLOAT) to_float(0);
             }
             emit(bin[i].fcode, bin[i].fn);
             if (bin[i].prec==7) compared(7, (uint8_t)bin[i].fcode[5]);
@@ -477,18 +545,16 @@ static int climb(int min) {
         }
         int64_t r, b = lc.val; int v = lv.v, p = bin[i].prec, cc = p==6||p==7 ? (uint8_t)bin[i].code[4] : 0;
         int rconst = lc.at==mid && lc.end==len, rvar = lv.at==mid && lv.end==len;
-        if (lconst && rconst && fold(bin[i].op,a,b,&r)) { rewind_to(begin); constant(r); }
-        else if (rconst && !bin[i].imm && (rewind_to(save), by_constant(bin[i].op,b))) ;
-        else if (rconst && !bin[i].imm) { rcx_const(b); emit(bin[i].code, bin[i].n); }
-        else if (bin[i].imm && rconst && b==(int32_t)b) {     /* op rax,imm32 */
-            rewind_to(save); eb(0x48); eb(bin[i].imm); e32(b);
-            if (p==6||p==7) emit(bin[i].code+3, 6);
+        int plain = !rconst && !rvar, test = p==6 || p==7;
+        if (lconst && rconst && fold(bin[i].op,a,b,&r)) { drop(s); rewind_to(begin); constant(r); }
+        else if (rconst && !bin[i].imm) { drop(s); if (!by_constant(bin[i].op,b)) { rcx_const(b); emit(bin[i].code, bin[i].n); } }
+        else if ((rconst && b==(int32_t)b) || (bin[i].rr && rvar && R(v)>=0) || (bin[i].rr && plain && in_tmp(s) && *bin[i].op!='-')) {
+            if (rconst) { drop(s); eb(0x48); eb(bin[i].imm); e32(b); }                                  /* op rax,imm32 */
+            else if (rvar) { drop(s); op3(0x48|(R(v)>>3)<<2, bin[i].rr, 0xc0|(R(v)&7)<<3); }            /* op rax,reg */
+            else { int t = use_tmp(s); if (test) op3(0x48|t>>3, 0x39, 0xc0|(t&7)); else op3(0x48|(t>>3)<<2, bin[i].rr, 0xc0|(t&7)<<3); }
+            if (test) emit(bin[i].code+3, 6);
             compared(p,cc);
-        } else if (bin[i].rr && rvar && v<NREG) {             /* op rax,reg */
-            rewind_to(save); op3(0x48|(reg[v]>>3)<<2, bin[i].rr, 0xc0|(reg[v]&7)<<3);
-            if (p==6||p==7) emit(bin[i].code+3, 6);
-            compared(p,cc);
-        } else { to_rcx(save,mid); emit(bin[i].code, bin[i].n); compared(p,cc); }
+        } else { to_rcx(s,mid); emit(bin[i].code, bin[i].n); compared(p,cc); }
         ty = INT;
     }
 }
@@ -498,11 +564,12 @@ static int expr(void) { return climb(1); }
 static void statement(void);
 static void guarded(int top);
 static void block(void) {
-    want("{");
+    want("{"); sc->nest++;
     while (!eat("}")) {
-        if (tk.t==T_EOF) { if (!force) die("missing '}'"); warn("repaired: added '}' at the end of the file"); return; }
+        if (tk.t==T_EOF) { if (!force) die("missing '}'"); warn("repaired: added '}' at the end of the file"); break; }
         guarded(0);
     }
+    sc->nest--;
 }
 static void rewrite_hook(const char *p, long n);
 
@@ -554,18 +621,18 @@ static void statement(void) {
         if (aot) die("rewrite needs the live compiler; use 'orbit run'");
         if (tk.t!=T_STR) die("rewrite needs a string of Orbit source");
         string_lit();                                         /* rsi=ptr, edx=len */
-        E("\x48\x89\xf7\x89\xd6\x48\x89\xe1\x48\x83\xe4\xf0\x51\x51\x48\xb8");   /* align rsp, keep the old one */
-        e64((uint64_t)(uintptr_t)rewrite_hook);
-        E("\xff\xd0\x5c");
+        E("\x48\x89\xf7\x89\xd6\x48\xb8"); e64((uint64_t)(uintptr_t)rewrite_hook);   /* rdi=ptr, esi=len */
+        patch(jmp32("\xe8",1), rt_ccall);
     } else {
         if (t==T_ID) {                                        /* name = value */
             const char *save = src, *s = tk.s; Token first = tk; int n = tk.n, sl = line, el = errline, pl = prevline;
             next();
             if (eat("=")) {
-                int ty = expr(), old = sc->n, v = var(s,n,1);
-                if (v==old) sc->v[v].ty = ty;                 /* first assignment fixes the type */
+                int ty = expr(), v = find_var(s,n);
+                if (v<0) v = new_var(s,n,ty);                 /* first assignment fixes the type */
                 else { coerce(ty, sc->v[v].ty); ty = sc->v[v].ty; }
-                to_bits(ty); store(v); return;
+                if (ty==FLOAT) fstore(v); else store(v);
+                return;
             }
             src = save; line = sl; tk = first; errline = el; prevline = pl;
         }
@@ -574,27 +641,50 @@ static void statement(void) {
             if (!lm.end || lm.end!=len) die("cannot assign to this");
             int elem = lm.elem, d = lm.d, to = lm.ty; next();
             rewind_to(lm.at); if (elem) E("\x48\x8d\x04\xc8");   /* lea rax,[rax+rcx*8] */
-            size_t save = len; eb(0x50); size_t mid = len; int ty = expr();
+            Spill s = spill(INT); size_t mid = len; int ty = expr();
             int64_t b = lc.val; int v = lv.v, k = lc.at==mid && lc.end==len, r = lv.at==mid && lv.end==len;
-            if (to!=FLOAT && (k || r)) { coerce(ty,to); rewind_to(save); E("\x48\x89\xc1"); if (k) movimm(b); else load(v); }
-            else { coerce(ty,to); to_bits(to); eb(0x59); }
-            E("\x48\x89\x81"); e32(elem ? 0 : d);            /* mov [rcx+d],rax */
+            coerce(ty,to);
+            if (to!=FLOAT && (k || r)) { drop(s); E("\x48\x89\xc1"); if (k) movimm(b); else load_to(0,v); }
+            else unspill(s,1);
+            if (to==FLOAT) E("\xf2\x0f\x11\x81"); else E("\x48\x89\x81");   /* mov [rcx+d],value */
+            e32(elem ? 0 : d);
         }
     }
 }
 
 /* ---------- functions and units ---------- */
+static void nops(int n) {
+    static const char *const nop[] = {"", "\x90", "\x66\x90", "\x0f\x1f\x00", "\x0f\x1f\x40\x00", "\x0f\x1f\x44\x00\x00", "\x66\x0f\x1f\x44\x00\x00",
+        "\x0f\x1f\x80\x00\x00\x00\x00", "\x0f\x1f\x84\x00\x00\x00\x00\x00", "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00"};
+    for (int k;n>0;n-=k) { k = n>9 ? 9 : n; emit(nop[k],k); }
+}
+/* The prologue leaves room to save the integer registers, then for a jump to anything
+   less common. finish() fills it in once the variables are known. */
+enum { SAVES = 4*NREG };
 static size_t prologue(void) {
-    forget(); E("\x55\x48\x89\xe5\x48\x81\xec"); size_t at = len; e32(0);
-    for (int v=0;v<NREG;v++) save_reg(0x89,v);
+    forget(); E("\x55\x48\x89\xe5\x48\x81\xec"); size_t at = len; e32(0); nops(SAVES+5);
     return at;
 }
-static void finish(size_t at) {                               /* epilogue; then fix up the prologue */
+static void finish(size_t at) {
     uint32_t n = (sc->n*8 + 15) & ~15; memcpy(code+at,&n,4);
-    for (int v=sc->n;v<NREG;v++) memcpy(code+at+4+4*v, "\x0f\x1f\x40\x00", 4);   /* unused save -> nop */
     for (size_t j=sc->rets;j;) { uint32_t prev; memcpy(&prev,code+j,4); patch(j,len); j = prev; }
-    for (int v=0;v<NREG && v<sc->n;v++) save_reg(0x8b,v);
+    for (int v=0;v<sc->n;v++) if (R(v)>=0) keep_reg(v,1);
     E("\xc9\xc3");
+    size_t cold = len, hook = at+4+SAVES;                     /* float registers and variables that start at 0 */
+    for (int v=0;v<sc->n;v++) if (R(v)>=0 && sc->v[v].ty==FLOAT) keep_reg(v,0);
+    for (int v=0;v<sc->n;v++) if (sc->v[v].zero) {
+        int r = R(v), rr = 0xc0|(r&7)<<3|(r&7);
+        if (r<0) { E("\x48\xc7\x85"); e32(off(v)); e32(0); }  /* mov qword [rbp+off],0 */
+        else if (sc->v[v].ty==FLOAT) { E("\x45\x0f\x57"); eb(rr); }                  /* xorps */
+        else op3(r>7 ? 0x4d : 0x48, 0x31, rr);                /* xor */
+    }
+    int extra = len>cold;
+    if (extra) patch(jmp32("\xe9",1), hook+5);
+    size_t end = len; len = at+4;
+    for (int v=0;v<sc->n;v++) if (R(v)>=0 && sc->v[v].ty!=FLOAT) keep_reg(v,0);
+    nops(hook-len + (extra ? 0 : 5));
+    if (extra) patch(jmp32("\xe9",1), cold);
+    len = end;
 }
 
 static void warn_code(const char *what, int ln) {              /* print to stderr when reached */
@@ -624,6 +714,7 @@ static void function(void) {
     if (!eat(")")) {
         do {
             if (tk.t!=T_ID || n==MAXARG) die("bad parameter");
+            for (int i=0;i<n;i++) if (pn[i]==tk.n && !memcmp(p[i],tk.s,tk.n)) die("parameter '%.*s' is repeated", tk.n, tk.s);
             p[n]=tk.s; pn[n]=tk.n; next();
             if (eat(":")) pt[n] = type_name();
             n++;
@@ -636,9 +727,17 @@ static void function(void) {
     if (F->arity>=0 && (F->rty!=rty || memcmp(F->pty,pt,sizeof pt)))
         die(F->defined ? "'%.*s' was defined with other types" : "'%.*s' uses types, so define it before calling it", nl, name);
     F->arity = n; F->rty = rty; memcpy(F->pty,pt,sizeof pt);
-    Scope *outer = sc, *s = calloc(1,sizeof *s); sc = s; s->rty = rty;
+    Scope *outer = sc, *s = calloc(1,sizeof *s); sc = s; s->rty = rty; s->nest = -1;   /* block() makes it 0 */
     size_t entry = len, fr = prologue();
-    for (int i=0;i<n;i++) { int v = var(p[i],pn[i],1); s->v[v].ty = pt[i]; E("\x48\x8b\x85"); e32(16 + 8*(n-1-i)); store(v); }
+    for (int i=0;i<n;i++) new_var(p[i],pn[i],pt[i]);
+    if (n) { if (pt[n-1]==FLOAT) fstore(n-1); else store(n-1); }     /* the last one arrives in rax or xmm0 */
+    for (int i=0;i<n-1;i++) {                                 /* the others were pushed */
+        int r = R(i), f = r>=0 && pt[i]==FLOAT;
+        if (f) { E("\xf2\x44\x0f\x10"); eb(0x85|(r&7)<<3); }
+        else op3(0x48|(r<0 ? 0 : (r>>3)<<2), 0x8b, 0x85|(r<0 ? 0 : (r&7)<<3));
+        e32(16 + 8*(n-2-i));
+        if (r<0) store(i);
+    }
     block();
     E("\x31\xc0\x66\x0f\xef\xc0");                            /* fall off the end: 0 */
     finish(fr);
@@ -649,7 +748,8 @@ static void function(void) {
 static void guarded(int top) {
     jmp_buf here, *outer = recover; Scope *scope = sc;
     const char *s0 = src; Token t0 = tk; size_t len0 = len, rets0 = sc->rets;
-    int line0 = line, err0 = errline, prev0 = prevline, vars0 = sc->n;
+    int line0 = line, err0 = errline, prev0 = prevline;
+    int vars0 = sc->n, ni0 = sc->ni, nf0 = sc->nf, nest0 = sc->nest;
     recover = &here;
     if (!setjmp(here)) {
         if (tk.t==K_FN || tk.t==K_STRUCT) {
@@ -659,7 +759,8 @@ static void guarded(int top) {
         } else statement();
         recover = outer; return;
     }
-    recover = outer; sc = scope; sc->n = vars0; sc->rets = rets0; rewind_to(len0);
+    recover = outer; sc = scope; sc->n = vars0; sc->ni = ni0; sc->nf = nf0; sc->nest = nest0; sc->rets = rets0;
+    waiting[0] = waiting[1] = 0; rewind_to(len0);
     src = s0; tk = t0; line = line0; errline = err0; prevline = prev0;
     int depth = 0, quiet = problems;
     do {                                                      /* skip the line and any block it opens */

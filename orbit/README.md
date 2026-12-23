@@ -1,4 +1,4 @@
-# Orbit (v0.2)
+# Orbit (v0.3)
 
 A small compiled language meant to be written by AI agents. Orbit source goes
 straight to x86-64 machine code: no LLVM, no assembler, no linker, no libc.
@@ -30,7 +30,8 @@ Each keyword has a one-character form and an ASCII form.
 | 浮 / 整 | float(x) / int(x) | convert a number; also the type names |
 
 Values are 64-bit integers, 64-bit floats (`1.5`), or pointers to structs. String
-literals work in `印` and `改`. A variable's type is fixed by its first assignment.
+literals work in `印` and `改`. A variable's type is fixed by its first assignment,
+and one that is first set inside a branch or loop that never runs is 0.
 Parameters, fields and return values are integers unless marked:
 
     型 Point { x: float, y: float }
@@ -54,20 +55,39 @@ The program may behave differently from what was meant, so read the report.
 The one-character forms are shorter to type. Whether they use fewer model
 tokens than the ASCII forms has not been measured.
 
-## Measured for v0 (one run each, in the development container)
+## Measured
 
-| Test | Orbit | gcc |
-|---|---|---|
-| compile about 1M lines (166k small functions) | 0.36 s, including running it | 99.5 s at `-O0` |
-| run `fib(35)` | 0.10 s | 0.017 s at `-O2` |
+`python3 bench/bench.py`, in the development container (Intel Xeon 2.3 GHz). Same
+algorithm in each language, best of 3 runs (1 for Python), start-up included, and
+every language must print the same answer:
 
-Orbit compiles very fast because it does no optimization. For the same reason
-its code runs about 6x slower than optimized C on this benchmark.
+    run, ms         Orbit    C -O2    C -O0  Rust -O       Go     Java     Node   Python
+    fib                71       22       65       26       41       86       99      906
+    sieve              62       58      127       56       55      147      134      895
+    collatz            86       55      102       43       69      109      345     1703
+    mandelbrot         27       22       55       22       23       73       56      636
+    particles         9.4      7.9       15      8.2      9.6       67       47      281
+    compile, ms       1.7     51.7     34.4    134.7    161.6    484.4        -        -
+
+Orbit compiles 20 to 300 times faster than the other compilers here. Its programs
+beat every other language on `sieve` and are close to C and Rust on the two
+floating-point tests, but C and Rust are still well ahead on `fib` (function calls)
+and `collatz` (integer loops).
+
+A generated file of about 1 million lines (166k small functions) compiles and runs in
+0.35 s. `gcc -O0` took 99.5 s to compile the C version of it (measured once).
+
+## How it is tested
+
+`make test` runs the examples both live and as built binaries, then `tests/fuzz.py`:
+3,000 random expressions and 500 random functions whose results must match gcc's
+exactly, and 3,000 corrupted programs that must never crash the compiler. Pass a
+number (`python3 tests/fuzz.py 7`) for a different random set.
 
 ## Not there yet
 
 - string values, arrays of floats, global variables
-- inlining, and registers for more than the first five variables of a function
+- inlining, and registers for more than five integers and six floats per function
 - `改` in built binaries (it needs the compiler at run time, so `orbit run` only)
 - freeing memory, threads, modules, calling C libraries
 - other CPUs and operating systems

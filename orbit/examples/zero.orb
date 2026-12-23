@@ -1,0 +1,8 @@
+# a variable first set inside a branch or loop that never runs is 0
+函 unset(c) { 若 c { x = 5  y = 2.5 }  当 c { z = 9  c = 0 }  返 x + z + 整(y * 2.0) }
+函 busy() {
+  a = 111  b = 222  c = 333  d = 444  e = 555  p = 1.5  q = 2.5
+  r = unset(0)
+  返 r * 1000000 + a + b + c + d + e + 整(p + q)
+}
+印 busy(), unset(1)

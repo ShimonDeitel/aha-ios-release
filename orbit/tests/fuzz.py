@@ -51,7 +51,7 @@ class Gen:
         g.k = k; g.calls = 0; g.loop = 0
         g.par = [(f'a{i}', rnd.random() < .3) for i in range(rnd.randrange(1, 5))]
         g.iv = [f'v{i}' for i in range(rnd.randrange(1, 9))]
-        g.fv = [f'f{i}' for i in range(rnd.randrange(0, 5))]
+        g.fv = [f'f{i}' for i in range(rnd.choice([0, 1, 2, 3, 4, 8, 10]))]
         g.ints = g.iv + [n for n, f in g.par if not f] + ['k0', 'k1']
         g.flts = g.fv + [n for n, f in g.par if f] + ['s.x', 's.y']
     def call(g, flt):
@@ -74,6 +74,10 @@ class Gen:
         if r < .40: return f'(@L({g.i(n-1)}) {rnd.choice(["<<", ">>"])} (({g.i(n-1)}) & 31))'
         if r < .45: return g.call(0) or g.i(n-1)
         if r < .50: return f'm[({g.i(n-1)}) & 7]'
+        if r < .52:                                           # more waiting operands than scratch registers
+            e = rnd.choice(g.ints)
+            for _ in range(rnd.randrange(4, 12)): e = f'({rnd.choice(g.ints)} {rnd.choice("+-*&|^")} {e})'
+            return e
         op = rnd.choice('+ - * & | ^ < <= > >= == != && ||'.split())
         e = f'{g.i(n-1)} {op} {g.i(n-1)}'                     # no parentheses: precedence must match C too
         return e if r < .75 else f'({e})'
@@ -82,6 +86,10 @@ class Gen:
         if n <= 0: return rnd.choice(g.flts) if r < .8 else rnd.choice(['0.5', '3.0', '1000000.25'])
         if r < .06: return f'(-({g.f(n-1)}))'
         if r < .12: return g.call(1) or g.f(n-1)
+        if r < .15:
+            e = rnd.choice(g.flts)
+            for _ in range(rnd.randrange(4, 12)): e = f'({rnd.choice(g.flts + g.ints[:1])} {rnd.choice("+-*")} {e})'
+            return e
         l, q = g.f(n-1), (g.f if r < .7 else lambda n: f'({g.i(n)})')(n-1)
         if rnd.random() < .4: l, q = q, l
         return f'({l} {rnd.choice("+-*/")} {q})'
@@ -107,12 +115,16 @@ class Gen:
         g.ret = rnd.random() < .4
         init = [f'{v} = {rnd.randrange(-50, 50)}' for v in g.iv] + [f'{v} = {rnd.randrange(100)}.5' for v in g.fv] + ['k0 = 0', 'k1 = 0', 'm = @M', 's = @S']
         rnd.shuffle(init)
+        g.late = [f'z{i}' for i in range(rnd.randrange(3))] + [f'y{i}' for i in range(rnd.randrange(2))]
+        for z in g.late:                                      # first set in a branch: must read as 0 if it is not taken
+            init += [f'if ({g.i(1)}) {{', f'{z} = {g.i(1)}' if z[0] == 'z' else f'{z} = {g.f(1)}', '}']
+            (g.ints if z[0] == 'z' else g.flts).append(z)
         t = '\n'.join(init) + '\n' + g.body(3) + '\n' + 'ret ' + (g.f if g.ret else g.i)(3)
         name = f'g{g.k}'
         funcs.append((name, g.ret, [f for _, f in g.par]))
         o = f'fn {name}({", ".join(n + (": float" if f else "") for n, f in g.par)}){" -> float" if g.ret else ""} {{\n' + \
             t.replace('@M', 'alloc(64)').replace('@S', 'S()').replace('@L', '') + '\n}'
-        decl = 'long ' + ', '.join(g.iv + ['k0', 'k1']) + '; ' + (f'double {", ".join(g.fv)}; ' if g.fv else '') + 'long *m; struct S *s;\n'
+        decl = 'long ' + ', '.join(g.iv + ['k0', 'k1']) + '; ' + (f'double {", ".join(g.fv)}; ' if g.fv else '') + 'long *m; struct S *s; ' + ''.join(f'{"long" if z[0] == "z" else "double"} {z} = 0; ' for z in g.late) + '\n'
         c = []
         for l in t.split('\n'):
             l = re.sub(r'(?<![\w.])\d+(?![\w.])', lambda x: x[0] + 'L', l).replace('@M', 'calloc(8,8)').replace('@S', 'calloc(1,sizeof(struct S))')

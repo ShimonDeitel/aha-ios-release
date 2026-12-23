@@ -1,0 +1,11 @@
+# variables survive a rewrite in the middle of the function that uses them
+函 rate() -> float { 返 1.5 }
+函 work() {
+  a = 1  b = 2  c = 3  d = 4  e = 5  f = 6
+  u = 0.5  v = 1.5  w = 2.5  x = 3.5  y = 4.5  z = 5.5  t = 6.5
+  before = rate()
+  改"函 rate() -> float { k = 100.25 m = 2.0 n = 3.0 o = 4.0 返 k * m + n - o }"
+  印 before, rate()
+  印 a, b, c, d, e, f, u, v, w, x, y, z, t
+}
+work()
