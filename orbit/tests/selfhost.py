@@ -282,6 +282,8 @@ pt rewrite "fn f(x) { ret x @ 9 * 2 }", why(), f(8)''', '''0 0
 0  13''')
 @test
 def B2_taking_something_out_of_the_language():
+    of = lambda name: re.search(rf'(?m)^fn {name}\(\).*?\n}}', text, re.S)[0]; f = of('functions')
+    last = (of('builtins') + f[:f.index('built("寻"')] + f[f.index('built("源"'):]).count('\n') + 1       # the refused text has that many lines
     both('''fn f() { ret len(cut("abcdef", 1, 3)) }
 s = source("core functions") at = find(s, "built(\\"段\\"") end = find(s, "built(\\"寻\\"") k = source("core keywords") w = find(k, "word(\\"印\\"")
 pt rewrite "core " + cut(s, 0, at) + cut(s, end, len(s)), why(), f()
@@ -304,9 +306,9 @@ pt rewrite long + "fn g() { ret find(\\"a source\\", \\"c\\") }", why(), rewrite
 0 4 line 1: unknown variable 'pt'
 0 5
 0 
-3 line 15: not today
+3 line LAST: not today
 0  6 2
-0 ''')
+0 '''.replace('LAST', str(last)))
 @test
 def B2_the_index_of_the_library():
     """thousands of new functions and a string that looks like definitions; when there are more than fit, saving is refused"""
@@ -454,7 +456,7 @@ def B2_a_compiler_that_would_lock_the_program_out_is_not_saved():
 7 | start_code | \x48\x89\x24\x25 | \x48\x89\x04\x25
 5 | start_code | fn start_code(file) { | fn start_code(file) { die(E_LIMIT, "no")
 7 | runtime | emit("\x48\x83\xec\x28 | emit("\xcc\x48\x83\xec\x28
-7 | runtime | \xf8\xc9\xc3 | \xf8\xc3
+7 | runtime | emit("\xc9\xc3") | emit("\xc3")
 7 | runtime | \xff\xd1 | \xff\xd0
 7 | runtime | e32(STACK_TOP) | e32(0)
 7 | rewriting | hook("trial_end", 3) | movimm(0)
@@ -517,6 +519,15 @@ if n == 0 {
 } """)
     same('two words', sh([b]), ('start 0\n0 \n0 0 \n', '', 0)); out = sh([b])
     same('the old word is still in use', out[0].startswith('start 1\n0\n0 \n4 the saved program would not compile: line '), True)
+@test
+def B2_a_compiler_that_never_ends_cannot_stop_a_save():
+    """it gets half a minute, and here two seconds. The file stays as it is, and undo() needs no compiler"""
+    d = folder(); s = text.replace('const PATIENCE = 30 ', 'const PATIENCE = 2 '); same('found', s != text, True); open(f'{d}/quick.orb', 'w').write(s); same('compiler', sh([FIRST, 'build', f'{d}/quick.orb', '-o', f'{d}/quick']), ('', '', 0))
+    open(f'{d}/p.orb', 'w').write("""fn f() { ret 1 }
+pt f() a = rewrite "fn f() { ret " + str(f() + 1) + " }" b = rewrite "core fn statement() { while 1 { } }" old = arg(1) if len(old) { c = save() pt a, b, c, why(), f() } pt undo(), save(), why(), f()
+"""); same('build', sh([f'{d}/quick', 'build', f'{d}/p.orb', '-o', f'{d}/p']), ('', '', 0)); before = data(f'{d}/p')
+    same('first', sh([f'{d}/p', 'try']), ('1\n0 0 8 compiling the program to save it takes more than 2 s 2\n2 0  2\n', '', 0)); same('left', (left_running(d), sorted(os.listdir(d))), ([], ['p', 'p.orb', 'quick', 'quick.orb'])); same('saved', data(f'{d}/p') != before, True)
+    same('second', sh([f'{d}/p']), ('2\n2 0  3\n', '', 0)); same('third', sh([f'{d}/p'])[0][:2], '3\n')
 @test
 def B2_the_test_start_is_there_when_it_is_needed():
     """a program that never saves has no use for it. But one that changes its compiler and saves a version that will not save again has to pass one"""

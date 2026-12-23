@@ -24,7 +24,7 @@ const MAXDEEP = 15000, LEVEL = 512                     # nesting, and the bytes 
 # ---------- tables. A name or a text is given by its distance from the start of all texts ----------
 const INT = 0, FLOAT = 1, STR = 2, STRUCT = 3          # value types; 3 + k: pointer to struct k
 const GLOBAL = 2                                       # `defined` of a global variable: its slot holds the value
-const SINK = 2, ARGS = 3, FIRSTFN = 4                  # slots 0 and 1 hold the heap, 2 where print goes, 3 the command line
+const SINK = 2, ARGS = 3, GUARD = 4, CRASH = 5, ARMED = 6, FIRSTFN = 7   # slots 0 and 1 hold the heap, 2 where print goes, 3 the command line, 4 to 6 belong to safe()
 struct Fn { name, nlen, text, tlen, arity, defined, line, home, hlen, rty, types, lib, builtin, fix, entry }
 const FN = 120, UNDO = 128                             # bytes. types: 0 if all are integers. home, hlen: where the first unit or the library has it
 struct Struct { name, nlen, text, tlen, n, done, lib } # then the types of the fields, 2 bytes each, then name, length and type of each
@@ -114,9 +114,9 @@ fn argument(i) -> str {
 
 # ---------- system calls, memory, messages ----------
 const SYS_read = 0, SYS_write = 1, SYS_open = 2, SYS_close = 3, SYS_fstat = 5, SYS_lseek = 8, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11
-const SYS_sigaction = 13, SYS_pread = 17, SYS_access = 21, SYS_mremap = 25, SYS_dup2 = 33, SYS_nanosleep = 35, SYS_getpid = 39, SYS_clone = 56
+const SYS_sigaction = 13, SYS_sigprocmask = 14, SYS_sigreturn = 15, SYS_pread = 17, SYS_access = 21, SYS_mremap = 25, SYS_dup2 = 33, SYS_nanosleep = 35, SYS_alarm = 37, SYS_getpid = 39, SYS_clone = 56
 const SYS_execve = 59, SYS_exit = 60, SYS_wait4 = 61, SYS_kill = 62, SYS_fcntl = 72, SYS_fsync = 74, SYS_getcwd = 79, SYS_rename = 82, SYS_unlink = 87
-const SYS_readlink = 89, SYS_fchmod = 91, SYS_fchown = 93, SYS_setpgid = 109, SYS_getppid = 110, SYS_prctl = 157, SYS_time = 228, SYS_exit_group = 231, SYS_openat = 257
+const SYS_readlink = 89, SYS_fchmod = 91, SYS_fchown = 93, SYS_setpgid = 109, SYS_getppid = 110, SYS_sigaltstack = 131, SYS_prctl = 157, SYS_time = 228, SYS_exit_group = 231, SYS_openat = 257
 const SYS_linkat = 265, SYS_dup3 = 292, SYS_prlimit = 302, SYS_getrandom = 318, SYS_memfd = 319, SYS_close_range = 436
 fixed fn quit(status) { while 1 { sys(SYS_exit_group, status) } }
 fixed fn put(fd, p, n) {                                     # all of it; 0 or a negative error number
@@ -203,7 +203,7 @@ fn keywords() {
 }
 # Built-in functions. The symbol is another spelling of the name. The work is done by a few bytes
 # of code in builtin(), by a function of the library, or by one that needs the compiler's stack.
-const INLINE = 0, LIBRARY = 1, HOOK = 2, ADDRESS = 3
+const INLINE = 0, LIBRARY = 1, HOOK = 2, ADDRESS = 3, STACK = 4, GUARDED = 5
 fn built(symbol: str, name: str, min, max, rty, types, how, call: str) {
   if $nbuilt == MAXBUILT { ret die(E_LIMIT, "too many built-in functions") }
   b = builtp($nbuilt) $nbuilt = $nbuilt + 1
@@ -217,6 +217,8 @@ fn functions() {
   built("源", "source", 0, 1, STR, STR, HOOK, "source_of") built("误", "why", 0, 0, STR, 0, HOOK, "last_message")
   built("保", "save", 0, 0, INT, 0, HOOK, "save_program") built("码", "codesize", 0, 0, INT, 0, HOOK, "code_size")
   built("参", "arg", 1, 1, STR, INT, LIBRARY, "argument") built("串", "str_at", 1, 1, STR, INT, INLINE, "")
+  built("撤", "undo", 0, 0, INT, 0, STACK, "undo_unit")
+  built("护", "safe", 2, 2, INT, 0, GUARDED, "") built("崩", "crash", 0, 0, INT, 0, INLINE, "\x48\x8b\x04\x25\x28\x00\x00\x40")   # mov rax,[crash]
 }
 # Operators by their place in OPS: the character, or for two characters the first one + TWO if the
 # second is "=", + TWICE if it is the same again, + THEN if it is ">". $op is the place of the
@@ -515,15 +517,38 @@ fn runtime() {
   $rt_istr = $here sink($rt_keep) patch(jump("\xe8"), $rt_int) sink($rt_str) eb(0xc3)
   $rt_fstr = $here sink($rt_keep) patch(jump("\xe8"), $rt_flt) sink($rt_str) eb(0xc3)
   poke(slot(SINK), runs_at($rt_str))
-  # call the function in rcx on the compiler's own stack, with up to two pushed arguments and one in rax.
-  # xmm8-xmm13 are saved only for functions written in C: both compilers should make the same code
+  # rax=where to go on if what follows crashes. Leaves a frame on the stack for safe(): the frame before it, rax, rbp,
+  # r15-r12, rbx, xmm8-xmm13. The first time it also gets a stack for signals and sets a handler for the four that a
+  # crash sends. The handler goes back to the latest frame; without one, and if somebody else sent the signal, the
+  # program ends as it always would. The bytes know the slots GUARD, CRASH and ARMED by their addresses.
+  $rt_guard = $here
+  emit("\x59\x48\x83\xec\x30\xf2\x44\x0f\x11\x04\x24\xf2\x44\x0f\x11\x4c\x24\x08\xf2\x44\x0f\x11\x54\x24\x10\xf2\x44\x0f\x11\x5c\x24\x18")
+  emit("\xf2\x44\x0f\x11\x64\x24\x20\xf2\x44\x0f\x11\x6c\x24\x28\x53\x41\x54\x41\x55\x41\x56\x41\x57\x55\x50\xff\x34\x25\x20\x00\x00\x40")
+  emit("\x48\x89\x24\x25\x20\x00\x00\x40\x48\xc7\x04\x25\x28\x00\x00\x40\x00\x00\x00\x00\x51\x48\x83\x3c\x25\x30\x00\x00\x40\x00\x74\x01")
+  emit("\xc3\x48\xc7\x04\x25\x30\x00\x00\x40\x01\x00\x00\x00\xb8\x00\x00\x01\x00")
+  patch(jump("\xe8"), $rt_alloc)
+  emit("\x68\x00\x00\x01\x00\x6a\x00\x50\x48\x89\xe7\x31\xf6\xb8\x83\x00\x00\x00\x0f\x05\x6a\x00\x48\x8d\x05\xaa\x00\x00\x00\x50\x68\x04")
+  emit("\x00\x00\x4c\x48\x8d\x05\x28\x00\x00\x00\x50\x41\xb8\x04\x07\x08\x0b\x41\x0f\xb6\xf8\x48\x89\xe6\x31\xd2\x41\xba\x08\x00\x00\x00")
+  emit("\xb8\x0d\x00\x00\x00\x0f\x05\x41\xc1\xe8\x08\x75\xe4\x48\x83\xc4\x38\xc3\x48\x8b\x04\x25\x20\x00\x00\x40\x48\x85\xc0\x74\x31\x83")
+  emit("\x7e\x08\x00\x7e\x2b\x48\x89\x82\xa0\x00\x00\x00\x48\x8d\x05\x5b\x00\x00\x00\x48\x89\x82\xa8\x00\x00\x00\x48\xc7\x82\xb0\x00\x00")
+  emit("\x00\x02\x02\x00\x00\x89\xff\x48\x89\x3c\x25\x28\x00\x00\x40\xc3\x57\x56\x31\xd2\x52\x52\x52\x52\x48\x89\xe6\x41\xba\x08\x00\x00")
+  emit("\x00\xb8\x0d\x00\x00\x00\x0f\x05\x48\x83\xc4\x20\x5e\x5f\x83\x7e\x08\x00\x7f\x12\x89\xfe\xb8\x27\x00\x00\x00\x0f\x05\x89\xc7\xb8")
+  emit("\x3e\x00\x00\x00\x0f\x05\xc3\xb8\x0f\x00\x00\x00\x0f\x05\x8f\x04\x25\x20\x00\x00\x40\x58\x5d\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b")
+  emit("\xf2\x44\x0f\x10\x04\x24\xf2\x44\x0f\x10\x4c\x24\x08\xf2\x44\x0f\x10\x54\x24\x10\xf2\x44\x0f\x10\x5c\x24\x18\xf2\x44\x0f\x10\x64")
+  emit("\x24\x20\xf2\x44\x0f\x10\x6c\x24\x28\x48\x83\xc4\x30\xff\xe0")
+  # call the function in rcx on the compiler's own stack, with up to two pushed arguments and one in rax. A crash
+  # in there is not one that safe() can deal with. xmm8-xmm13 are saved only for functions written in C: both
+  # compilers should make the same code
   $rt_core = $here emit("\x55\x48\x89\xe5\x48\x83\xec\x30")      # push rbp; mov rbp,rsp; sub rsp,48
   emit("\xf2\x44\x0f\x11\x45\xd0\xf2\x44\x0f\x11\x4d\xd8\xf2\x44\x0f\x11\x55\xe0")
-  emit("\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8\xbc") e32(STACK_TOP)     # mov esp,imm32
+  emit("\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8")
+  emit("\xff\x34\x25") e32(TAB_BASE + 8 * GUARD) unguard() eb(0xbc) e32(STACK_TOP)               # push qword [guard]; mov esp,imm32
   emit("\xff\x75\x18\xff\x75\x10\xff\xd1")             # push [rbp+24]; push [rbp+16]; call rcx
   emit("\xf2\x44\x0f\x10\x45\xd0\xf2\x44\x0f\x10\x4d\xd8\xf2\x44\x0f\x10\x55\xe0")
-  emit("\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8\xc9\xc3")
+  emit("\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8")
+  emit("\x48\x8b\x4d\xc8\x48\x89\x0c\x25") e32(TAB_BASE + 8 * GUARD) emit("\xc9\xc3")            # mov rcx,[rbp-56]; mov [guard],rcx; leave; ret
 }
+fn unguard() { emit("\x48\xc7\x04\x25") e32(TAB_BASE + 8 * GUARD) e32(0) }      # mov qword [guard],0
 
 # ---------- symbols ----------
 # Open addressing. The table begins small, so that a small program touches only a few pages of it.
@@ -849,16 +874,23 @@ fn global_set() {                                      # $x: type, $x = value, $
   ret 1
 }
 fn builtin(b: Built) {
-  how = b.how if how == ADDRESS { ret address_of() }
+  how = b.how if how == ADDRESS { ret address_of() } if how == GUARDED { ret survive() }
   n = args(b + BTYPES, 1)
   if n < b.min || n > b.max { ret die2(E_TYPE, "%s takes %d argument(s)", addr(b.name), b.min) }
   if how == INLINE { emit(b.call) $c_end = 0 }         # str_at(5) needs no code, but it is not a string that is known now
   else if how == HOOK { if n < b.max { libcall("own_source", 0) } else { hook(b.call, n) } }   # own_source: source()
+  else if how == STACK { emit("\x48\x89\xe0") hook(b.call, 1) }          # mov rax,rsp
   else {
     while n < b.max { emit("\x50\x31\xc0") n = n + 1 }                   # push rax; xor eax,eax: an argument left out is 0
     libcall(b.call, n)
   }
   ret b.rty
+}
+fn survive() {                                         # safe(VALUE, OTHER): the value, or the other one if computing the first crashes
+  want('(') $calls = $calls + 1 other = jump("\x48\x8d\x05") call_runtime($rt_guard) forget() ty = expr()              # lea rax,[other]
+  if $op != ',' { ret die(E_TYPE, "safe takes 2 argument(s)") }
+  next() emit("\x8f\x04\x25") e32(TAB_BASE + 8 * GUARD) emit("\x48\x83\xc4\x68")          # pop qword [guard]; add rsp,104
+  end = jump("\xe9") label(other) coerce(expr(), ty) want(')') label(end) ret ty
 }
 fn address_of() {                                      # not a constant: the text could be anywhere
   next() ty = expr() want(')') $c_end = 0 if ty == FLOAT { die(E_TYPE, "addr needs a string or a struct") }
@@ -1149,7 +1181,7 @@ fn enter_unit() {                                      # run the top-level code 
 fn rewriting() {                                       # rewrite SOURCE [try CHECK [within MS]]: 0 if the new source is in place, else an error code
   next() if expr() != STR { ret die(E_TYPE, "rewrite needs a string of Orbit source") }
   if $t != K_TRY { hook("rewrite_now", 1) enter_unit() forget() ret INT }
-  next() eb(0x50) limit = jump("\xe9") check = $here                    # push rax; the check is written first but runs last
+  next() eb(0x50) limit = jump("\xe9") check = $here unguard()          # push rax; the check is written first but runs last
   enter_unit() forget() int_expr() hook("trial_verdict", 1)
   label(limit) if $t == K_WITHIN { next() int_expr() } else { movimm(1000) }
   emit("\x50\x48\x8b\x44\x24\x08") hook("trial_begin", 1)               # push rax; mov rax,[rsp+8]
@@ -1243,8 +1275,7 @@ fn function() {                                        # fn name(a, b: type) -> 
     ret die2(E_TYPE, "'%.' uses types, so define it before calling it", s, n)
   }
   if f < $base_fn {                                    # older than this unit: be ready to put it back
-    if $nundo == MAXFN { ret die(E_LIMIT, "too many functions") }
-    u = $undo + $nundo * UNDO $nundo = $nundo + 1 poke(u, f) copy(u + 8, F, FN)
+    if $nundo == MAXFN && !$unit_at { ret die(E_LIMIT, "too many functions") } note(f)
   }
   if F.arity < 0 { give_types(F) }
   vars = $vars nv = $nv ni = $ni nf = $nf nest = $nest rets = $rets rty = $rty             # what is around it
@@ -1308,7 +1339,11 @@ fn constant_value() {
   k = const_known(s, n)
   if k >= 0 {
     C = constp(k) equal = C.ty == ty if equal { if ty == STR { equal = same_text(C.v + $delta, v + $delta) } else { equal = C.v == v } }
-    if !equal { ret die3(E_CHANGED, "'%.' has another value since line %d", s, n, C.line) }
+    if !equal {
+      line = C.line at = $core + $ncore                # one of the library was read in the middle of a function that uses it
+      if C.lib && C.text >= $core && C.text < at { line = 1 at = $core while at < C.text { line = line + (peek8($text + at) == '\n') at = at + 1 } }
+      ret die3(E_CHANGED, "'%.' has another value since line %d", s, n, line)
+    }
     $nlit = strings $errline = here ret 0              # saying the same again is fine
   }
   if $nconst == MAXCONST { ret die(E_LIMIT, "too many constants") }
@@ -1320,28 +1355,43 @@ fn constant_value() {
 # A unit is one piece of source: a file, or the text given to `rewrite`. It compiles completely or
 # changes nothing: what it adds is cut off again at the marks taken when it began, and every
 # function it replaces is noted first. New versions of older functions take effect together, in
-# commit(): a unit may replace parts of the very compiler that is compiling it.
+# commit(): a unit may replace parts of the very compiler that is compiling it. The notes stay when
+# it is in place, so undo() can go back through them, unit by unit. The first note of a unit are its marks.
+# $depth: how many units are noted. $floor_depth: how many of them undo() must leave.
+fixed fn note(f) {                                     # what function f was; -1: a unit begins here
+  if $nundo == MAXFN { if f < 0 { drop_notes($nundo) } else { drop_notes($unit_at) } }
+  if f < 0 { $unit_at = $nundo $depth = $depth + 1 } u = $undo + $nundo * UNDO $nundo = $nundo + 1 u[0] = f if f >= 0 { copy(u + 8, fnp(f), FN) } ret u
+}
+fixed fn drop_notes(latest) {                              # no room for more notes: the older half of the units can no longer be taken back. The one that begins at `latest` stays
+  i = $nundo / 2 n = 0 while i < latest && peek($undo + i * UNDO) >= 0 { i = i + 1 } if i > latest { i = latest }
+  j = 0 while j < i { n = n + (peek($undo + j * UNDO) < 0) j = j + 1 }
+  copy($undo, $undo + i * UNDO, ($nundo - i) * UNDO) $nundo = $nundo - i $unit_at = latest - i $depth = $depth - n
+  $undo_floor = $undo_floor - i if $undo_floor < 0 { $undo_floor = 0 } $floor_depth = $floor_depth - n if $floor_depth < 0 { $floor_depth = 0 }
+}
+fixed fn begin_unit() {
+  $base_here = $here $base_lit = $nlit $base_fn = $nfn $base_struct = $nstruct $base_const = $nconst $base_text = $ntext
+  u = note(-1) u[1] = $here u[2] = $nlit u[3] = $nfn u[4] = $nstruct u[5] = $nconst u[6] = $ntext u[7] = $unit_text
+}
 fixed fn drop_names(n) { while $nfn > n { F = fnp($nfn - 1) if F.nlen { leave($nfn) } $nfn = $nfn - 1 } }
-fixed fn rollback() {
-  why = $failed changed = $changed $failed = 0 $changed = 0
-  while $nundo { $nundo = $nundo - 1 u = $undo + $nundo * UNDO f = peek(u) F = fnp(f) copy(F, u + 8, FN) if changed { poke(slot(f), F.entry) } }
-  drop_names($base_fn)
-  while $nconst > $base_const { leave(-$nconst) $nconst = $nconst - 1 }
-  $here = $base_here $nlit = $base_lit $nstruct = $base_struct $ntext = $base_text if $first { $carries = 0 }
+fixed fn rollback() {                                  # to where the latest unit began
+  why = $failed changed = $changed $failed = 0 $changed = 0 $depth = $depth - 1 $nundo = $nundo - 1 u = $undo + $nundo * UNDO
+  while u[0] >= 0 { f = u[0] F = fnp(f) changed = changed | F.lib copy(F, u + 8, FN) poke(slot(f), F.entry) $nundo = $nundo - 1 u = u - UNDO }
+  drop_names(u[3])
+  while $nconst > u[5] { leave(-$nconst) $nconst = $nconst - 1 }
+  $here = u[1] $nlit = u[2] $nstruct = u[4] $ntext = u[6] if $first { $carries = 0 }
   if changed { setup() builtins() } $failed = why
 }
 fixed fn commit() {
-  i = 0 while i < $nundo { f = peek($undo + i * UNDO) F = fnp(f) $changed = $changed | F.lib poke(slot(f), F.entry) i = i + 1 }
+  i = $unit_at + 1 while i < $nundo { f = peek($undo + i * UNDO) F = fnp(f) $changed = $changed | F.lib poke(slot(f), F.entry) i = i + 1 }
   if $changed { setup() if !$failed { builtins() } }   # the compiler has new parts: fill its tables again. They may refuse
 }
 fixed fn attempt(text, first_hoist) {                  # 0, or an error code and everything is as it was
-  $base_here = $here $base_lit = $nlit $base_fn = $nfn $base_struct = $nstruct $base_const = $nconst $base_text = $ntext
-  $nundo = 0 $changed = 0 $wi = 0 $wf = 0 $deep = 0 $lib = 0 $failed = 0 $aside = ASIDES $params = PARAMS
+  begin_unit() $changed = 0 $wi = 0 $wf = 0 $deep = 0 $lib = 0 $failed = 0 $aside = ASIDES $params = PARAMS
   if first_hoist { hoist(text) }
   if !$failed { unit(text) } if !$failed { commit() }
   if $failed { rollback() ret $failed }
   if $changed { $altered = 1 }                         # for good: even a function set right again has been compiled by the wrong version
-  $nundo = 0 ret 0
+  ret 0
 }
 fixed fn compile(text) { e = attempt(text, $force) if e && !$force { e = attempt(text, 1) } ret e }
 
@@ -1512,7 +1562,7 @@ fn builtins() {                                        # their names belong to t
 fixed fn program() {                                         # compiles the text at $main; 0 or an error code
   setup() $errline = 1 $here = CODE_BASE + $delta + HEADER $nfn = FIRSTFN $nlit = 0 $nstruct = 0 $nconst = 0 $added = $ntext $lib = 0 $failed = 0
   $carries = 0 $uses_args = 0 $indexed = 0 $hashes = 1 builtins() runtime()
-  $first = 1 e = compile($text + $main) $first = 0 $main_fns = $nfn
+  $nundo = 0 $undo_floor = 0 $first = 1 e = compile($text + $main) $first = 0 $nundo = 0 $depth = 0 $main_fns = $nfn
   ret e
 }
 # If the program carries the compiler, its first instructions run whatever $entry names: then a test
@@ -1533,7 +1583,7 @@ fixed fn hand_over(file) {
   give("$core", $core) give("$ncore", $ncore) give("$main", $main) give("$nmain", $nmain) give("$added", $added) give("$main_fns", $main_fns)
   give("$rt_str", runs_at($rt_str)) give("$rt_int", runs_at($rt_int)) give("$rt_flt", runs_at($rt_flt)) give("$rt_alloc", runs_at($rt_alloc))
   give("$rt_keep", runs_at($rt_keep)) give("$rt_pstr", runs_at($rt_pstr)) give("$rt_istr", runs_at($rt_istr)) give("$rt_fstr", runs_at($rt_fstr))
-  give("$rt_core", runs_at($rt_core)) give("$carries", 1) give("$force", $force) give("$image", file)
+  give("$rt_core", runs_at($rt_core)) give("$rt_guard", runs_at($rt_guard)) give("$carries", 1) give("$force", $force) give("$image", file)
   give("$ntext", $ntext) give("$nfn", $nfn) $lib = 0   # the last ones: the others may have added to them
 }
 fixed fn write_elf(fd, start) {                              # 0 or a negative error number
@@ -1606,10 +1656,19 @@ fixed fn wake() {
 fixed fn rewrite_now(s: str) {                         # 0, or an error code and nothing has changed
   $entry = 0 if !wake() { ret E_SYSTEM }
   n = len(s) at = $ntext to = $text + at if n >= TEXT_CAP - 0x20000 - at { ret refuse(E_LIMIT, "the source is too large", 0, 0, 0) }
-  copy(to, addr(s), n) poke8(to + n, 0) if clen(to) != n { ret refuse(E_SYNTAX, "the source contains a zero byte", 0, 0, 0) }
+  $unit_text = at copy(to, addr(s), n) poke8(to + n, 0) if clen(to) != n { ret refuse(E_SYNTAX, "the source contains a zero byte", 0, 0, 0) }
   $ntext = at + n + 1 force = $force $force = 0 e = compile(to) $force = force       # --force is for files; a rewrite is all or nothing
   if e { $entry = 0 if $ntext == at + n + 1 { $ntext = at } ret e }                  # unless rollback() had to put something behind it
   $nmsg = 0 ret 0
+}
+# undo(): takes back the latest rewrite that is still in place, as if it had never been, and says how many there were.
+# 0 if there is none, or if its code is still running: then one of the calls under way returns into it.
+# Values stay, and so do its strings.
+fixed fn undo_unit(sp) {
+  i = $nundo - 1 while i > $undo_floor && peek($undo + i * UNDO) >= 0 { i = i - 1 } if i < $undo_floor { ret 0 }
+  u = $undo + i * UNDO end = peek(TAB_BASE + 8 * ARGS) low = 0 sp = sp - 16       # $rt_core has the lowest frame
+  while sp > low && sp < end { if peek(sp + 8) >= u[1] && peek(sp + 8) < $here { ret 0 } low = sp sp = peek(sp) }
+  u[6] = u[7] lit = $nlit rollback() $nlit = lit $nmsg = 0 ret $depth + 1 - $floor_depth
 }
 fn refused() { complain("orbit: rewrite refused: %.\n", MSG, $nmsg, 0, 0) }
 fn last_message() -> str { ret str(MSG, $nmsg) }
@@ -1621,7 +1680,8 @@ fn code_size() { wake() ret $here - CODE_BASE - HEADER }
 fixed fn add(p, n) { if $into + n > $limit { $limit = 0 } else { copy($into, p, n) $into = $into + n } }
 fixed fn add_text(w: str) { add(addr(w), len(w)) }
 fixed fn whole(lib) {
-  out = $text + $ntext $into = out $limit = $text + TEXT_CAP - 0x10000 v = $undo n = 0 f = FIRSTFN      # $undo is not in use between units
+  out = $text + $ntext $into = out $limit = $text + TEXT_CAP - 0x10000 n = 0 f = FIRSTFN
+  if (MAXFN - $nundo) * UNDO < $nfn * 8 { drop_notes($nundo) } v = $undo + $nundo * UNDO         # behind the notes
   while f < $nfn { F = fnp(f) if F.lib == lib && F.hlen && F.text != F.home { v[n] = f n = n + 1 } f = f + 1 }
   gap = n / 2
   while gap {                                          # in the order of the text
@@ -1719,7 +1779,7 @@ fixed fn isolate(file, out, size) {
   sys(SYS_prctl, 4)                                    # no core dump, but execve forgets that
   if size { lim[0] = 1 lim[1] = 1 sys(SYS_prlimit, 0, 4, lim) lim[0] = size lim[1] = size sys(SYS_prlimit, 0, 1, lim) }
   $rule = SCRATCH rule(LOAD, 4, 0, 0) rule(EQ, 0xc000003e, 1, 0) rule(END, KILL, 0, 0) rule(LOAD, 0, 0, 0)
-  allow(SYS_read) allow(SYS_close) allow(4) allow(SYS_fstat) allow(SYS_lseek) allow(SYS_mmap) allow(SYS_mprotect) allow(SYS_munmap) allow(12) allow(SYS_pread)
+  allow(SYS_read) allow(SYS_close) allow(4) allow(SYS_fstat) allow(SYS_lseek) allow(SYS_mmap) allow(SYS_mprotect) allow(SYS_munmap) allow(12) allow(SYS_sigaction) allow(SYS_sigreturn) allow(SYS_sigaltstack) allow(SYS_pread)
   allow(SYS_nanosleep) allow(SYS_getpid) allow(SYS_exit) allow(96) allow(201) allow(SYS_time) allow(SYS_exit_group) allow(SYS_getrandom)
   if size {
     allow(SYS_execve) allow(SYS_access) allow(SYS_getcwd) allow(SYS_readlink)                                       # to be started, and to find out where it is
@@ -1744,6 +1804,7 @@ fixed fn trial_begin(s: str) {                         # 0 in the child; in the 
   if pid { ret pid }
   $trying = 1 if !isolate(0, 0, 0) { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot isolate a trial: this system has no seccomp filters", 0, 0, 0)) }
   e = rewrite_now(s) if e { report_back(V_REFUSED, e) }
+  $undo_floor = $nundo $floor_depth = $depth           # the candidate itself stays
   $verdict[0] = V_TRYING sys(SYS_mprotect, $verdict, 4096, 1)           # a stray write must not look like a verdict
   ret 0
 }
@@ -1896,7 +1957,11 @@ fixed fn replace_file(text, n, start, since) {
   }
   ret e
 }
+const PATIENCE = 30                                    # seconds. Compiling the largest program takes less
 fixed fn save_child() {                                # works on a copy, so the running program is not touched
+  if $altered && !$testing {                           # a compiler that has been changed may never come to an end
+    clear(BUF, 32) sys(SYS_sigaction, 14, BUF, 0, 8) poke(BUF, 1 << 13) sys(SYS_sigprocmask, 1, BUF, 0, 8) sys(SYS_alarm, PATIENCE)
+  }
   since = now() main = $text + $ntext n = whole(0) $ntext = $ntext + n + 1 own = $text + $ntext m = -1 if n >= 0 { m = whole(1) }
   if m < 0 { report_back(V_REFUSED, refuse(E_LIMIT, "the program is too large", 0, 0, 0)) }
   if $altered && !$image { report_back(V_REFUSED, refuse(E_SYSTEM, "a program that has changed its compiler can only be saved as a built one", 0, 0, 0)) }
@@ -1904,7 +1969,7 @@ fixed fn save_child() {                                # works on a copy, so the
   place_texts(own, m, main, n) $quiet = 1 e = program() start = 0    # what is saved is what `build` would make of the source
   if $image && !e { start = start_code(1) e = $failed }
   if e { copy(OUT, MSG, 1024) report_back(V_REFUSED, refuse(e, "the saved program would not compile: %.", OUT, $nmsg, 0)) }
-  if !$altered || $testing { since = 0 }
+  if !$altered || $testing { since = 0 } else { sys(SYS_alarm, 0) }
   if $image { r = replace_file(0, 0, start, since) } else { r = replace_file($text + $main, n, 0, 0) }
   if r > 1 { report_back(V_REFUSED, r) }
   if r > 0 { refuse(0, "the file has changed since this program started", 0, 0, 0) } else if r { refuse(0, "cannot save: %s", addr(errtext(r)), 0, 0) }
@@ -1924,6 +1989,7 @@ fixed fn save_program() {                              # 0, or an error code
   if found { copy(OWN_ID, $verdict + 16, ID) }         # the new file can be in place even if something failed after that
   if ok { $nmsg = 0 if $testing == 1 { put(1, addr(PASSED), len(PASSED)) } ret 0 }
   if $verdict[0] == V_REFUSED { ret hear() }
+  if ($status & 0x7f) == 14 { ret refuse(E_SLOW, "compiling the program to save it takes more than %d s", PATIENCE, 0, 0) }
   ret refuse(E_SYSTEM, "saving was interrupted", 0, 0, 0)
 }
 

@@ -35,6 +35,8 @@ Each keyword has a one-character form and an ASCII form.
 | 址 | addr(s) | address of a string's bytes; a zero byte follows them |
 | 串 | str_at(p) | the string whose bytes begin at address p, without a copy; the 8 bytes before p hold its length |
 | 恒 | const | a name for a value that is known when the program is compiled |
+| 护 | safe(x, y) | x, or y if working out x crashes: a bad address, a division by zero, a recursion without an end. What x had changed until then stays changed |
+| 崩 | crash() | the signal number of the crash in the last `safe`, 0 if there was none |
 | 参 | arg(i) | word i of the command line, an empty string after the last one; arg(0) is the program |
 
 Values are 64-bit integers, 64-bit floats (`1.5`), strings, or pointers to structs. A
@@ -144,4 +146,5 @@ of the names of tests. `ORBIT=path` tests another compiler binary.
 - inlining, and registers for more than five integers and six floats per function
 - freeing memory, threads, modules, calling C libraries
 - other CPUs and operating systems
-- runtime safety checks: a bad address or divide by zero crashes
+- checks while a program runs: a bad address or a division by zero ends it, unless it happens in `safe()`,
+  and a wrong address that happens to be a good one is not noticed

@@ -1,4 +1,4 @@
-"""Programs that rewrite themselves: tests for A1 to A6 of SELF_REWRITE.md.
+"""Programs that rewrite themselves: tests for A1 to A7 of SELF_REWRITE.md, and for safe() and crash().
    Usage: rewrite.py [word...]   run only the tests whose name contains one of the words.
    ORBIT=path picks another compiler binary. Every program runs twice, live with `run`
    and as a binary from `build`, and must do exactly the same in both."""
@@ -200,7 +200,7 @@ while i < 20000 {
   n = str(i) e = rewrite "fn n" + n + "(x) { ret first(x) * " + n + " + ONE } const N" + n + " = " + n + " fn last(x) { ret n" + n + "(x) + N" + n + " + n" + str(i / 2) + "(1) }"
   if e { bad = bad + 1 } if last(2) != i * 3 + 1 + i + i / 2 * 2 + 1 { bad = bad + 1 } if i % 2500 == 77 { rewrite use(i) } i = i + 1
 }
-e = rewrite "pt n0(1), n19999(1), N19999" pt bad, e""", ''.join(f'b{i}{i / 2:.6f} 12  1\n' for i in range(77, 20000, 2500)) + '1 39999 19999\n0 0')
+e = rewrite "pt n0(1), n19999(1), N19999" pt bad, e undo() undo() a = rewrite "pt n19999(1)" b = rewrite "pt n19998(1)" pt a, b""", ''.join(f'b{i}{i / 2:.6f} 12  1\n' for i in range(77, 20000, 2500)) + '1 39999 19999\n0 0\n39997\n4 0')
 @test
 def A3_refused_rewrites_change_nothing():
     cases = [   # (new source, code, message); f and g are fine in all of them, the mistake comes later
@@ -635,6 +635,145 @@ fn h() { ret rewrite "fn f() { ret 4 }" }
 pt h(), f(), rewrite "fn f() { ret 5 }", f()''')
     sh([ORBIT, 'build', '--force', f'{d}/a.orb', '-o', f'{d}/a'])
     for how in [ORBIT, 'run', '--force', f'{d}/a.orb'], [f'{d}/a']: r = sh(how); same(how[0], (r[0], r[2]), ('0 4 0 5\n', 0))
+# ---------- A7: undo() takes back what rewrite did ----------
+@test
+def A7_undo_step_by_step():
+    both("""
+fn f(x) { ret x + 1 }
+pt "nothing to undo:", undo() size = codesize()
+rewrite "fn f(x) { ret x + 2 } fn h(x) { ret f(x) * 2 } $new: str const C = 5" pt "new:", f(1), "undo:", undo(), "old:", f(1), "again:", undo(), "same size:", codesize() == size
+pt "h is gone:", rewrite "fn k() { ret h(1) }", why()
+pt "a refused one leaves nothing to undo:", rewrite "fn f(x) { ret 7 }", rewrite "fn f(x) { ret 'ab' }", undo(), f(1)
+i = 1 while i < 6 { rewrite "fn f(x) { ret x * " + str(i) + " } fn n" + str(i) + "() { ret f(10) }" i = i + 1 }
+n = undo() while n { pt n, f(10) n = undo() } pt "back at the start:", f(10), codesize() == size
+rewrite "fn f(x) { ret x * 2 }" rewrite "$g = 77 struct P { a, b } fn p() { q = P(3, 4) ret q.b } fn f(x) { ret p() }" pt f(0), $g, undo(), f(4), $g, undo(), f(4)
+s = source() rewrite "fn f(x) { ret 21 }" t = source() pt "source():", s == t, undo(), source() == s, f(1)
+$text = "old" rewrite "fn f(x) { ret 1 } $text = \\"kept\\" $n = 5" pt "values stay:", undo(), $text, "a new name is free again:", rewrite "$n = \\"a string\\"", undo()""",
+"""nothing to undo: 0
+new: 3 undo: 1 old: 2 again: 0 same size: 1
+h is gone: 4 line 1: function 'h' is never defined
+a refused one leaves nothing to undo: 0 1 1 2
+5 40
+4 30
+3 20
+2 10
+1 11
+back at the start: 11 1
+4 77 2 8 77 1 5
+source(): 0 1 1 2
+values stay: 1 kept a new name is free again: 0 1""")
+@test
+def A7_not_while_it_runs():
+    """what still runs cannot be taken back: neither a function nor the top-level code of the new source"""
+    both("""
+fn f(x) { ret x + 1 }
+rewrite "fn f(x) { u = undo() ret 100 + u }" pt f(1), undo(), f(1)
+pt "top level:" rewrite "fn f(x) { ret 9 } pt undo(), f(1)" pt undo(), f(1)
+rewrite "fn f(x) { ret 1 + (rewrite \\"fn f(x) { ret 50 }\\") }" pt f(1), f(1), undo(), f(1), undo(), f(1)
+fn g(n) { if n { ret g(n - 1) } ret undo() } rewrite "fn f(x) { ret g(5) }" pt "deep in a call:", f(1), undo(), undo(), undo(), f(1)""", '100 1 2\ntop level:\n0 9\n1 2\n1 50 2 1 2 1\ndeep in a call: 0 3 2 1 2')
+@test
+def A7_what_is_over_does_not_matter():
+    """calls that have returned leave their addresses on the stack, and later functions with many variables have these among theirs"""
+    both("""
+fn f(n) { if n { ret f(n - 1) + 1 } ret 0 } fn plain() { ret undo() }
+""" + '\n'.join(f'fn wide{k}(x) {{ if x {{ {" ".join(f"v{i} = x" for i in range(k))} ret v{k - 1} }} ret undo() }}' for k in range(1, 60)) + """
+rewrite "fn f(n) { if n { ret 1 + f(n - 1) } ret 0 }" pt f(40), plain() n = 0 k = 0
+""" + '\n'.join(f'rewrite "fn f(n) {{ if n {{ ret 1 + f(n - 1) }} ret 0 }}" n = n + f(40) k = k + wide{k}(0)' for k in range(1, 60)) + """
+pt n, k, undo()""", '40 1\n2360 59 0')
+@test
+def A7_in_a_trial():
+    both("""
+fn f(x) { ret x + 1 }
+pt rewrite "fn f(x) { ret 11 }" try undo() == 0 && f(1) == 11, why(), f(1), undo(), f(1)
+rewrite "fn f(x) { ret 1 }" rewrite "fn f(x) { ret 2 }"
+pt rewrite "fn f(x) { ret 3 }" try undo() == 0 && (rewrite "fn f(x) { ret 4 }") == 0 && (rewrite "fn f(x) { ret 5 }") == 0 && undo() == 2 && f(1) == 4 && undo() == 1 && f(1) == 3 && undo() == 0, why(), f(1), undo(), f(1), undo(), f(1)
+pt rewrite "fn f(x) { ret 6 }" try undo() == 1, why(), f(1), undo(), f(1)""", '0  11 1 2\n0  3 3 2 2 1\n6 the check did not hold 1 1 2')
+@test
+def A7_undo_costs_nothing():
+    """200,000 versions leave no code behind, and 300,000 at once are no problem: then the oldest can no longer be taken back"""
+    both("""
+fn f(x) { ret x + 1 } fn now() { t = alloc(16) sys(228, 1, t) ret peek(t) * 1000000000 + peek(t + 8) }
+size = codesize() t = now() i = 0 bad = 0
+while i < 200000 { rewrite "fn f(x) { ret x * 3 + 5 }" if f(i) != i * 3 + 5 || undo() != 1 || f(i) != i + 1 { bad = bad + 1 } i = i + 1 }
+pt bad, codesize() == size, "less than 20 us each:", (now() - t) / 200000 < 20000
+i = 0 while i < 300000 { rewrite "fn f(x) { ret " + str(i) + " }" i = i + 1 }
+n = undo() bad = 0 k = n while k > 1 { i = i - 1 if f(0) != i - 1 { bad = bad + 1 } k = undo() } pt n > 100000, n < 300000, bad, k, f(0) > 0""", '0 1 less than 20 us each: 1\n1 1 0 1 1')
+@test
+def A7_saves_what_is_left():
+    b = build("""fn f() { ret 1 } fn g() { ret 1 }
+pt f(), g() rewrite "fn f() { ret f0() } fn f0() { ret 2 }" rewrite "fn g() { ret 5 }" pt undo(), save(), why(), f(), g(), undo(), f()""")
+    same('first', sh([b]), ('1 1\n2 0  2 1 1 1\n', '', 0)); same('second', sh([b]), ('2 1\n2 0  2 1 1 2\n', '', 0))
+
+# ---------- safe(VALUE, OTHER) and crash() ----------
+CRASHES = """struct P { a, b: float, s: str }
+fn bad(x) { ret peek(x) } fn div(a, b) { ret a / b } fn ok(x) { ret x + 1 } fn deep(x) { ret deep(x + 1) + 1 }
+"""
+@test
+def safe_gives_the_other_value():
+    both(CRASHES + """
+pt safe(ok(1), 7), crash(), safe(bad(5), 7), crash(), safe(div(1, 0), 8), crash(), safe(ok(2), 9), crash()
+pt "nested:", safe(safe(bad(3), 1) + safe(div(5, 0), 20) + bad(4), 300), crash(), safe(1 + safe(bad(1), 2), 9), crash()
+pt "types:", safe(1.5 / float(ok(1)), 0.0), safe(float(bad(8)), 2.25), safe("a" + str(ok(1)), "b"), safe(str_at(5) + "x", "none")
+fn make(x) -> P { ret P(bad(x), 1.0, "s") } p = safe(make(3), P(4, 5.5, "t")) pt p.a, p.b, p.s
+pt "stack:", safe(deep(0), -1), crash(), safe(deep(0), -2), safe(ok(5), 0)
+$g = 0 fn half() { $g = $g + 1 $g = $g + bad(2) ret 1 } pt "what it changed stays:", safe(half(), 0), $g
+pt "conditions:", safe(bad(1), 1) && 1, !safe(bad(1), 1), safe(bad(1), 3) == 3, safe(bad(1), 0) || 5 > 3
+if safe(bad(1), 0) { pt "wrong" } else { pt "right" } while safe(bad(1), 0) { pt "wrong" }
+fn other() { pt "only then" ret 5 } pt safe(ok(1), other()), safe(bad(1), other())
+""", """2 0 7 11 8 8 3 0
+nested: 300 11 3 11
+types: 0.750000 2.250000 a2 none
+4 5.500000 t
+stack: -1 11 -2 6
+what it changed stays: 0 1
+conditions: 1 0 1 1
+right
+2 only then
+5""")
+@test
+def safe_keeps_the_registers():
+    """variables in registers, values that wait on the stack, and those of the caller are as before, whatever the crashed code had in there"""
+    both(CRASHES + """
+fn mix(a, b, c, d, e, f, g) -> float { x = 1.5 y = 2.5 z = a * 100 r = z + safe(bad(a), b) * 10 + c ret float(r) + x + y + float(d + e + f + g + z) }
+fn clobber(n) { a = n b = n c = n d = n e = n x = 9.5 y = 8.5 z = 7.5 u = 6.5 v = 5.5 w = 4.5 if n > 3 { ret peek(n) } ret clobber(n + 1) + a + b + c + d + e + int(x + y + z + u + v + w) }
+fn keeps(n) { a = 1 b = 2 c = 3 d = 4 e = 5 f = 6 x = 0.5 y = 1.5 z = 2.5 u = 3.5 v = 4.5 w = 5.5 q = 6.5 i = 0 r = 0 while i < n { r = r + safe(clobber(0), 1) i = i + 1 } pt a, b, c, d, e, f, x, y, z, u, v, w, q, i, r }
+pt mix(1, 2, 3, 4, 5, 6, 7) keeps(3)
+fn uses_less(n) { a = n ret safe(clobber(0), 5) + a } fn caller() { a = 1 b = 2 c = 3 d = 4 e = 5 x = 0.5 y = 1.5 r = uses_less(10) pt a, b, c, d, e, x, y, r } caller()
+fn times(n) { wrong = 0 i = 0 while i < n { if safe(bad(i & 255), i) != i { wrong = wrong + 1 } i = i + 1 } ret wrong } pt times(200000)
+""", """249.000000
+1 2 3 4 5 6 0.500000 1.500000 2.500000 3.500000 4.500000 5.500000 6.500000 3 3
+1 2 3 4 5 0.500000 1.500000 15
+0""")
+@test
+def safe_and_rewrites():
+    both(CRASHES + """
+pt "in a trial:", rewrite "fn ok(x) { ret peek(x) }" try safe(ok(1), 44) == 44 && crash() == 11, why(), safe(ok(1), 45)
+pt "a trial that crashes:", safe(rewrite "fn ok(x) { ret 5 }" try bad(1) == 1, 99), why(), crash()
+rewrite "fn ok(x) { ret safe(div(x, 0), 6) }" pt "in a rewrite:", ok(1), crash(), undo(), safe(ok(1), 46), undo()
+pt "new top-level code crashes:", safe(rewrite "fn ok(x) { ret x + 2 } peek(9)", 77), crash(), ok(1), undo(), ok(1)
+fn halfway(n) { while n { rewrite "fn ok(x) { ret " + str(n * 100) + " }" n = n - 1 } ret peek(0) }
+rewrite "fn ok(x) { ret 7 }" rewrite "fn ok(x) { ret 8 }" d = undo() rewrite "fn ok(x) { ret 8 }"
+pt "it crashed halfway:", safe(halfway(5), -crash()), ok(0) n = undo() while n > d { n = undo() } pt "back:", n, ok(0), undo(), ok(0)
+""", """in a trial: 0  45
+a trial that crashes: 7 the candidate crashed: bad memory address (signal 11) 0
+in a rewrite: 6 8 2 46 1
+new top-level code crashes: 77 11 3 1 2
+it crashed halfway: -11 100
+back: 2 7 1 1""")
+    b = build('fn bad(x) { ret peek(x) } fn f(x) { ret 1 }\npt f(1) if f(1) == 1 { pt rewrite "fn f(x) { ret safe(bad(x), 40) + 2 }", f(1), save(), why() }')
+    same('first', sh([b]), ('1\n0 42 0 \n', '', 0)); same('saved', sh([b]), ('42\n', '', 0))
+@test
+def safe_leaves_other_signals_alone():
+    """a crash outside of it ends the program as always, and so does a signal that somebody sends while it is at work"""
+    for code, want in ((f'pt safe(sys(62, sys(39), 11), 9) pt "never"', -11), ('bad(2) pt "never"', -11), ('pt div(5, 0)', -8), ('pt deep(0)', -11), ('sys(62, sys(39), 15) sys(35, "\\x05\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0")', -15)):
+        src = CRASHES + 'pt safe(bad(1), 5)\n' + code; b = build(src)
+        for how, cmd in (('built', [b]), ('live', [ORBIT, 'run', b + '.orb'])): r = sh(cmd); same(f'{how}: {code}', (r[0][:2], r[1], r[2]), ('5\n', '', want))
+@test
+def safe_used_wrongly():
+    for src, want in (('pt safe("a", 1)', 'this needs a string; convert with str(x)'), ('pt safe(1, 2.5)', 'this needs an integer, not a float; convert with int(x)'), ('pt safe(1)', 'safe takes 2 argument(s)'),
+                      ('pt safe(1, 2, 3)', "expected ')'"), ('pt safe()', 'expected a value'), ('fn safe(x) { ret x } pt safe(4)', "'safe' is built in"), ('const X = safe(1, 2) pt X', "'X' needs a value that is known when it is compiled")):
+        d = folder(); open(f'{d}/x.orb', 'w').write(src); same(src, sh([ORBIT, 'run', f'{d}/x.orb']), ('', f'orbit: line 1: {want}\n', 1))
+
 # ---------- A6: saving ----------
 @test
 def A4_disturbed_at_every_system_call():

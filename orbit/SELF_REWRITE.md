@@ -5,7 +5,8 @@ save the result to its own file. It can also change the compiler that it carries
 example add an operator, and go on in the new language. This works with `orbit run` and
 in binaries from `orbit build`, on machines without Orbit.
 
-Examples: `examples/improve.orb`, `examples/generations.orb`, `examples/extend.orb`.
+Examples: `examples/improve.orb`, `examples/generations.orb`, `examples/extend.orb`, and
+`better.orb`, which improves programs, see [README.md](README.md).
 Tests: `tests/rewrite.py` and `tests/selfhost.py`, both part of `make test`.
 
 ## Using it
@@ -24,12 +25,25 @@ Tests: `tests/rewrite.py` and `tests/selfhost.py`, both part of `make test`.
 | 改 S 试 C 限 T | rewrite S try C within T | the same, but only if C is true in a copy of the program, within T milliseconds (1000 if left out) |
 | 源("f") | source("f") | the current text of a function or struct; `源()` gives the whole program |
 | 误() | why() | what was wrong with the last rewrite or save, or an empty string |
+| 撤() | undo() | take back the last rewrite that is still in place, as if it had never been. The value is how many there were; 0 means that nothing was done, because there is none or because its code is still running |
 | 保() | save() | write the current version to the program's own file. The value is 0 or an error code |
 | 码() | codesize() | bytes of machine code in memory |
 | 固 函 | fixed fn | a function that no rewrite can replace, such as a check |
 | 核 | core | before a definition, or in `source("core f")`: a part of the compiler, see below |
 
 As a statement of its own, a refused `改` prints the reason to stderr and the program goes on.
+
+**Thousands of versions.** A trial with `try` copies the process, which takes about half a
+millisecond. This takes about a microsecond:
+
+    e = rewrite "fn price(n) { ret n * 5 / 2 }"
+    if !e { if !safe(check(), 0) { undo() } }
+
+`safe(x, y)` is x, or y if working out x crashes. `undo()` needs no compiler and gives back the
+memory of what it takes back. But the new code runs in the program itself: what it writes before
+a crash stays written, it can make any system call, and nothing stops a loop without an end. So
+this is for code that only computes, or for a process that can be lost. `better.orb` works like
+this, in processes that have locked themselves in.
 
 | Code | Meaning | Code | Meaning |
 |---|---|---|---|
@@ -67,8 +81,8 @@ compiler made of Orbit functions, and the program can read and replace these lik
   tables are refused, all of it goes back.
 - **Let the check compile something**, like `works()` above. What it rewrites is gone with
   the copy. A change of the compiler without `try` is allowed, as for any function.
-- **What protects the program is fixed.** 73 of the 273 functions cannot be replaced:
-  those that undo a refused rewrite, run and judge a trial, test a new file, and save. A
+- **What protects the program is fixed.** 77 of the 279 functions cannot be replaced:
+  those that take back a rewrite, run and judge a trial, test a new file, and save. A
   test makes sure that they use only each other and the compiler's normal entry points.
 - **`save()` keeps the change if the new file can go on.** The changed compiler goes into
   the binary, with its source, and the program is compiled with it. So the saved source may
@@ -80,7 +94,7 @@ compiler made of Orbit functions, and the program can read and replace these lik
 `make self` builds `orbit.orb` with the compiler in C, then with the result, then with the
 result of that, and compares the last two. GCC checks itself in the same way: a difference
 "normally indicates that the stage2 compiler has compiled GCC incorrectly" [7]. Here even
-the first is the same, 254,656 bytes, because both compilers make the same code. The
+the first is the same, 266,728 bytes, because both compilers make the same code. The
 second one then has to pass all other tests in this folder, the random ones included.
 
 `orbit.c` stays, for two reasons. The compiler can always be built from source, without a
@@ -99,7 +113,9 @@ code with their variables intact, and the next call reaches the new code.
 
 **A rewrite compiles completely or changes nothing.** New code, constants and names go
 behind the existing ones. Everything that gets replaced is noted first. At the first
-error the additions are cut off and the notes put back. Nothing runs in the meantime, so
+error the additions are cut off and the notes put back. `undo()` does the same later on. The
+notes of about 500,000 changes are kept; when there are more, the older half is dropped and can
+no longer be taken back. Nothing runs in the meantime, so
 no half-installed version can be seen.
 
 **A trial runs in a copy of the process.** The copy installs the candidate and evaluates
@@ -117,7 +133,7 @@ above, `build` writes them all into the binary as they are. Other programs stay 
 
 **The compiler is also a library.** `orbit.orb` is a program and, at the same time, the
 text from which it takes what other programs need. One that joins strings gets the function
-`cat`, and one that rewrites and saves itself gets 266 of the 273 functions and the whole
+`cat`, and one that rewrites and saves itself gets nearly all functions and the whole
 text. They have a name space of their own, so a program can use any name for its own.
 
 **A save is one step.** The new text is the original file, comments included, with every
@@ -137,7 +153,8 @@ this saves must be the same file again, byte for byte, so the one after it can d
 A filter like that of a trial surrounds all this: the calls that would change files do
 nothing and report success, and what is written arrives in memory. A crash, a wrong value,
 another file, or no answer within 2 seconds plus 10 times what the save has taken so far
-means code 7. A save without a change of the compiler skips the test.
+means code 7. A changed compiler can also be one that never ends: after 30 seconds of compiling,
+`save()` gives up with code 8. A save without a change of the compiler skips all this.
 
 ## Measured
 
@@ -146,6 +163,7 @@ means code 7. A save without a change of the compiler skips the test.
 | | orbit.c | orbit.orb |
 |---|---|---|
 | rewrite a one-line function | 0.4 to 0.6 µs | 0.7 to 1.2 µs |
+| the same, call it in `safe()`, and take it back with `undo()` | 0.7 to 1.2 µs | 1.0 to 1.4 µs |
 | read version N, make N+1 from its text, install it | 1.1 to 1.6 µs | 1.6 to 2.5 µs |
 | rewrite the compiler's table of operators | | 28 to 37 µs |
 | a trial with 0 MB / 100 MB / 1 GB of data in use | 0.4 / 2 / 17 ms | 0.5 / 2.5 / 16 ms |
@@ -176,7 +194,7 @@ file. `tests/selfhost.py` repeats this with 400 programs.
 | a memory image, like Lisp and Smalltalk | an image also keeps values: "all variables, classes, and definitions you have added" [4]. That includes open files that no longer exist and data a bug has damaged, and it cannot be read or reviewed. Orbit saves source text, so the next start is a normal start |
 | changing the fields of existing structs | GNU Smalltalk does it and warns that old objects "might happen to be initialized incorrectly" [4]. Use a new name |
 | a compiler library such as libtcc | libtcc also compiles "a C string containing the program" into memory [5], but it needs libc and does not undo a failed compile |
-| trying in the same process and catching the crash | a wrong candidate may have overwritten data before it crashes, and that cannot be undone |
+| trying only in the same process and catching the crash | a wrong candidate may have overwritten data before it crashes, and that cannot be undone. `safe()` and `undo()` are for those who can live with that |
 | trying in a separate, freshly started program | the check could not use the program's data. For a changed compiler, `save()` does it in addition |
 | adopting first and going back after a failure | systemd [6] does this for kernels, which cannot be tried any other way. A program may have given wrong answers by then. The second half of the idea is kept: Erlang makes a new release permanent only once it runs [3], and here `rewrite` and `save` are separate |
 | hooks for new keywords and operators | Perl calls an extension "whenever a possible keyword is seen" [11]. That opens only the places its authors thought of, and the extension is written in C. Here every part of the compiler is open except what protects the program |
@@ -208,8 +226,8 @@ This is what a program can still do to itself:
   file is still good, so starting again helps.
 - **Go around everything.** `poke` can write over the code, the tables and what protects
   them, and `sys` can delete the file.
-- **Use up its memory.** Old code and texts stay until the next start, see below. After
-  that every rewrite is refused with code 5. Saving and starting again helps.
+- **Use up its memory.** Old code and texts stay until the next start or until `undo()`, see
+  below. When it is full, every rewrite is refused with code 5. Saving and starting again helps.
 
 For most of these the remedy is outside the program: keep a copy of the last file that did
 its work well.
@@ -228,6 +246,8 @@ its work well.
   cannot be saved: the test start compares files.
 - Expressions and blocks can be nested about 15,000 deep, less if the stack is limited to
   less than 8 MB.
+- `undo()` takes back definitions, not values: what the new code has written stays, and so do
+  the values of global variables. After `save()` it still works, for the running program only.
 - Old code (512 MB), constants (206 MB) and source text (560 MB) are not freed until the
   program starts again.
 - Memory that a program shares with others through `mmap` is not protected during a trial.

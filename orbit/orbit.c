@@ -101,7 +101,7 @@ enum { GLOBAL = 2 };                                          /* `defined` of a 
 typedef struct { const char *name, *text; int nlen, tlen, n, done; struct { const char *s; int n, ty; } f[MAXARG]; } Struct;
 static Struct *const structs = (Struct*)STR_BASE; static int nstruct;
 static Fn *const fns = (Fn*)FNS_BASE; static int nfn;         /* slots 0 and 1 hold the heap cells, 2 where print goes, 3 the command line */
-enum { SINK = 2, ARGS = 3, FIRSTFN = 4 };
+enum { SINK = 2, ARGS = 3, GUARD = 4, CRASH = 5, ARMED = 6, FIRSTFN = 7 };
 typedef struct { const char *name, *text; int nlen, tlen, ty, line; int64_t v; } Const;   /* text: "NAME = value" */
 static Const *const consts = (Const*)CONST_BASE; static int nconst;
 static int *const hmap = (int*)HASH_BASE;                     /* open addressing: slot+1 of a function, or -1-k for constant k */
@@ -155,7 +155,7 @@ static const struct { const char *sym, *word; int tok; } kw[] = {
     /* built-in functions: the symbol is another spelling of the name */
     {"长","len",T_ID}, {"段","cut",T_ID}, {"寻","find",T_ID}, {"址","addr",T_ID},
     {"源","source",T_ID}, {"误","why",T_ID}, {"保","save",T_ID}, {"码","codesize",T_ID},
-    {"参","arg",T_ID}, {"串","str_at",T_ID},
+    {"参","arg",T_ID}, {"串","str_at",T_ID}, {"撤","undo",T_ID}, {"护","safe",T_ID}, {"崩","crash",T_ID},
 };
 enum { NKW = sizeof kw/sizeof *kw };
 static uint8_t kwfind[256];                                   /* hash of a keyword -> its index+1 */
@@ -349,8 +349,9 @@ static void movimm(int64_t v) {
 }
 
 /* ---------- runtime routines, emitted as machine code ---------- */
-static size_t rt_int, rt_str, rt_flt, rt_alloc, rt_ccall, rt_keep, rt_pstr, rt_istr, rt_fstr;
+static size_t rt_int, rt_str, rt_flt, rt_alloc, rt_ccall, rt_keep, rt_pstr, rt_istr, rt_fstr, rt_guard;
 static void sink(size_t to) { E("\x48\xc7\x04\x25"); e32(TAB_BASE+8*SINK); e32(CODE_BASE+to); }   /* mov qword [slot],imm32 */
+static void unguard(void) { E("\x48\xc7\x04\x25"); e32(TAB_BASE+8*GUARD); e32(0); }   /* mov qword [guard],0 */
 static void runtime(void) {
     /* rt_str: rsi=ptr, rdx=len -> write(1, ...) */
     rt_str = len;
@@ -420,15 +421,52 @@ static void runtime(void) {
     rt_istr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_int); sink(rt_str); eb(0xc3);
     rt_fstr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_flt); sink(rt_str); eb(0xc3);
     tab[SINK] = CODE_BASE+rt_str;
+    /* rt_guard: rax=where to go on if what follows crashes. Leaves a frame on the stack for safe():
+       the frame before it, rax, rbp, r15-r12, rbx, xmm8-xmm13. The first time it also gets a stack for
+       signals and sets a handler for the four that a crash sends. The handler goes back to the latest
+       frame; without one, and if somebody else sent the signal, the program ends as it always would.
+       The bytes know the slots GUARD, CRASH and ARMED by their addresses. */
+    rt_guard = len;
+    E(
+      "\x59\x48\x83\xec\x30\xf2\x44\x0f\x11\x04\x24\xf2\x44\x0f\x11\x4c"
+      "\x24\x08\xf2\x44\x0f\x11\x54\x24\x10\xf2\x44\x0f\x11\x5c\x24\x18"
+      "\xf2\x44\x0f\x11\x64\x24\x20\xf2\x44\x0f\x11\x6c\x24\x28\x53\x41"
+      "\x54\x41\x55\x41\x56\x41\x57\x55\x50\xff\x34\x25\x20\x00\x00\x40"
+      "\x48\x89\x24\x25\x20\x00\x00\x40\x48\xc7\x04\x25\x28\x00\x00\x40"
+      "\x00\x00\x00\x00\x51\x48\x83\x3c\x25\x30\x00\x00\x40\x00\x74\x01"
+      "\xc3\x48\xc7\x04\x25\x30\x00\x00\x40\x01\x00\x00\x00\xb8\x00\x00"
+      "\x01\x00");
+    patch(jmp32("\xe8",1), rt_alloc);
+    E(
+      "\x68\x00\x00\x01\x00\x6a\x00\x50\x48\x89\xe7\x31\xf6\xb8\x83\x00"
+      "\x00\x00\x0f\x05\x6a\x00\x48\x8d\x05\xaa\x00\x00\x00\x50\x68\x04"
+      "\x00\x00\x4c\x48\x8d\x05\x28\x00\x00\x00\x50\x41\xb8\x04\x07\x08"
+      "\x0b\x41\x0f\xb6\xf8\x48\x89\xe6\x31\xd2\x41\xba\x08\x00\x00\x00"
+      "\xb8\x0d\x00\x00\x00\x0f\x05\x41\xc1\xe8\x08\x75\xe4\x48\x83\xc4"
+      "\x38\xc3\x48\x8b\x04\x25\x20\x00\x00\x40\x48\x85\xc0\x74\x31\x83"
+      "\x7e\x08\x00\x7e\x2b\x48\x89\x82\xa0\x00\x00\x00\x48\x8d\x05\x5b"
+      "\x00\x00\x00\x48\x89\x82\xa8\x00\x00\x00\x48\xc7\x82\xb0\x00\x00"
+      "\x00\x02\x02\x00\x00\x89\xff\x48\x89\x3c\x25\x28\x00\x00\x40\xc3"
+      "\x57\x56\x31\xd2\x52\x52\x52\x52\x48\x89\xe6\x41\xba\x08\x00\x00"
+      "\x00\xb8\x0d\x00\x00\x00\x0f\x05\x48\x83\xc4\x20\x5e\x5f\x83\x7e"
+      "\x08\x00\x7f\x12\x89\xfe\xb8\x27\x00\x00\x00\x0f\x05\x89\xc7\xb8"
+      "\x3e\x00\x00\x00\x0f\x05\xc3\xb8\x0f\x00\x00\x00\x0f\x05\x8f\x04"
+      "\x25\x20\x00\x00\x40\x58\x5d\x41\x5f\x41\x5e\x41\x5d\x41\x5c\x5b"
+      "\xf2\x44\x0f\x10\x04\x24\xf2\x44\x0f\x10\x4c\x24\x08\xf2\x44\x0f"
+      "\x10\x54\x24\x10\xf2\x44\x0f\x10\x5c\x24\x18\xf2\x44\x0f\x10\x64"
+      "\x24\x20\xf2\x44\x0f\x10\x6c\x24\x28\x48\x83\xc4\x30\xff\xe0");
     /* rt_ccall: call the C function in rcx(rdi, rsi, rdx) on the compiler's own stack. C may change
-       xmm8-xmm13, which Orbit code relies on. The two pushes are for orbit.orb, which has the same routine. */
+       xmm8-xmm13, which Orbit code relies on. The two pushes are for orbit.orb, which has the same routine.
+       A crash in there is not one that safe() can deal with. */
     rt_ccall = len;
     E("\x55\x48\x89\xe5\x48\x83\xec\x30"                     /* push rbp; mov rbp,rsp; sub rsp,48 */
       "\xf2\x44\x0f\x11\x45\xd0\xf2\x44\x0f\x11\x4d\xd8\xf2\x44\x0f\x11\x55\xe0"
-      "\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8\xbc"); e32(STACK_TOP);   /* mov esp,imm32 */
+      "\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8"
+      "\xff\x34\x25"); e32(TAB_BASE+8*GUARD); unguard(); eb(0xbc); e32(STACK_TOP);     /* push qword [guard]; mov esp,imm32 */
     E("\xff\x75\x18\xff\x75\x10\xff\xd1"                     /* push [rbp+24]; push [rbp+16]; call rcx */
       "\xf2\x44\x0f\x10\x45\xd0\xf2\x44\x0f\x10\x4d\xd8\xf2\x44\x0f\x10\x55\xe0"
-      "\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8\xc9\xc3");
+      "\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8"
+      "\x48\x8b\x4d\xc8\x48\x89\x0c\x25"); e32(TAB_BASE+8*GUARD); E("\xc9\xc3");      /* mov rcx,[rbp-56]; mov [guard],rcx; leave; ret */
 }
 
 /* ---------- symbols ---------- */
@@ -1026,15 +1064,38 @@ static void warn_code(const char *what, int ln) {              /* print to stder
 /* ---------- units ---------- */
 /* A unit is one piece of source: a file, or the text given to `rewrite`. It compiles
    completely or changes nothing: what it adds is cut off again at the marks taken when it
-   began, and every function it replaces is noted here first. */
-typedef struct { int f; uint64_t at; Fn old; } Undo;
-static Undo *const undo = (Undo*)UNDO_BASE; static int nundo;
-static struct { size_t len, nlit; int nfn, nstruct, nconst; } base;
+   began, and every function it replaces is noted here first. The notes stay when it is in
+   place, so undo() can go back through them, unit by unit. */
+typedef struct { size_t len, nlit, ntext; int nfn, nstruct, nconst; } Marks;
+typedef struct { int f; uint64_t at; union { Fn old; Marks marks; }; } Undo;   /* f<0: a unit began here */
+static Undo *const undo = (Undo*)UNDO_BASE; static int nundo, unit_at, undo_floor; static size_t unit_text;
+static Marks base;
+static int depth, floor_depth;                               /* how many units are noted, and how many of them undo() must leave */
 _Static_assert(MAXFN*sizeof(Undo) <= TEXT_BASE-UNDO_BASE, "tables overlap");
+/* No room for more notes: the older half of the units can no longer be taken back. The one that begins at `latest` stays. */
+static void drop_notes(int latest) {
+    int i = nundo/2, n = 0; while (i<latest && undo[i].f>=0) i++;
+    if (i>latest) i = latest;
+    for (int j=0;j<i;j++) n += undo[j].f<0;
+    for (int j=i;j<nundo;j++) undo[j-i] = undo[j];
+    nundo -= i; unit_at = latest-i; depth -= n; undo_floor = undo_floor>i ? undo_floor-i : 0; floor_depth = floor_depth>n ? floor_depth-n : 0;
+}
+static void begin_unit(void) {
+    if (nundo==MAXFN) drop_notes(nundo);
+    depth++;
+    base = (Marks){len,nlit,unit_text,nfn,nstruct,nconst}; unit_at = nundo; undo[nundo].f = -1; undo[nundo++].marks = base;
+}
+static void note(int f) {
+    if (nundo==MAXFN) {
+        if (!unit_at) die("too many functions");
+        drop_notes(unit_at);
+    }
+    undo[nundo].f = f; undo[nundo].at = tab[f]; undo[nundo++].old = fns[f];
+}
 static void drop_names(int n) { while (nfn > n) leave(nfn--); }
-static void rollback(void) {
-    while (nundo) { Undo *u = &undo[--nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
-    drop_names(base.nfn);
+static void rollback(void) {                                  /* to where the latest unit began */
+    while (undo[--nundo].f>=0) { Undo *u = &undo[nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
+    base = undo[nundo].marks; depth--; drop_names(base.nfn);
     while (nconst > base.nconst) leave(-nconst--);
     rewind_to(base.len); nlit = base.nlit; nstruct = base.nstruct;
 }
@@ -1115,10 +1176,7 @@ static void function(void) {
     if (F->arity>=0 && F->arity!=p.count) die("'%.*s' has a different argument count elsewhere", nl, name);
     if (F->arity>=0 && !same_types(F,&p))
         die(F->defined ? "'%.*s' was defined with other types" : "'%.*s' uses types, so define it before calling it", nl, name);
-    if (f<base.nfn) {                                         /* older than this unit: be ready to put it back */
-        if (nundo==MAXFN) die("too many functions");
-        undo[nundo++] = (Undo){f,tab[f],*F};
-    }
+    if (f<base.nfn) note(f);                                  /* older than this unit: be ready to put it back */
     F->arity = p.count; F->rty = p.rty; memcpy(F->pty,p.ty,sizeof p.ty);
     Scope s, *outer = sc; open_scope(&s,p.rty,-1);            /* block() makes the nesting 0 */
     size_t entry = len, fr = prologue(); int n = p.count;
@@ -1314,8 +1372,8 @@ static void hoist(const char *text) {
 /* 0 and the start of the top-level code; or an error code, with everything as it was before */
 static int attempt(const char *text, int first_hoist, size_t *entry) {
     void *here[5]; recover = here;
-    base.len = len; base.nlit = nlit; base.nfn = nfn; base.nstruct = nstruct; base.nconst = nconst; nundo = 0; waiting[0] = waiting[1] = 0;
-    if (!__builtin_setjmp(here)) { if (first_hoist) hoist(text); *entry = unit(text); recover = NULL; nundo = 0; msg[0] = 0; return 0; }
+    begin_unit(); waiting[0] = waiting[1] = 0;
+    if (!__builtin_setjmp(here)) { if (first_hoist) hoist(text); *entry = unit(text); recover = NULL; msg[0] = 0; return 0; }
     recover = NULL; lib = 0; sc = NULL; quiet = 0; rollback(); return errcode;
 }
 static int compile(const char *text, size_t *entry) {
@@ -1437,13 +1495,24 @@ static int wake(void) {
 }
 static Answer rewrite_now(const char *s) {
     if (!wake()) return (Answer){E_SYSTEM,0};
-    size_t n = s ? *(int64_t*)(s-8) : 0, text0 = ntext, entry; int force0 = force;
+    size_t n = s ? *(int64_t*)(s-8) : 0, entry; int force0 = force; unit_text = ntext;
     if (n >= TEXT_CAP-ntext-16) return refuse(E_LIMIT,"the source is too large");
     for (size_t i=0;i<n;i++) if (!s[i]) return refuse(E_SYNTAX,"the source contains a zero byte");
     char *t = (char*)TEXT_BASE+ntext; memcpy(t,s,n); t[n] = 0; ntext += n+1;
     force = 0; int e = compile(t,&entry); force = force0;     /* --force is for files; a rewrite is all or nothing */
-    if (e) { ntext = text0; return (Answer){e,0}; }
+    if (e) { ntext = unit_text; return (Answer){e,0}; }
     msg[0] = 0; return (Answer){0, entry ? CODE_BASE+entry : 0};
+}
+/* undo(): takes back the latest rewrite that is still in place, as if it had never been, and says how many there were.
+   0 if there is none, or if its code is still running: then one of the calls under way returns into it.
+   Values stay, and so do its strings. */
+static long undo_unit(const uint64_t *sp) {
+    const uint64_t *end = *(const uint64_t**)(TAB_BASE+8*ARGS); int i = nundo;
+    while (i>undo_floor && undo[i-1].f>=0) i--;
+    if (i<=undo_floor) return 0;
+    for (const uint64_t *bp=sp-2,*low=0; bp>low && bp<end; low=bp,bp=(const uint64_t*)*bp)      /* rt_ccall has the lowest frame */
+        if (bp[1]-CODE_BASE >= undo[i-1].marks.len && bp[1]-CODE_BASE < len) return 0;
+    size_t lit = nlit; rollback(); nlit = lit; ntext = base.ntext; msg[0] = 0; return depth+1-floor_depth;
 }
 
 /* Try before adopting. A child process, a copy of the whole program, installs the
@@ -1487,7 +1556,7 @@ static int isolate(void) {
     enum { LOAD = 0x20, EQ = 0x15, GT = 0x25, ANY = 0x45, END = 0x06 }; const uint32_t OK = 0x7fff0000, KILL = 0x80000000;
     #define F(o,v,y,n) (f[c].op = (o), f[c].k = (v), f[c].yes = (y), f[c++].no = (n))
     F(LOAD,4,0,0); F(EQ,0xc000003e,1,0); F(END,KILL,0,0); F(LOAD,0,0,0);
-    static const uint16_t fine[] = {SYS_read,SYS_close,4,SYS_fstat,8,SYS_mmap,SYS_mprotect,SYS_munmap,12,17,SYS_nanosleep,SYS_getpid,SYS_exit,96,201,SYS_time,SYS_exit_group,318};
+    static const uint16_t fine[] = {SYS_read,SYS_close,4,SYS_fstat,8,SYS_mmap,SYS_mprotect,SYS_munmap,12,13,15,17,131,SYS_nanosleep,SYS_getpid,SYS_exit,96,201,SYS_time,SYS_exit_group,318};
     for (size_t i=0;i<sizeof fine/sizeof *fine;i++) { F(EQ,fine[i],0,1); F(END,OK,0,0); }
     F(EQ,SYS_write,0,4); F(LOAD,16,0,0); F(GT,2,1,0); F(END,OK,0,0); F(END,KILL,0,0);          /* printing, into /dev/null */
     F(EQ,SYS_open,0,4);  F(LOAD,24,0,0); F(ANY,0x400643,1,0); F(END,OK,0,0); F(END,KILL,0,0);  /* open for reading */
@@ -1507,6 +1576,7 @@ static Answer trial_begin(const char *s) {                    /* 0 in the child;
     if (pid) return (Answer){pid,0};
     trying = 1; if (!isolate()) { refuse(0,"cannot isolate a trial: this system has no seccomp filters"); report_back(V_REFUSED,E_SYSTEM); }
     Answer a = rewrite_now(s); if (a.code) report_back(V_REFUSED,a.code);
+    undo_floor = nundo; floor_depth = depth;                  /* the candidate itself stays */
     verdict->state = V_TRYING; S3(SYS_mprotect,verdict,4096,1);   /* a stray write must not look like a verdict */
     return a;
 }
@@ -1541,7 +1611,8 @@ static const char *keep(const char *p, long n) {
 static char *program_text(size_t *size) {
     char *out = (char*)TEXT_BASE+ntext, *d = out, *end = (char*)TEXT_BASE+TEXT_CAP-4096; const char *from = main_text;
     #define ADD(p,n) do { size_t n_ = (n); if (n_ > (size_t)(end-d)) return NULL; memcpy(d,(p),n_); d += n_; } while (0)
-    int *v = (int*)UNDO_BASE, n = 0;                          /* not in use between units */
+    if ((MAXFN-nundo)*sizeof(Undo) < nfn*sizeof(int)) drop_notes(nundo);
+    int *v = (int*)(undo+nundo), n = 0;                       /* behind the notes */
     for (int f=FIRSTFN;f<nfn;f++) if (fns[f].hlen && fns[f].text!=(char*)TEXT_BASE+fns[f].home) v[n++] = f;
     for (int gap=n/2;gap;gap/=2) for (int i=gap;i<n;i++) {    /* in the order of the text */
         int f = v[i], j = i; for (;j>=gap && fns[v[j-gap]].home>fns[f].home;j-=gap) v[j] = v[j-gap];
@@ -1581,7 +1652,7 @@ static long codesize(void) { wake(); return len-HEADER; }
 static void builtins(void);
 static int program(const char *text, size_t *at) {
     line = errline = prevline = places = 1; keywords(); len = HEADER; nfn = FIRSTFN; builtins(); runtime(); awake = 1;
-    main_text = text; first = 1; int e = compile(text,at); first = 0; if (e) return e;
+    main_text = text; first = 1; int e = compile(text,at); first = nundo = depth = 0; if (e) return e;
     main_fns = nfn; main_structs = nstruct; main_consts = nconst; return 0;
 }
 static size_t start_code(size_t at, int file) {               /* _start: keep the command line, call boot(rsp) and the top-level code; exit(0) */
@@ -1660,7 +1731,7 @@ static int rewrite(void) {
     next(); if (expr()!=STR) die("rewrite needs a string of Orbit source");
     if (tk.t!=K_TRY) { E("\x48\x89\xc7"); hook(rewrite_now); enter_unit(); forget(); return INT; }
     next(); eb(0x50); size_t limit = jmp32("\xe9",1), check = len;       /* push rax; the check is written first but runs last */
-    enter_unit(); forget(); int_expr(); E("\x48\x89\xc7"); hook(trial_verdict);
+    unguard(); enter_unit(); forget(); int_expr(); E("\x48\x89\xc7"); hook(trial_verdict);
     label(limit); if (tk.t==K_WITHIN) { next(); int_expr(); } else movimm(1000);
     E("\x50\x48\x8b\x7c\x24\x08"); hook(trial_begin);                   /* push rax; mov rdi,[rsp+8] */
     E("\x48\x85\xc0"); patch(jmp32("\x0f\x84",2), check);              /* test rax,rax; jz check: this is the copy */
@@ -1669,13 +1740,22 @@ static int rewrite(void) {
 static const struct { const char *name; int min, max, rty; int16_t ty[3]; void *fn; } bi[] = {
     {"len",1,1,INT,{STR},0}, {"addr",1,1,INT,{STR},0}, {"cut",3,3,STR,{STR,INT,INT},0}, {"find",2,3,INT,{STR,STR,INT},0},
     {"source",0,1,STR,{STR},source}, {"why",0,0,STR,{0},why}, {"save",0,0,INT,{0},save}, {"codesize",0,0,INT,{0},codesize},
-    {"arg",1,1,STR,{INT},0}, {"str_at",1,1,STR,{INT},0},
+    {"arg",1,1,STR,{INT},0}, {"str_at",1,1,STR,{INT},0}, {"undo",0,0,INT,{0},undo_unit},
+    {"safe",2,2,INT,{0},0}, {"crash",0,0,INT,{0},0},
 };
+/* safe(VALUE, OTHER): the value, or the other one if computing the first crashes */
+static int survive(void) {
+    want("("); calls++; size_t other = jmp32("\x48\x8d\x05",3); patch(jmp32("\xe8",1), rt_guard); forget();   /* lea rax,[other] */
+    int ty = expr(); if (!isop(",")) die("safe takes 2 argument(s)");
+    next(); E("\x8f\x04\x25"); e32(TAB_BASE+8*GUARD); E("\x48\x83\xc4\x68");      /* pop qword [guard]; add rsp,104 */
+    size_t end = jmp32("\xe9",1); label(other); coerce(expr(),ty); want(")"); label(end); return ty;
+}
 static void source_hook(void) { E("\x31\xff\x31\xf6"); hook(source); }   /* xor edi,edi; xor esi,esi */
 static void builtins(void) { for (size_t i=0;i<sizeof bi/sizeof *bi;i++) { Fn *F = &fns[fn_slot(bi[i].name,strlen(bi[i].name))]; F->builtin = i+1; F->defined = 1; } }
 static int builtin(int f) {
     int i = fns[f].builtin-1; int16_t ty[MAXARG] = {0}; for (int k=0;k<3;k++) ty[k] = bi[i].ty[k];
     if (i==1) { next(); int t = expr(); want(")"); if (t==FLOAT) die("addr needs a string or a struct"); lc.end = 0; return INT; }   /* not a constant: the text could be anywhere */
+    if (i==11) return survive();
     int n = args(ty,1);
     if (n<bi[i].min || n>bi[i].max) die("%s takes %d argument(s)", bi[i].name, bi[i].min);
     if (i==0) E("\x48\x85\xc0\x74\x04\x48\x8b\x40\xf8");      /* test rax,rax; jz end; mov rax,[rax-8]: a string never set is empty */
@@ -1684,6 +1764,8 @@ static int builtin(int f) {
     else if (i==4 && !n) libcall("own_source",0);
     else if (i==8) { uses_args = 1; libcall("argument",1); }
     else if (i==9) lc.end = 0;                                /* str_at(p): what is at p is a string already, but not one that is known now */
+    else if (i==10) { E("\x48\x89\xe7"); hook(undo_unit); }     /* mov rdi,rsp: the address behind this call will be just below */
+    else if (i==12) { E("\x48\x8b\x04\x25"); e32(TAB_BASE+8*CRASH); }   /* mov rax,[crash] */
     else { E("\x48\x89\xc7\xbe"); e32(n); hook(bi[i].fn); }  /* mov rdi,rax; mov esi,n */
     return bi[i].rty;
 }

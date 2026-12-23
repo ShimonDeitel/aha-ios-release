@@ -10,6 +10,9 @@ def run(src, built=False):
 run('''fn f(x) { ret x }  n = 100000 t = now() i = 0
 while i < n { rewrite "fn f(x) { ret x + " + str(i) + " }" i = i + 1 }
 pt "one rewrite of a one-line function:", (now() - t) / n, "ns"''')
+run('''fn f(x) { ret x }  n = 100000 t = now() i = 0 good = 0
+while i < n { rewrite "fn f(x) { ret x + " + str(i) + " }" good = good + (safe(f(1), -1) == i + 1) + (undo() == 1) i = i + 1 }
+pt "one version, called with safe() and taken back with undo():", (now() - t) / n, "ns,", good / 2, "of", n, "correct"''')
 for n in 1000, 1000000: run('''fn f(x) { ret x * 3 + 0 }
 fn next_version() -> str { s = source("f") at = find(s, "+ ") + 2 ret cut(s, 0, at) + str(int(cut(s, at, len(s))) + 1) + " }" }
 fn resident() { fd = sys(2, "/proc/self/statm", 0) b = alloc(64) s = str(b, sys(0, fd, b, 63)) sys(3, fd) a = find(s, " ") + 1 ret int(cut(s, a, len(s))) * 4096 }
