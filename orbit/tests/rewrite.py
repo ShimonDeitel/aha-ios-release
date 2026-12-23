@@ -248,6 +248,54 @@ i = 0 e = 0
 while e == 0 { i = i + 1 e = rewrite "fn f() { ret " + str(i) + " pt 1" + body + " }" }
 pt e, why(), f() == i - 1, i > 100, codesize() < 536870912
 e = rewrite "fn f() { ret 5 pt 1" + body + " }" pt e, f() == i - 1''', '5 line 1: program too large 1 1 1\n5 1')
+@test
+def A3_out_of_code_memory_anywhere():
+    """the last bytes run out in the middle of every kind of code: each time nothing but the message may remain"""
+    parts = ['if x > 3 { ret x } else if x == 2 { ret 5 } else { x = x + 1 }', 'while x < 9 { x = x + 1 if x == 7 { ret 1 } }', 'y = float(x) * 2.5 if y < 0.5 || y > 9.0 && x { ret int(y) }', 's = str(x) + "a" + cut("hello", 1, 3) ret len(s)',
+        'p = P(x, 1.5, "s") p.a = p.a + 1 p.x = p.x * 2.0 ret p.a + len(p.s)', 'm = alloc(80) m[x & 7] = x m[2] = m[1] + peek8(m) ret m[2]', 'ret g(x, g(1, g(x, 2))) + g(3, 4)', 'pt x, "text", 1.5', 'a = 1 b = 2 c = 3 d = 4 e = 5 f1 = 6 ret a * b + c * d - (e ^ f1) / 3',
+        'e = rewrite "fn g(a, b) { ret 1 }" try g(1, 2) == 1 within 50 ret e', 'rewrite "fn g(a, b) { ret 2 }" ret 1', '$n = $n + 1 $t = $t + "x" ret $n', 'ret (x << 3 | x & 5) % 7 == 1', 'ret - - -x + !x']
+    both('''struct P { a, x: float, s: str }
+fn f(x) { ret 0 }  fn g(a, b) { ret a * 10 + b }  $n = 0  $t = "t"  $seed = 5
+fn rnd(n) { $seed = ($seed * 1103515245 + 12345) & 2147483647  ret ($seed >> 8) % n }
+fn part(i) -> str { ''' + ' '.join(f'if i == {i} {{ ret {chr(34)}{p.replace(chr(34), chr(92) + chr(34))}{chr(34)} }}' for i, p in enumerate(parts)) + ''' ret "" }
+fn piece() -> str { s = "" n = rnd(9) while n > 0 { s = s + part(rnd(%d)) + "\\n" n = n - 1 } ret s }
+fn grow(text: str) { e = 0 while !e { e = rewrite text } ret e }
+s = "pt 1 " n = 1 while n < 65536 { s = s + s n = n * 2 }
+while n > 256 { e = grow("fn big(x) { " + s + " }") if e != 5 { pt "not full:", e, why() } n = n / 2 s = cut(s, 0, n * 5) }   # until only two or three kilobytes are left
+if rewrite "fn f(x) { ret x + 1 }" { pt "no room for f", why() }
+i = 0 full = 0 fits = 0 bad = 0
+while i < 6000 {
+  size = codesize()
+  e = rewrite "fn h(x) { " + piece() + " }  i = 0 while i < " + str(rnd(3) * 1000000000000) + " { i = i * 2 + 1 }  fn h2(x) { " + piece() + "}"
+  if e == 0 { fits = fits + 1 } else if e == 5 { full = full + 1 } else { bad = bad + 1 pt e, why() }
+  if e && codesize() != size || f(1) != 2 || g(1, 2) != 12 || $n || $t != "t" { bad = bad + 1 }
+  i = i + 1
+}
+pt full > 5000, fits > 0, bad, find(why(), "program too large") > 0''' % len(parts), '1 1 0 1')
+FILL = '''
+fn f(x) { ret x }  $b: int = alloc(1 << 20)  $n: int  $e: int  $i: int
+fn w(s: str) { i = 0 while i < len(s) { poke8($b + $n, s[i]) $n = $n + 1 i = i + 1 } }
+fn many(what: str, from, n, rest: str) -> str { $n = 0 i = from while i < from + n { w(what) w(str(i)) w(rest) i = i + 1 } ret str($b, $n) }
+fn check(e) { m = why() if m[0] == 'l' { m = cut(m, find(m, ":") + 2, 99) } pt e, m, rewrite "fn f(x) { ret x + 1 }", f(1), rewrite "fn f(x) { ret x }", f(1) }
+fn fill(what: str, n, rest: str) { $i = 0 $e = 0 while !$e { $e = rewrite many(what, $i * n, n, rest) $i = $i + 1 } check($e) }
+'''
+@test
+def A3_too_many_functions():
+    both(FILL + 'fill("fn a", 4096, "() {}\\n") pt $i * 4096 > 500000', '5 too many functions 0 2 0 1\n1')
+@test
+def A3_too_much_of_everything_else():
+    """constants, structs, strings, source text: what does not fit is refused, and the program goes on"""
+    both(FILL + '''fill("const C", 1024, " = 5\\n") pt $i * 1024 > 60000
+fill("struct S", 128, " { a }\\n") pt $i * 128 > 4000
+s = "0123456789abcdef" while len(s) < 1 << 25 { s = s + s }
+while len(s) > 16 { $e = 0 while !$e { $e = rewrite "fn g() -> str { ret \\\\"" + s + "\\\\" }" } s = cut(s, 0, len(s) / 2) } check($e)
+s = " " while len(s) < 1 << 26 { s = s + s }
+while len(s) { $e = 0 while !$e { $e = rewrite s } s = cut(s, 0, len(s) / 2) } check($e)'''.replace('\\\\', '\\'), '''5 too many constants 0 2 0 1
+1
+5 too many structs 0 2 0 1
+1
+5 program too large 0 2 0 1
+5 the source is too large 5 1 5 1''')
 FUZZ = open(f'{here}/selffuzz.orb').read()
 def fuzz(seed):
     if FUZZ.count('$seed = 1 ') != 1: raise Fail('no place for the seed')

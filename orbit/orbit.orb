@@ -53,11 +53,11 @@ fn floatp(p) -> Float { ret p }
 fixed fn slot(f) { ret $tab + f * 8 }
 
 # the compiler's own tables, for whatever it compiles
-const WORK = STACK_TOP - STACK_CAP, CLASS = WORK, DIGIT = WORK + 0x100, FOUND = WORK + 0x200
-const KEYS = WORK + 0x1000, OPS = WORK + 0x2000, OPLIST = WORK + 0x3000, BUILTS = WORK + 0x4000
+const WORK = STACK_TOP - STACK_CAP, CLASS = WORK, DIGIT = WORK + 0x100, OPS = WORK + 0x2000
 const MSG = WORK + 0x5000, OUT = WORK + 0x5400, BUF = WORK + 0x5800, SCRATCH = WORK + 0x5c00, PARAMS = WORK + 0x6000
 const BIG1 = WORK + 0x7000, BIG2 = WORK + 0x7800, REGIONS = WORK + 0x8000, OWN = WORK + 0x9000, DIR = WORK + 0xa000, TMP = WORK + 0xb000
-const VARS = WORK + 0x10000, ASIDES = WORK + 0x20000, INDEX = WORK + 0x150000       # up to 0x160000
+const VARS = WORK + 0x10000, ASIDES = WORK + 0x20000, INDEX = WORK + 0x150000
+const FOUND = WORK + 0x160000, KEYS = WORK + 0x168000, BUILTS = WORK + 0x178000, OPLIST = WORK + 0x198000      # up to 0x19f000; the stack has the rest
 
 # ---------- strings and the command line, for every program that uses them ----------
 fn cat(a: str, b: str) -> str {
@@ -182,11 +182,13 @@ const T_EOF = 0, T_NUM = 1, T_FLT = 2, T_STR = 3, T_ID = 4, T_OP = 5, T_GLO = 6
 const K_FN = 10, K_IF = 11, K_ELSE = 12, K_WHILE = 13, K_RET = 14, K_PRINT = 15, K_REWRITE = 16, K_SYS = 17, K_ALLOC = 18
 const K_PEEK8 = 19, K_POKE8 = 20, K_PEEK = 21, K_POKE = 22, K_STRUCT = 23, K_FLOAT = 24, K_INT = 25, K_STR = 26
 const K_TRY = 27, K_WITHIN = 28, K_FIXED = 29, K_CONST = 30, K_CORE = 31
-fn keyhash(s, n) { ret peek8(s) * 7 + peek8(s + 1) * 31 + peek8(s + n - 1) * 3 + n & 255 }
+const FINDS = 4096, MAXKEY = 2048, MAXBUILT = 1024, MAXOP = 512   # far more than there are: a program may add its own
+fn keyhash(s, n) { ret peek8(s) * 7 + peek8(s + 1) * 31 + peek8(s + n - 1) * 3 + n & FINDS - 1 }
 fn key(s: str, t, builtin) {
+  if $nkey == MAXKEY { ret die(E_LIMIT, "too many keywords") }
   k = keyp(KEYS + $nkey * KEY) $nkey = $nkey + 1
   k.s = addr(s) k.n = len(s) k.t = t k.builtin = builtin
-  h = keyhash(addr(s), len(s)) while peek(FOUND + h * 8) { h = h + 1 & 255 } poke(FOUND + h * 8, k)
+  h = keyhash(addr(s), len(s)) while peek(FOUND + h * 8) { h = h + 1 & FINDS - 1 } poke(FOUND + h * 8, k)
 }
 fn word(symbol: str, s: str, t) { key(symbol, t, 0) key(s, t, 0) }
 fn keywords() {
@@ -202,6 +204,7 @@ fn keywords() {
 # of code in builtin(), by a function of the library, or by one that needs the compiler's stack.
 const INLINE = 0, LIBRARY = 1, HOOK = 2, ADDRESS = 3
 fn built(symbol: str, name: str, min, max, rty, types, how, call: str) {
+  if $nbuilt == MAXBUILT { ret die(E_LIMIT, "too many built-in functions") }
   b = builtp($nbuilt) $nbuilt = $nbuilt + 1
   b.name = name b.min = min b.max = max b.rty = rty b.how = how b.call = call poke(b + BTYPES, types)
   key(symbol, T_ID, $nbuilt)
@@ -220,9 +223,11 @@ fn functions() {
 const TWO = 128, TWICE = 256, THEN = 384, ARROW = '-' + THEN, PLACES = 512
 fn place(c, d) { if d == '=' { ret c + TWO } if d == c { ret c + TWICE } if d == '>' { ret c + THEN } ret 0 }
 fn op(name: str, prec, code: str, fcode: str, rr, imm) {
+  i = name[0] if len(name) > 1 { i = place(i, name[1]) }
+  if !i || name[0] > 127 || len(name) > 2 { ret die2(E_SYNTAX, "'%.' cannot be an operator: that is one character, or two if the second is the same, = or >", addr(name), len(name)) }
+  if $nop == MAXOP { ret die(E_LIMIT, "too many operators") }
   o = opp(OPLIST + $nop * OP) $nop = $nop + 1
   o.name = name o.prec = prec o.code = code o.fcode = fcode o.rr = rr o.imm = imm
-  i = name[0] if len(name) > 1 { i = place(i, name[1]) }
   o.place = i poke(OPS + i * 8, o)
 }
 fn operators() {                                       # rr, imm: one-byte opcodes for "op rax,reg" and "op rax,imm32", 0 if there is none
@@ -258,7 +263,7 @@ fn characters() {
 fn class(p) { ret peek8(CLASS + peek8(p)) }
 fn digit(p) { ret peek8(DIGIT + peek8(p)) }
 fn setup() {                                           # done again whenever a program has changed its compiler
-  clear(FOUND, 2048) clear(OPS, PLACES * 8) $nkey = 0 $nop = 0 $nbuilt = 0
+  clear(FOUND, FINDS * 8) clear(OPS, PLACES * 8) $nkey = 0 $nop = 0 $nbuilt = 0
   characters() keywords() functions() operators() regions()
 }
 
@@ -267,7 +272,7 @@ fn keyword(s, n) {                                     # 1 and $t, $word if it i
   h = keyhash(s, n) k = keyp(peek(FOUND + h * 8))
   while k {
     if k.n == n && same(k.s, s, n) { $t = k.t $word = k.builtin ret 1 }
-    h = h + 1 & 255 k = peek(FOUND + h * 8)
+    h = h + 1 & FINDS - 1 k = peek(FOUND + h * 8)
   }
   ret 0
 }
@@ -445,10 +450,10 @@ fn back() {
   a = $aside - ASIDE $aside = a if $failed { ret 0 }
   $src = a[0] $line = a[1] $errline = a[2] $prevline = a[3] $t = a[4] $s = a[5] $n = a[6] $op = a[7] $num = a[8] $bits = a[9]
 }
-fn aside(p) { hold() $src = p next() }
+fn aside(p) { hold() if !$failed { $src = p next() } }
 
 # ---------- emitter. A position in the code is the address where it is being written ----------
-fn full() { $here = $base_here die(E_LIMIT, "program too large") }
+fn full() { $here = $end die(E_LIMIT, "program too large") }   # what still comes ends up in the last 64 bytes, again and again
 fn eb(b) { p = $here if p >= $end { ret full() } poke(p, b) $here = p + 1 }
 fn e32(v) { poke($here, v) $here = $here + 4 }         # these two always follow one that has looked for room
 fn e64(v) { poke($here, v) $here = $here + 8 }
@@ -574,7 +579,7 @@ fn add_struct(s, n) {
 const INDEXES = 1 << 13
 fn in_library(s, n) {                                  # where it defines a name: distance | first letter of the definition << 32; or 0
   if !$lib { ret 0 }
-  if !$indexed { index_library() }
+  if !$indexed { index_library() if !$indexed { ret 0 } }
   i = hash(s, n) & INDEXES - 1 at = peek(INDEX + i * 8)
   while at {
     p = $text + (at & 0xffffffff) if same(p, s, n) && class(p + n) < C_DIGIT { ret at }
@@ -584,6 +589,7 @@ fn in_library(s, n) {                                  # where it defines a name
 }
 fn index_name(p, kind) {
   n = 1 while class(p + n) >= C_DIGIT { n = n + 1 }
+  if $indexed == INDEXES { ret p + n } $indexed = $indexed + 1                    # one place stays empty: there ends every search
   i = hash(p, n) & INDEXES - 1 while peek(INDEX + i * 8) { i = i + 1 & INDEXES - 1 }
   poke(INDEX + i * 8, p - $text | kind << 32) ret p + n
 }
@@ -600,7 +606,7 @@ fn index_library() {
       p = p + 5
       while peek8(p) == ' ' {
         p = index_name(p + 1, 'c') c = peek8(p) quote = 0
-        while c != '\n' && (quote || c != ',' && c != '#') {
+        while c && (quote || c != ',' && c != '#' && c != '\n') {
           if c == quote { quote = 0 } else if !quote && (c == '"' || c == '\'') { quote = c } else if c == '\\' { p = p + 1 }
           p = p + 1 c = peek8(p)
         }
@@ -610,6 +616,7 @@ fn index_library() {
     while p < end && peek8(p) != '\n' { p = p + 1 }
     p = p + 1
   }
+  if $indexed == INDEXES { $indexed = 0 die(E_LIMIT, "too many definitions in the compiler") }
 }
 fn definition_end(p) {                                 # just behind the '}' of the definition that p is in
   src = $src line = $line while peek8(p) != '{' { p = p + 1 }
@@ -1143,6 +1150,7 @@ fn keep_regs(which, restore) {                         # which: 0 integers, 1 fl
   while v < end { if v.r >= 0 && (which == 2 || which == (v.ty == FLOAT)) { keep_reg(v, restore) } v = v + VAR }
 }
 fn finish(at) {
+  if $failed { ret 0 }
   set4(at, $nv * 8 + 15 & -16) hole = $rets
   while hole { before = peek(hole) & 0xffffffff patch(hole, $here) hole = before }
   keep_regs(2, 1) emit("\xc9\xc3")
@@ -1291,23 +1299,24 @@ fn constant_value() {
 # function it replaces is noted first. New versions of older functions take effect together, in
 # commit(): a unit may replace parts of the very compiler that is compiling it.
 fixed fn rollback() {
-  while $nundo { $nundo = $nundo - 1 u = $undo + $nundo * UNDO copy(fnp(peek(u)), u + 8, FN) }
+  why = $failed changed = $changed $failed = 0 $changed = 0
+  while $nundo { $nundo = $nundo - 1 u = $undo + $nundo * UNDO f = peek(u) F = fnp(f) copy(F, u + 8, FN) if changed { poke(slot(f), F.entry) } }
   while $nfn > $base_fn { $nfn = $nfn - 1 F = fnp($nfn) leave($text + F.name, F.nlen, $nfn + 1) }   # older names never depend on newer ones
   while $nconst > $base_const { $nconst = $nconst - 1 C = constp($nconst) leave($text + C.name, C.nlen, -1 - $nconst) }
   $here = $base_here $nlit = $base_lit $nstruct = $base_struct $ntext = $base_text if $rt_core >= $here { $rt_core = 0 } if $first { $carries = 0 }
+  if changed { setup() builtins() } $failed = why
 }
 fixed fn commit() {
-  i = 0 changed = 0
-  while i < $nundo { f = peek($undo + i * UNDO) F = fnp(f) changed = changed | F.lib poke(slot(f), F.entry) i = i + 1 }
-  $nundo = 0 if changed { setup() builtins() }         # the compiler has new parts: fill its tables again
+  i = 0 while i < $nundo { f = peek($undo + i * UNDO) F = fnp(f) $changed = $changed | F.lib poke(slot(f), F.entry) i = i + 1 }
+  if $changed { setup() if !$failed { builtins() } }   # the compiler has new parts: fill its tables again. They may refuse
 }
 fixed fn attempt(text, first_hoist) {                  # 0, or an error code and everything is as it was
   $base_here = $here $base_lit = $nlit $base_fn = $nfn $base_struct = $nstruct $base_const = $nconst $base_text = $ntext
-  $nundo = 0 $wi = 0 $wf = 0 $deep = 0 $lib = 0 $failed = 0 $aside = ASIDES $params = PARAMS
+  $nundo = 0 $changed = 0 $wi = 0 $wf = 0 $deep = 0 $lib = 0 $failed = 0 $aside = ASIDES $params = PARAMS
   if first_hoist { hoist(text) }
-  if !$failed { unit(text) }
+  if !$failed { unit(text) } if !$failed { commit() }
   if $failed { rollback() ret $failed }
-  commit() ret 0
+  $nundo = 0 ret 0
 }
 fixed fn compile(text) { e = attempt(text, $force) if e && !$force { e = attempt(text, 1) } ret e }
 
@@ -1350,7 +1359,7 @@ fn warn_code(what: str, line) {                        # print to stderr when re
 }
 fn unit(text) {                                        # $entry: where its top-level code starts, 0 if it has none
   open_scope(VARS, -1, 0) $top_at = 0 $src = text $line = 1 $errline = 1 next()
-  while $t != T_EOF { guarded(1) }
+  while $t != T_EOF && !$failed { guarded(1) }
   if $top_at { finish($top_frame) }
   i = $base_struct while i < $nstruct { S = structp(i) S.done = 1 i = i + 1 }   # one that --force skipped has no fields, for good
   i = $base_fn while i < $nfn && !$failed { F = fnp(i) if !F.defined { missing(i, F) } i = i + 1 }   # a library function may add more of them
@@ -1463,12 +1472,14 @@ fixed fn empty_image() {                                     # 0 if there is no 
   while r < NREGION { R = regionp(r) ok = ok && map(R.at + APART, R.cap, R.prot, FIXED | NOREPLACE) r = r + 1 }
   ret ok
 }
-fn builtins() {
+fn builtins() {                                        # their names belong to the functions. Again after a change: some may be gone
+  f = FIRSTFN while f < $nfn { F = fnp(f) if F.builtin { F.builtin = -1 } f = f + 1 }
   k = 0
   while k < $nbuilt {
     b = builtp(k) f = fn_slot(addr(b.name), len(b.name)) F = fnp(f) k = k + 1
     if F.builtin || !F.defined { F.builtin = k F.defined = 1 }
   }
+  f = FIRSTFN while f < $nfn { F = fnp(f) if F.builtin < 0 { F.builtin = 0 F.defined = 0 F.nlen = 0 } f = f + 1 }   # no name is empty
 }
 fixed fn program() {                                         # compiles the text at $main; 0 or an error code
   setup() $errline = 1 $here = CODE_BASE + $delta + HEADER $nfn = FIRSTFN $nlit = 0 $nstruct = 0 $nconst = 0 $added = $ntext $lib = 0 $failed = 0
@@ -1565,7 +1576,7 @@ fixed fn rewrite_now(s: str) {                         # 0, or an error code and
   n = len(s) at = $ntext to = $text + at if n >= TEXT_CAP - 0x20000 - at { ret refuse(E_LIMIT, "the source is too large", 0, 0, 0) }
   copy(to, addr(s), n) poke8(to + n, 0) if clen(to) != n { ret refuse(E_SYNTAX, "the source contains a zero byte", 0, 0, 0) }
   $ntext = at + n + 1 force = $force $force = 0 e = compile(to) $force = force       # --force is for files; a rewrite is all or nothing
-  if e { $entry = 0 $ntext = at ret e }
+  if e { $entry = 0 if $ntext == at + n + 1 { $ntext = at } ret e }                  # unless rollback() had to put something behind it
   $nmsg = 0 ret 0
 }
 fn refused() { complain("orbit: rewrite refused: %.\n", MSG, $nmsg, 0, 0) }

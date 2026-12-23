@@ -1,0 +1,23 @@
+# Adds an operator and a keyword to the compiler it carries, while it runs, and then uses them.
+# Needs a compiler built from orbit.orb (make self): see "Changing the compiler" in SELF_REWRITE.md.
+fn cube(x) { ret x * x * x }
+fn probe() { ret 0 }
+fn fine() { ret (rewrite "fn probe() { ret 2 + 3 * 4 }") == 0 && probe() == 14 && cube(3) == 27 }   # can the new compiler still do this?
+fn change(what: str, new: str) {
+  if rewrite new try fine() within 1000 { pt what, "refused:", why() } else { pt what, "adopted" }
+}
+fn before(name: str, mark: str, new: str) -> str { # a function of the compiler with `new` put in front of `mark`
+  s = source("core " + name) at = find(s, mark)
+  ret "core " + cut(s, 0, at) + new + "\n  " + cut(s, at, len(s)) + "\n"
+}
+
+# x ** y, one more line in the table of operators: how tightly it binds, and machine code for rax to the power of rcx
+change("wrong **", before("operators", "op(\"*\"", "op(\"**\", 11, \"\\x0f\\x0b\", \"\", 0, 0) ret 1"))     # forgets the operators after it
+change("**", before("operators", "op(\"*\"", "op(\"**\", 11, \"\\x48\\x89\\xc2\\xb8\\x01\\x00\\x00\\x00\\x48\\x85\\xc9\\x7e\\x09\\x48\\x0f\\xaf\\xc2\\x48\\xff\\xc9\\x75\\xf7\", \"\", 0, 0)"))
+
+# unless x { ... }: a word in the table of keywords, and what it means: test rax,rax; jnz behind the block
+change("unless", "core const K_UNLESS = 40\n" + before("keywords", "word(", "word(\"除非\", \"unless\", K_UNLESS)")
+  + before("statement", "if t ==", "if t == K_UNLESS { next() int_expr() emit(\"\\x48\\x85\\xc0\") no = jump(\"\\x0f\\x85\") block() ret label(no) }"))
+change("a loop", "core fn next() { while 1 { } }")
+
+pt rewrite "fn cube(x) { unless x > 0 { ret 0 } ret x ** 3 }", cube(5), cube(-5)

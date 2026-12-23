@@ -241,6 +241,87 @@ pt rewrite power() try right() within 200, why(), rewrite "fn f(x) { ret x ** 5 
 6 the check did not hold | 1
 0  0  32'''.replace('LINE', str(text[:text.index('MAXVAR = ')].count('\n') + 1)).replace('AFTER', str(re.search(r'(?m)^fn operators\(\).*?\n}', text, re.S)[0].count('\n') + 2)))
 @test
+def B2_tables_have_room_and_limits():
+    both(LEARN + '''
+fn f(x) { ret 0 }
+fn many(n, a: str, b: str, c: str) -> str { s = "" i = 0 while i < n { s = s + a + str(i) + b + str(i) + c i = i + 1 } ret s }
+k = source("core keywords") b = source("core functions") o = source("core operators")
+fn words(k: str, n) -> str { ret before(k, "word(", many(n, "word(\\"w", "x\\", \\"w", "\\", K_PRINT) ")) }
+fn functions(b: str, n) -> str { ret before(b, "built(", many(n, "built(\\"", "f\\", \\"f", "\\", 1, 1, INT, INT, INLINE, \\"\\\\x48\\\\xff\\\\xc0\\") ")) }
+fn check(e) { w = why() pt e, cut(w, find(w, ":"), 50), source("core keywords") == $k, source("core functions") == $b, source("core operators") == $o, rewrite "fn f(x) { ret len(cut(\\"abcdef\\", 1, 3)) + x * 7 % 4 }", f(5) }
+$k: str $b: str $o: str $k = k $b = b $o = o
+pt rewrite words(k, 400), rewrite functions(b, 900), why()
+$k = source("core keywords") $b = source("core functions") pt len($k) > 10000, len($b) > 50000
+pt rewrite "fn f(x) { w7 5 w399x 6 ret f899(f1(x)) * 2 }", why(), f(1)
+check(rewrite words(k, 1200))
+rewrite "core " + b rewrite "core " + k $b = b $k = k
+check(rewrite functions(b, 1200))
+check(rewrite before(o, "op(", many(600, "op(\\"@\\", 1, \\"", "\\", \\"", "\\", 0, 0) ")))
+check(rewrite before(o, "op(", "op(\\"<-\\", 1, \\"\\", \\"\\", 0, 0)"))
+check(rewrite before(o, "op(", "op(\\"***\\", 1, \\"\\", \\"\\", 0, 0)"))
+check(rewrite before(o, "op(", "op(\\"é\\", 1, \\"\\", \\"\\", 0, 0)"))
+check(rewrite "core fn functions() { ret die(E_CHANGED, \\"not today\\") }")
+check(rewrite before(o, "op(", "op(\\"@\\", 9, \\"\\\\x48\\\\x01\\\\xc8\\\\x48\\\\xd1\\\\xf8\\", \\"\\", 0, 0)")) $o = source("core operators")
+pt rewrite "fn f(x) { ret x @ 9 * 2 }", why(), f(8)''', '''0 0 
+1 1
+0  5
+6
+6
+5 : too many keywords 1 1 1 0 5
+5 : too many built-in functions 1 1 1 0 5
+5 : too many operators 1 1 1 0 5
+1 : '<-' cannot be an operator: that is one c 1 1 1 0 5
+1 : '***' cannot be an operator: that is one  1 1 1 0 5
+1 : 'é' cannot be an operator: that is one c 1 1 1 0 5
+3 : not today 1 1 1 0 5
+0  1 1 0 0 5
+0  13''')
+@test
+def B2_taking_something_out_of_the_language():
+    both('''fn f() { ret len(cut("abcdef", 1, 3)) }
+s = source("core functions") at = find(s, "built(\\"段\\"") end = find(s, "built(\\"寻\\"") k = source("core keywords") w = find(k, "word(\\"印\\"")
+pt rewrite "core " + cut(s, 0, at) + cut(s, end, len(s)), why(), f()
+pt rewrite "fn g() { ret cut(5) }", why()
+pt rewrite "fn g() { ret find(\\"abc\\", \\"c\\") + len(source(\\"f\\")) }", why()
+pt rewrite "fn cut(s: str) -> str { ret s + s } fn g() { ret len(cut(\\"abc\\")) } pt g()", why()
+pt rewrite "core " + source("core functions"), why(), rewrite "pt cut(\\"xyz\\")", why()
+pt rewrite "core " + cut(k, 0, w) + cut(k, find(k, "word(\\"改\\""), len(k)), rewrite "pt 5", why()
+pt rewrite "core " + k, rewrite "pt 5", why()
+b = source("core builtins") b = cut(b, 0, len(b) - 1) + " die(E_CHANGED, \\"not today\\") }"      # fails when it has already taken `find` away
+pt rewrite "core " + b + " core " + cut(s, 0, end) + cut(s, find(s, "built(\\"源\\""), len(s)), why()
+long = "# a comment\\n" while len(long) < 20000 { long = long + long }      # goes where the refused text was
+pt rewrite long + "fn g() { ret find(\\"a source\\", \\"c\\") }", why(), rewrite "pt g(), find(\\"abc\\", \\"c\\")", why()''', '''0  2
+4 line 1: function 'cut' is never defined
+0 
+6
+0 
+0  xyzxyz
+0 
+0 4 line 1: unknown variable 'pt'
+0 5
+0 
+3 line 15: not today
+0  6 2
+0 ''')
+@test
+def B2_the_index_of_the_library():
+    """thousands of new functions and a string that looks like definitions; when there are more than fit, saving is refused"""
+    b = build(LEARN + '''
+fn starts() { ret 0 }
+fn f() { ret 0 }
+fn grow(from, to) { s = "" i = from while i < to { s = s + "core fn more" + str(i) + "() { ret " + str(i) + " } " i = i + 1 } ret rewrite s }
+runs = starts() pt runs
+if runs == 0 {
+  pt grow(0, 3000), rewrite before(source("core functions"), "built(", "built(\\"乙\\", \\"more\\", 0, 0, INT, 0, LIBRARY, \\"told\\")") + "\\ncore const NOTE = \\"\\nfn keywords( {\\nconst K_FN = 5\\n\\", LAST2 = 77  core fn told() { ret more2999() + NOTE[1] + LAST2 }", why()
+}
+pt rewrite "fn f() { ret more() + 乙() }", why(), f()
+pt rewrite "fn starts() { ret " + str(runs + 1) + " }", save(), why()
+if runs == 1 { pt grow(3000, 9000), f(), save(), why() }
+''')
+    same('first', sh([b]), ('0\n0 0 \n0  6356\n0 0 \n', '', 0))
+    same('second', sh([b]), ('1\n0  6356\n0 0 \n0 6356 5 the saved program would not compile: line 2: too many definitions in the compiler\n', '', 0))
+    same('third', sh([b]), ('2\n0  6356\n0 0 \n', '', 0))
+@test
 def B2_what_protects_the_program_cannot_be_changed():
     """Undoing a refused rewrite, trials and saving must work whatever the program has done to its compiler. So
        these functions are fixed, and so is everything they use, except where they call the compiler proper."""

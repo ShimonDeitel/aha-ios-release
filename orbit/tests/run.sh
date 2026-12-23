@@ -1,6 +1,6 @@
 #!/bin/bash
 # every example must give the same output when run live and when built as a binary
-# ORBIT=path tests another compiler binary
+# ORBIT=path tests another compiler binary; SELF=1: that one comes from orbit.orb, so do not build it from there again
 export ORBIT; ORBIT=$(realpath "${ORBIT:-$(dirname "$0")/../orbit}")
 cd "$(dirname "$0")/.." || exit 1
 tmp=$(mktemp -d); fail=0
@@ -20,6 +20,7 @@ declare -A want=(
   [improve]=$'refused: the check did not hold\nrefused: the candidate crashed: division by zero or overflow (signal 8)
 refused: still running after 300 ms\nrefused: line 1: expected a value\n5050\nadopted: fn sum(n) { ret n * (n + 1) / 2 }\n500000000500000000'
 )
+[ -n "$SELF" ] && want[extend]=$'wrong ** refused: the check did not hold\n** adopted\nunless adopted\na loop refused: still running after 1000 ms\n0 125 0'
 for n in "${!want[@]}"; do
   check "run $n" "$($ORBIT run examples/$n.orb)" "${want[$n]}"
   $ORBIT build examples/$n.orb -o $tmp/$n; check "build $n" "$($tmp/$n)" "${want[$n]}"
@@ -32,4 +33,11 @@ wait
 check "random programs match gcc" "$(tail -1 $tmp/fuzz.log)" "fuzz ok"
 check "strings, globals, float literals" "$(tail -5 $tmp/values.log)" "values ok"
 grep -v '^rewrite tests ok' $tmp/rewrite.log; check "programs that rewrite themselves" "$(tail -1 $tmp/rewrite.log)" "rewrite tests ok"
+# orbit.orb, the compiler in its own language: its own tests, then all of the above with the compiler that it has built of itself
+if [ -z "$SELF" ]; then
+  python3 tests/selfhost.py > $tmp/self.log 2>&1
+  grep -v '^self-hosting tests ok' $tmp/self.log; check "the compiler written in Orbit" "$(tail -1 $tmp/self.log)" "self-hosting tests ok"
+  $ORBIT build orbit.orb -o $tmp/orbit1 && $tmp/orbit1 build orbit.orb -o $tmp/orbit2
+  SELF=1 ORBIT=$tmp/orbit2 ./tests/run.sh 2>&1 | sed 's/^/orbit2: /'; check "everything again with orbit2" ${PIPESTATUS[0]} 0
+fi
 rm -rf "$tmp"; exit $fail
