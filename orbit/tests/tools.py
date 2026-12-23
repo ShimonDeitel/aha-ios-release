@@ -43,10 +43,13 @@ def both(src, want, err=''):
     b = build(src); want = want.strip('\n') + '\n'
     same('orbit run', sh([ORBIT, 'run', b + '.orb']), (want, err, 0))
     same('built binary', sh([b]), (want, err, 0)); return b
+def copy(binary, to):
+    """a program that is started at once: `cp` writes it, because a fork in another thread would hold a file open that this process writes"""
+    subprocess.run(['cp', binary, to], check=True)
 def alone(binary, *more, keep=None):
     """run it in a directory tree that holds this one file and nothing else: no compiler, no libraries, no /proc, no /dev"""
     d = keep or folder()
-    if not keep: shutil.copy(binary, f'{d}/prog')
+    if not keep: copy(binary, f'{d}/prog')
     root = [] if os.geteuid() == 0 else ['unshare', '-r']          # chroot needs root, or a name space where we are root
     if subprocess.run(root + ['chroot', '/', '/bin/true'], capture_output=True).returncode: raise Fail('chroot is not allowed here, so this could not be tested')
     return d, sh(root + ['chroot', d, '/prog', *more])

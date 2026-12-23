@@ -419,19 +419,15 @@ static void runtime(void) {
     rt_istr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_int); sink(rt_str); eb(0xc3);
     rt_fstr = len; sink(rt_keep); patch(jmp32("\xe8",1), rt_flt); sink(rt_str); eb(0xc3);
     tab[SINK] = CODE_BASE+rt_str;
-}
-
-/* Call the C function in rax(rdi, rsi, rdx) on the compiler's own stack. C may change
-   xmm8-xmm13, which Orbit code relies on. Only programs that need it contain it. */
-static void ccall(void) {
-    size_t over = jmp32("\xe9",1); rt_ccall = len;
+    /* rt_ccall: call the C function in rax(rdi, rsi, rdx) on the compiler's own stack. C may change
+       xmm8-xmm13, which Orbit code relies on. */
+    rt_ccall = len;
     E("\x55\x48\x89\xe5\x48\x83\xec\x30"                     /* push rbp; mov rbp,rsp; sub rsp,48 */
       "\xf2\x44\x0f\x11\x45\xd0\xf2\x44\x0f\x11\x4d\xd8\xf2\x44\x0f\x11\x55\xe0"
       "\xf2\x44\x0f\x11\x5d\xe8\xf2\x44\x0f\x11\x65\xf0\xf2\x44\x0f\x11\x6d\xf8\xbc"); e32(STACK_TOP);   /* mov esp,imm32 */
     E("\xff\xd0"                                             /* call rax */
       "\xf2\x44\x0f\x10\x45\xd0\xf2\x44\x0f\x10\x4d\xd8\xf2\x44\x0f\x10\x55\xe0"
       "\xf2\x44\x0f\x10\x5d\xe8\xf2\x44\x0f\x10\x65\xf0\xf2\x44\x0f\x10\x6d\xf8\xc9\xc3");
-    patch(over,len);
 }
 
 /* ---------- symbols ---------- */
@@ -517,7 +513,6 @@ static struct { size_t at, end; int cc; } cm;                   /* setcc+movzx a
 static struct { size_t at, end; int elem, d, ty; } lm;
 static void forget(void) { lc.end = lv.end = lf.end = fc.end = cm.end = lm.end = 0; }
 static void rewind_to(size_t at) { len = at; forget(); }
-static void drop_code(size_t at) { rewind_to(at); if (rt_ccall>=at) rt_ccall = 0; }   /* for good: what is written next is something else */
 static void label(size_t jump) { patch(jump, len); forget(); }  /* code before a jump target is final */
 
 static void constant(int64_t v) { lc.at = len; movimm(v); lc.end = len; lc.val = v; }
@@ -1026,7 +1021,7 @@ static void rollback(void) {
     while (nundo) { Undo *u = &undo[--nundo]; fns[u->f] = u->old; tab[u->f] = u->at; }
     drop_names(base.nfn);
     while (nconst > base.nconst) { nconst--; leave(consts[nconst].name,consts[nconst].nlen,-1-nconst); }
-    drop_code(base.len); nlit = base.nlit; nstruct = base.nstruct;
+    rewind_to(base.len); nlit = base.nlit; nstruct = base.nstruct;
 }
 
 static int same_text(int64_t a, int64_t b) {                 /* two string constants */
@@ -1152,7 +1147,7 @@ static void guarded(int top) {
     if (!__builtin_setjmp(here)) { item(top); recover = outer; return; }
     show();
     recover = outer; sc = scope; sc->n = vars0; sc->ni = ni0; sc->nf = nf0; sc->nest = nest0; sc->rets = rets0;
-    waiting[0] = waiting[1] = 0; drop_code(len0); top_at = top0;
+    waiting[0] = waiting[1] = 0; rewind_to(len0); top_at = top0;
     src = s0; tk = t0; line = line0; errline = err0; prevline = prev0;
     int depth = 0, was = problems;
     do {                                                      /* skip the line and any block it opens */
@@ -1294,7 +1289,7 @@ static void hoist(const char *text) {
             void *here[5]; const char *s = src; int l = line, el = errline, had = nfn; Token t = tk;
             recover = here; if (!__builtin_setjmp(here)) learn(pass);
             if (t.t==K_CONST) drop_names(had);                /* its value may mention names that nothing is known about yet */
-            recover = outer; src = s; line = l; errline = el; tk = t; drop_code(base.len); waiting[0] = waiting[1] = 0;
+            recover = outer; src = s; line = l; errline = el; tk = t; rewind_to(base.len); waiting[0] = waiting[1] = 0;
             if (isop("{")) skip_block();
             next();
         }
@@ -1642,7 +1637,7 @@ static long save(void) {
 }
 
 /* ---------- code that calls the compiler ---------- */
-static void hook(void *fn) { if (!rt_ccall) ccall(); carries = 1; calls++; eb(0xb8); e32((uint32_t)(uintptr_t)fn); patch(jmp32("\xe8",1), rt_ccall); }
+static void hook(void *fn) { carries = 1; calls++; eb(0xb8); e32((uint32_t)(uintptr_t)fn); patch(jmp32("\xe8",1), rt_ccall); }
 static void enter_unit(void) { E("\x48\x85\xd2\x74\x04\x50\xff\xd2\x58"); }   /* test rdx,rdx; jz end; push rax; call rdx; pop rax */
 /* rewrite SOURCE [try CHECK [within MS]]: 0 if the new source is in place, else an error code */
 static int rewrite(void) {

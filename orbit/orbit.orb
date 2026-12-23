@@ -113,11 +113,11 @@ fn argument(i) -> str {
 }
 
 # ---------- system calls, memory, messages ----------
-const SYS_read = 0, SYS_write = 1, SYS_open = 2, SYS_close = 3, SYS_fstat = 5, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11
-const SYS_access = 21, SYS_mremap = 25, SYS_dup2 = 33, SYS_nanosleep = 35, SYS_getpid = 39, SYS_clone = 56, SYS_exit = 60, SYS_wait4 = 61
-const SYS_kill = 62, SYS_fsync = 74, SYS_getcwd = 79, SYS_rename = 82, SYS_unlink = 87, SYS_readlink = 89, SYS_fchmod = 91, SYS_fchown = 93
-const SYS_getppid = 110, SYS_prctl = 157, SYS_time = 228, SYS_exit_group = 231, SYS_openat = 257, SYS_linkat = 265, SYS_prlimit = 302
-const SYS_getrandom = 318, SYS_close_range = 436
+const SYS_read = 0, SYS_write = 1, SYS_open = 2, SYS_close = 3, SYS_fstat = 5, SYS_lseek = 8, SYS_mmap = 9, SYS_mprotect = 10, SYS_munmap = 11
+const SYS_sigaction = 13, SYS_pread = 17, SYS_access = 21, SYS_mremap = 25, SYS_dup2 = 33, SYS_nanosleep = 35, SYS_getpid = 39, SYS_clone = 56
+const SYS_execve = 59, SYS_exit = 60, SYS_wait4 = 61, SYS_kill = 62, SYS_fcntl = 72, SYS_fsync = 74, SYS_getcwd = 79, SYS_rename = 82, SYS_unlink = 87
+const SYS_readlink = 89, SYS_fchmod = 91, SYS_fchown = 93, SYS_setpgid = 109, SYS_getppid = 110, SYS_prctl = 157, SYS_time = 228, SYS_exit_group = 231, SYS_openat = 257
+const SYS_linkat = 265, SYS_dup3 = 292, SYS_prlimit = 302, SYS_getrandom = 318, SYS_memfd = 319, SYS_close_range = 436
 fixed fn quit(status) { while 1 { sys(SYS_exit_group, status) } }
 fixed fn put(fd, p, n) {                                     # all of it; 0 or a negative error number
   while n > 0 {
@@ -129,7 +129,7 @@ fixed fn put(fd, p, n) {                                     # all of it; 0 or a
 }
 fixed fn errtext(e) -> str {
   if e == -1 { ret "Operation not permitted" } if e == -2 { ret "No such file or directory" } if e == -5 { ret "Input/output error" }
-  if e == -11 { ret "Resource temporarily unavailable" } if e == -12 { ret "Cannot allocate memory" } if e == -13 { ret "Permission denied" }
+  if e == -8 { ret "Exec format error" } if e == -11 { ret "Resource temporarily unavailable" } if e == -12 { ret "Cannot allocate memory" } if e == -13 { ret "Permission denied" }
   if e == -17 { ret "File exists" } if e == -20 { ret "Not a directory" } if e == -21 { ret "Is a directory" } if e == -26 { ret "Text file busy" }
   if e == -27 { ret "File too large" } if e == -28 { ret "No space left on device" } if e == -30 { ret "Read-only file system" }
   if e == -40 { ret "Too many levels of symbolic links" }
@@ -515,6 +515,9 @@ fn runtime() {
   $rt_istr = $here sink($rt_keep) patch(jump("\xe8"), $rt_int) sink($rt_str) eb(0xc3)
   $rt_fstr = $here sink($rt_keep) patch(jump("\xe8"), $rt_flt) sink($rt_str) eb(0xc3)
   poke(slot(SINK), runs_at($rt_str))
+  # rcx=slot of a function: call it on the compiler's own stack, with up to two pushed arguments and one in rax
+  $rt_core = $here emit("\x55\x48\x89\xe5\xbc") e32(STACK_TOP)                 # push rbp; mov rbp,rsp; mov esp,imm32
+  emit("\xff\x75\x18\xff\x75\x10\xff\x11\xc9\xc3")     # push [rbp+24]; push [rbp+16]; call [rcx]; leave; ret
 }
 
 # ---------- symbols ----------
@@ -688,7 +691,6 @@ $v: Var                                                # $c: integer constant, $
 $y: Var                                                # $cm: setcc+movzx after a compare, $m: field or element
 fn forget() { $c_end = 0 $v_end = 0 $x_end = 0 $y_end = 0 $cm_end = 0 $m_end = 0 }
 fn rewind_to(at) { $here = at forget() }
-fixed fn drop_code(at) { $here = at if $rt_core >= at { $rt_core = 0 } }   # for good: what is written next is something else
 fn label(hole) { patch(hole, $here) forget() }         # code before a jump target is final
 fn constant(v) { $c_at = $here movimm(v) $c_end = $here $c = v }
 fn fconstant(b) { $x_at = $here movimm(b) emit("\x66\x48\x0f\x6e\xc0") $x_end = $here $x = b }
@@ -1113,18 +1115,9 @@ fn expression_statement() {
 }
 
 # ---------- code that calls the compiler ----------
-# Calls the function whose slot is in rcx on the compiler's own stack, with up to two pushed
-# arguments and one in rax. Only programs that need it contain it.
-fn core_call() {
-  over = jump("\xe9") $rt_core = $here
-  emit("\x55\x48\x89\xe5\xbc") e32(STACK_TOP)          # push rbp; mov rbp,rsp; mov esp,imm32
-  emit("\xff\x75\x18\xff\x75\x10\xff\x11\xc9\xc3")     # push [rbp+24]; push [rbp+16]; call [rcx]; leave; ret
-  patch(over, $here)
-}
 fn hook(name: str, nargs) {
   if $lib { die(E_SYNTAX, "the compiler cannot do this to itself while it runs") }
   if $failed { ret 0 }
-  if !$rt_core { core_call() }
   $carries = 1 $calls = $calls + 1 f = lib_slot(name)
   eb(0xb9) e32(TAB_BASE + 8 * f) call_runtime($rt_core) if nargs > 1 { emit("\x48\x81\xc4") e32(8 * (nargs - 1)) }   # mov ecx,imm32
 }
@@ -1312,7 +1305,7 @@ fixed fn rollback() {
   while $nundo { $nundo = $nundo - 1 u = $undo + $nundo * UNDO f = peek(u) F = fnp(f) copy(F, u + 8, FN) if changed { poke(slot(f), F.entry) } }
   drop_names($base_fn)
   while $nconst > $base_const { $nconst = $nconst - 1 C = constp($nconst) leave($text + C.name, C.nlen, -1 - $nconst) }
-  drop_code($base_here) $nlit = $base_lit $nstruct = $base_struct $ntext = $base_text if $first { $carries = 0 }
+  $here = $base_here $nlit = $base_lit $nstruct = $base_struct $ntext = $base_text if $first { $carries = 0 }
   if changed { setup() builtins() } $failed = why
 }
 fixed fn commit() {
@@ -1325,6 +1318,7 @@ fixed fn attempt(text, first_hoist) {                  # 0, or an error code and
   if first_hoist { hoist(text) }
   if !$failed { unit(text) } if !$failed { commit() }
   if $failed { rollback() ret $failed }
+  if $changed { $altered = 1 }                         # for good: even a function set right again has been compiled by the wrong version
   $nundo = 0 ret 0
 }
 fixed fn compile(text) { e = attempt(text, $force) if e && !$force { e = attempt(text, 1) } ret e }
@@ -1351,7 +1345,7 @@ fn guarded(top) {                                      # one statement or defini
   if !$force { ret item(top) }
   hold() here = $here rets = $rets nv = $nv ni = $ni nf = $nf nest = $nest top_at = $top_at deep = $deep
   item(top) if !$failed { $aside = $aside - ASIDE ret 0 }
-  show() $failed = 0 back() $nv = nv $ni = ni $nf = nf $nest = nest $rets = rets $top_at = top_at $deep = deep $wi = 0 $wf = 0 drop_code(here) forget()
+  show() $failed = 0 back() $nv = nv $ni = ni $nf = nf $nest = nest $rets = rets $top_at = top_at $deep = deep $wi = 0 $wf = 0 $here = here forget()
   line = $errline depth = 0 problems = $problems more = 1
   while more {                                         # skip the line and any block it opens
     if $op == '{' { depth = depth + 1 }
@@ -1441,7 +1435,7 @@ fn hoist(text) {
     while $t != T_EOF {
       inner = $t == K_CORE if inner { next() } if $t == K_FIXED { next() }
       if $t == K_FN || $t == K_STRUCT || $t == K_CONST || $t == T_GLO {
-        names = $nfn hold() $lib = inner learn(pass) $lib = 0 $failed = 0 back() drop_code($base_here) $wi = 0 $wf = 0 $deep = 0
+        names = $nfn hold() $lib = inner learn(pass) $lib = 0 $failed = 0 back() $here = $base_here $wi = 0 $wf = 0 $deep = 0
         if $t == K_CONST { drop_names(names) }         # its value may mention names that nothing is known about yet
       }
       if $op == '{' { skip_block() }
@@ -1493,22 +1487,24 @@ fn builtins() {                                        # their names belong to t
 }
 fixed fn program() {                                         # compiles the text at $main; 0 or an error code
   setup() $errline = 1 $here = CODE_BASE + $delta + HEADER $nfn = FIRSTFN $nlit = 0 $nstruct = 0 $nconst = 0 $added = $ntext $lib = 0 $failed = 0
-  $carries = 0 $uses_args = 0 $rt_core = 0 $indexed = 0 builtins() runtime()
+  $carries = 0 $uses_args = 0 $indexed = 0 builtins() runtime()
   $first = 1 e = compile($text + $main) $first = 0 $main_fns = $nfn
   ret e
 }
+# If the program carries the compiler, its first instructions run whatever $entry names: then a test
+# start goes the same way. What else a new program should know, give() it before hand_over().
 fn start_code(file) {                                  # keep the command line, boot(), the top-level code, exit(0)
   start = $here if $uses_args || $carries { emit("\x48\x89\x24\x25") e32(TAB_BASE + 8 * ARGS) }   # mov [slot],rsp
   if $carries && file { emit("\xff\x14\x25") e32(TAB_BASE + 8 * lib_slot("boot")) }
-  if $entry { call_runtime($entry + $delta) }
+  if $carries { enter_unit() } else if $entry { call_runtime($entry + $delta) }
   emit("\x31\xff\xb8\x3c\x00\x00\x00\x0f\x05") if $carries { hand_over(file) }
   ret runs_at(start)
 }
 # What the compiler inside the new program must know when it wakes up. Also what no function of it
 # uses yet: a rewrite may be the first to call source() or save().
-fn give(name: str, v) { f = global(addr(name), len(name), INT, 0) poke(slot(f), v) }
-fn hand_over(file) {
-  $lib = 1
+fixed fn give(name: str, v) { f = global(addr(name), len(name), INT, 0) poke(slot(f), v) }
+fixed fn hand_over(file) {
+  $lib = 1 give("$entry", $entry)
   give("$here", runs_at($here)) give("$nlit", $nlit) give("$nstruct", $nstruct) give("$nconst", $nconst)
   give("$core", $core) give("$ncore", $ncore) give("$main", $main) give("$nmain", $nmain) give("$added", $added) give("$main_fns", $main_fns)
   give("$rt_str", runs_at($rt_str)) give("$rt_int", runs_at($rt_int)) give("$rt_flt", runs_at($rt_flt)) give("$rt_alloc", runs_at($rt_alloc))
@@ -1541,8 +1537,8 @@ fixed fn number_at(p) { ret peek(p) & 0xffffffff }
 fixed fn identify(fd, id) {                                  # device, inode, size, time of last change: tells two versions of a file apart
   st = SCRATCH clear(st, 144) sys(SYS_fstat, fd, st) id[0] = st[0] id[1] = st[1] id[2] = st[6] id[3] = st[11] id[4] = st[12]
 }
-fn regular(fd) { identify(fd, SCRATCH + 512) ret (peek(SCRATCH + 24) & 0170000) == 0100000 }
-fn origin(fd, name) {                                  # full path without symbolic links, so a later chdir does not matter
+fixed fn regular(fd) { identify(fd, SCRATCH + 512) ret (peek(SCRATCH + 24) & 0170000) == 0100000 }
+fixed fn origin(fd, name) {                            # full path without symbolic links, so a later chdir does not matter
   compose(BUF, 0, "/proc/self/fd/%d", fd, 0, 0, 0, 0, 0) n = sys(SYS_readlink, BUF, OWN, PATHS - 1)
   if n <= 0 {                                          # no /proc: work it out from the name
     n = 0 if peek8(name) != '/' { n = sys(SYS_getcwd, OWN, PATHS - 1) } if n < 0 { n = 0 }
@@ -1550,18 +1546,18 @@ fn origin(fd, name) {                                  # full path without symbo
     k = clen(name) if n + k < PATHS { copy(OWN + n, name, k) n = n + k } else { n = 0 }
   }
   poke8(OWN + n, 0) identify(fd, OWN_ID)
-  if n > 10 && starts(OWN + n - 10, " (deleted)") && sys(SYS_access, OWN) < 0 { poke8(OWN + n - 10, 0) }   # another copy has replaced the file since
+  if n > 10 && same(OWN + n - 10, addr(" (deleted)"), 10) && sys(SYS_access, OWN) < 0 { poke8(OWN + n - 10, 0) }   # another copy has replaced the file since
   if !regular(fd) { poke8(OWN, 0) }                    # nothing else can be replaced
   poke(OWN_MODE, peek(SCRATCH + 24) & 0777) poke(OWN_UID, number_at(SCRATCH + 28)) poke(OWN_GID, number_at(SCRATCH + 32))
 }
 fn no_room() { s = "orbit: cannot reserve memory\n" put(2, addr(s), len(s)) quit(1) }
-fn boot() {                                            # the first thing a built program does if it carries the compiler
+fn boot() {                                            # the first thing a built program does if it carries the compiler, and also a test start
   if !map(WORK, STACK_CAP, 3, FIXED | NOREPLACE) { no_room() }
   p = peek(TAB_BASE + 8 * ARGS) name = addr("") p = p + 8 * peek(p) + 16
   while peek(p) { p = p + 8 } p = p + 8                # behind argv and envp
   while peek(p) { if peek(p) == 31 { name = peek(p + 8) } p = p + 16 }   # AT_EXECFN
   fd = sys(SYS_open, "/proc/self/exe", 0x80000) if fd < 0 { fd = sys(SYS_open, name, 0x80000) }
-  if fd >= 0 { origin(fd, name) sys(SYS_close, fd) }
+  if fd >= 0 { origin(fd, name) sys(SYS_close, fd) } test_start()
 }
 
 # ---------- a program that rewrites itself ----------
@@ -1651,12 +1647,15 @@ fn source_of(name: str) -> str {                       # source("name"), or sour
 const V_NONE = 0, V_REFUSED = 1, V_TRYING = 2, V_PASSED = 3, V_FAILED = 4
 fixed fn now() { sys(SYS_time, 1, BUF) ret peek(BUF) * 1000000000 + peek(BUF + 8) }
 # The child has no exit signal, so the program itself never sees it: not in a SIGCHLD handler, not in wait().
+fixed fn offspring() {
+  me = sys(SYS_getpid) pid = sys(SYS_clone)
+  if !pid { sys(SYS_prctl, 1, 9) if sys(SYS_getppid) != me { quit(0) } }   # die together with the parent
+  ret pid
+}
 fixed fn split() {
   me = sys(SYS_getpid)                                 # if the program itself has forked, each process needs a page of its own
   if !$verdict || $verdict_of != me { p = sys(SYS_mmap, 0, 4096, 3, 0x21, -1) if p < 0 && p > -4096 { ret p } $verdict = p $verdict_of = me }
-  $verdict[0] = V_NONE $verdict[3] = 0 pid = sys(SYS_clone)
-  if !pid { sys(SYS_prctl, 1, 9) if sys(SYS_getppid) != me { quit(0) } }   # die together with the parent
-  ret pid
+  $verdict[0] = V_NONE $verdict[3] = 0 ret offspring()
 }
 fixed fn await(pid, ms) {                              # 1 if it had to be killed for being late; ms < 0: no limit. $status: how it ended
   how = 0x40000001 if ms < 0 { how = 0x40000000 } if ms > 1000000000 { ms = 1000000000 }     # __WALL, WNOHANG
@@ -1669,15 +1668,22 @@ fixed fn await(pid, ms) {                              # 1 if it had to be kille
     }
   }
 }
-const LOAD = 0x20, EQ = 0x15, GT = 0x25, ANY = 0x45, END = 0x06, ALLOW = 0x7fff0000, KILL = 0x80000000   # a filter for system calls
+const RDWR = 2, UNNAMED = 0x490001                      # how to open: O_WRONLY|O_CLOEXEC|O_TMPFILE for a file without a name
+const LOAD = 0x20, EQ = 0x15, GT = 0x25, ANY = 0x45, END = 0x06, ALLOW = 0x7fff0000, KILL = 0x80000000, FAKE = 0x50000   # a filter for system calls
 fixed fn rule(what, k, yes, no) { poke($rule, what | yes << 16 | no << 24 | k << 32) $rule = $rule + 8 }
 fixed fn allow(nr) { rule(EQ, nr, 0, 1) rule(END, ALLOW, 0, 0) }
 fixed fn allow_if(nr, arg, how, k) { rule(EQ, nr, 0, 4) rule(LOAD, 16 + 8 * arg, 0, 0) rule(how, k, 1, 0) rule(END, ALLOW, 0, 0) rule(END, KILL, 0, 0) }   # not if arg is `how` k
+fixed fn fake_if(nr, arg, k) { rule(EQ, nr, 0, 4) rule(LOAD, 16 + 8 * arg, 0, 0) rule(EQ, k, 0, 1) rule(END, FAKE, 0, 0) rule(LOAD, 0, 0, 0) }              # returns 0 and does nothing if arg is k
 # A trial may compute, allocate and read files. A system call that could reach outside of it ends it.
-fixed fn isolate() {
-  fd = sys(SYS_open, "/dev/null", 2) i = 0
+# If size > 0, this is for a test start of the program in `file`: what it prints or saves, up to `size`
+# bytes, goes to `out`. It may also copy itself, for trials and for saving. The calls with which
+# replace_file() changes files succeed without doing anything, and those that open a file for writing
+# return 0: that is `out` as well.
+fixed fn isolate(file, out, size) {
+  if size { file = sys(SYS_fcntl, file, 1030, 4) fd = out } else { fd = sys(SYS_open, "/dev/null", RDWR) } i = 0         # F_DUPFD_CLOEXEC: out of the way
   while i < 3 { if fd < 0 { sys(SYS_close, i) } else { sys(SYS_dup2, fd, i) } i = i + 1 }
-  if sys(SYS_close_range, 3, 0xffffffff) < 0 { while i < 4096 { sys(SYS_close, i) i = i + 1 } }
+  if size { sys(SYS_dup3, file, 3, 0x80000) i = 4 }    # O_CLOEXEC
+  if sys(SYS_close_range, i, 0xffffffff) < 0 { while i < 4096 { sys(SYS_close, i) i = i + 1 } }
   # 1 GB more memory than now: find the limit that just allows that
   lim = BUF sys(SYS_prlimit, 0, 9, 0, lim) low = 0 high = lim[0] if high < 0 || high > 1 << 46 { high = 1 << 46 }
   while high - low > 1 << 25 {
@@ -1685,11 +1691,18 @@ fixed fn isolate() {
     if p < 0 && p > -4096 { low = lim[0] } else { sys(SYS_munmap, p, 1 << 30) high = lim[0] }
   }
   lim[0] = high lim[1] = high sys(SYS_prlimit, 0, 9, lim)
-  sys(SYS_prctl, 4)                                    # no core dump
+  sys(SYS_prctl, 4)                                    # no core dump, but execve forgets that
+  if size { lim[0] = 1 lim[1] = 1 sys(SYS_prlimit, 0, 4, lim) lim[0] = size lim[1] = size sys(SYS_prlimit, 0, 1, lim) }
   $rule = SCRATCH rule(LOAD, 4, 0, 0) rule(EQ, 0xc000003e, 1, 0) rule(END, KILL, 0, 0) rule(LOAD, 0, 0, 0)
-  allow(SYS_read) allow(SYS_close) allow(4) allow(SYS_fstat) allow(8) allow(SYS_mmap) allow(SYS_mprotect) allow(SYS_munmap) allow(12) allow(17)
+  allow(SYS_read) allow(SYS_close) allow(4) allow(SYS_fstat) allow(SYS_lseek) allow(SYS_mmap) allow(SYS_mprotect) allow(SYS_munmap) allow(12) allow(SYS_pread)
   allow(SYS_nanosleep) allow(SYS_getpid) allow(SYS_exit) allow(96) allow(201) allow(SYS_time) allow(SYS_exit_group) allow(SYS_getrandom)
-  allow_if(SYS_write, 0, GT, 2)                        # printing, into /dev/null
+  if size {
+    allow(SYS_execve) allow(SYS_access) allow(SYS_getcwd) allow(SYS_readlink)                                       # to be started, and to find out where it is
+    allow_if(SYS_clone, 0, ANY, 0xffffffff) allow(SYS_getppid) allow(SYS_wait4) allow(SYS_prctl) allow(SYS_dup2) allow(SYS_close_range) allow_if(SYS_prlimit, 0, ANY, 0xffffffff)
+    fake_if(SYS_open, 1, RDWR) fake_if(SYS_open, 1, UNNAMED) fake_if(SYS_fchown, 0, 0) fake_if(SYS_fchmod, 0, 0) fake_if(SYS_fsync, 1, 0)
+    fake_if(SYS_linkat, 3, TMP) fake_if(SYS_rename, 1, OWN)
+  }
+  allow_if(SYS_write, 0, GT, 2)                        # printing, into /dev/null or `out`
   allow_if(SYS_open, 1, ANY, 0x400643) allow_if(SYS_openat, 2, ANY, 0x400643)     # open for reading
   rule(END, KILL, 0, 0)                                # everything else, x32 numbers included
   poke(BUF, ($rule - SCRATCH) / 8) poke(BUF + 8, SCRATCH)
@@ -1704,7 +1717,7 @@ fixed fn trial_begin(s: str) {                         # 0 in the child; in the 
   if !wake() { ret -1 }
   pid = split() if pid < 0 { ret refuse(-1, "cannot start a trial: %s", addr(errtext(pid)), 0, 0) }
   if pid { ret pid }
-  $trying = 1 if !isolate() { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot isolate a trial: this system has no seccomp filters", 0, 0, 0)) }
+  $trying = 1 if !isolate(0, 0, 0) { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot isolate a trial: this system has no seccomp filters", 0, 0, 0)) }
   e = rewrite_now(s) if e { report_back(V_REFUSED, e) }
   $verdict[0] = V_TRYING sys(SYS_mprotect, $verdict, 4096, 1)           # a stray write must not look like a verdict
   ret 0
@@ -1712,7 +1725,7 @@ fixed fn trial_begin(s: str) {                         # 0 in the child; in the 
 fixed fn trial_verdict(ok) { if ok { report_back(V_PASSED, 0) } report_back(V_FAILED, 0) }
 fixed fn signal_text(n) -> str {
   if n == 4 { ret "illegal instruction" } if n == 7 || n == 11 { ret "bad memory address" } if n == 8 { ret "division by zero or overflow" }
-  if n == 9 { ret "killed by the system" } if n == 31 { ret "a system call that is not allowed in a trial" }
+  if n == 9 { ret "killed by the system" } if n == 25 { ret "too much output" } if n == 31 { ret "a system call that is not allowed in a trial" }
   ret "signal"
 }
 fixed fn trial_end(s: str, ms, pid) {
@@ -1728,22 +1741,98 @@ fixed fn trial_end(s: str, ms, pid) {
   ret refuse(E_CRASH, "%s ended the process with exit code %d%s", addr(who), code, addr(more))
 }
 
+# ---------- a test start before a file with a changed compiler replaces the old one ----------
+# A mistake in what a program does first, in what it hands over to the next one, or in the code of
+# rewrite, try and save shows only once the new file is started. Then it would be too late: with
+# the old file gone, nothing could repair it. So the new file is started once, isolated, under a
+# name that tells boot() what it is for. It compiles a small program with the compiler it carries
+# and runs that in the place of its own. The small one rewrites, tries and saves in earnest; only
+# the filter of isolate() keeps it from changing any file. What it saves arrives here, and only if
+# that is the same file again, byte by byte, can it go on like the one before it. Its last trial
+# has to fail: all definitions in there are gone afterwards, so they are not saved.
+const TEST = "(orbit test start)", PASSED = "(orbit test passed)"
+$testing: int
+fn test_program() -> str {                             # whoever changes the language may have to change this as well. It has to end with a successful save()
+  ret "p = alloc(16) to = \" poke(\" + str(p) + \", \" s = source(\"core num\") u = source(\"core later\") x = 2.5 * 3.0 - float(1)
+  pt \"a\", -12 sys(17, 1, p, 6, 40)                     # what this has printed, behind the name of the file
+  r = str(p, 6) + cut(arg(0), 1, 6) + arg(1) + arg(2) + str(find(arg(0), \"t \")) + str(int(x * 2.0)) + str(\"b\" > \"a\") + cut(u, 0, 8) + cut(u, len(u) - 1, 9999)
+  r = r + str(rewrite \"core fn num(s: str) { ret peek(\" + str(p) + \") }\" + to + \"5)\") + str(int(\"9\"))
+  r = r + str(rewrite to + \"6)\" try 0) + str(int(\"9\")) + str(rewrite \"(\") + str(int(\"9\"))
+  r = r + str(rewrite \"core \" + s + to + \"7)\" try int(\"9\") == 9 && peek(p) == 7 within 60000) + str(int(\"9\")) + str(peek(p))
+  r = r + str(rewrite \"core \" + source(\"core skip_block\") + \"core fn num(s: str) { ret int(orbit_test_half(7.0)) } core fn orbit_test_half(x: float) -> float { ret x / 2.0 }
+      \" + to + \"int(orbit_test(OrbitTest(ORBIT_TEST, -1.5, arg(1) + arg(1), OrbitTest(3, 1.5, arg(1), 0)), 10) * 100.0))
+      struct OrbitTest { n, x: float, s: str, next: OrbitTest } const ORBIT_TEST = 1 fn orbit_test(t: OrbitTest, most: float) -> float {
+        f = 0.5 while t && f < most { f = f * 2.0 + t.n - t.x / 4.0 + len(t.s) t = t.next } ret f }
+      poke(\" + str(p + 8) + \", 9)\" try int(\"\") != 3 || peek(p) != 2237 || p[1] != 9 || (rewrite to + \"int(orbit_test_late(6.0)))
+      fn orbit_test(t: OrbitTest, most: float) -> float { ret most / 4.0 } fn orbit_test_late(x: float) -> float { ret orbit_test(0, x) }\") || peek(p) != 1
+      || (rewrite to + \"int(orbit_test(0, 32.0)))\") || peek(p) != 8)
+  pt x, r if r != \"a -12\\norbitodd5131fn later}0565150976\" || save() { pt \"wrong:\", r, why() sys(231, 1) }"
+}
+fixed fn test_start() {                                # called by boot(). Returns to run the program itself, or the small one instead of it
+  p = peek(TAB_BASE + 8 * ARGS) name = peek(p + 8) n = len(TEST)
+  if !name || clen(name) != n || !same(name, addr(TEST), n) { ret 0 }
+  $testing = 1 put(1, OWN_ID, ID) if rewrite_now(test_program()) { put(1, MSG, $nmsg) quit(1) }      # which file it thinks it is
+}
+fixed fn read_at(fd, at, n) { ret sys(SYS_pread, fd, SCRATCH, n, at) == n }
+fixed fn same_bytes(a, b, at, size) {                  # is file `a` what file `b` has from `at` on?
+  i = 0
+  while i < size {
+    n = sys(SYS_pread, a, VARS, 0x10000, i) k = sys(SYS_pread, b, ASIDES, 0x10000, at + i) if k < n { n = k }
+    if n <= 0 || !same(VARS, ASIDES, n) { ret 0 } i = i + n
+  }
+  ret 1
+}
+fixed fn test_file(file, named, since) {               # 0, or an error code and the message says what is wrong with it
+  id = BUF + 512 identify(file, id) size = id[2] out = sys(SYS_memfd, "test", 1) pid = out ms = (now() - since) / 100000 + 2000      # 10 times what it has taken so far
+  clear(BUF, 32) sys(SYS_sigaction, 17, BUF, 0, 8)     # what has been started has an exit signal again: the program may ignore those
+  if out >= 0 { pid = offspring() }
+  if !pid {
+    sys(SYS_setpgid) e = -38 path = TMP if !named { path = addr("/proc/self/fd/3") }
+    if isolate(file, out, size + 0x10000) {
+      p = peek(TAB_BASE + 8 * ARGS) poke(BUF, addr(TEST)) poke(BUF + 8, addr("odd")) poke(BUF + 16, 0) e = sys(SYS_execve, path, BUF, p + 8 * peek(p) + 16)      # with its own environment
+    }
+    put(1, MSG, compose(MSG, 0, "cannot start it: %s", addr(errtext(e)), 0, 0, 0, 0, 0)) quit(1)
+  }
+  if pid < 0 { ret refuse(E_SYSTEM, "cannot test the new file: %s", addr(errtext(pid)), 0, 0) }
+  late = await(pid, ms) sys(SYS_kill, -pid, 9)         # with all it may have started
+  n = $status & 0x7f code = $status >> 8 & 255 why = "the new file failed its test start: "
+  if late { ret refuse(E_CRASH, "%sstill running after %d ms", addr(why), ms, 0) }
+  if n { ret refuse(E_CRASH, "%s%s (signal %d)", addr(why), addr(signal_text(n)), n) }
+  end = sys(SYS_lseek, out, 0, 2) n = len(PASSED) passed = !code && read_at(out, end - n, n) && same(SCRATCH, addr(PASSED), n)
+  if passed && read_at(out, 0, ID) && same(SCRATCH, id, ID) && same_bytes(file, out, end - n - size, size) { ret 0 }
+  if passed { ret refuse(E_CRASH, "%sit would save itself as something else", addr(why), 0, 0) }
+  n = 300 if n > end { n = end } read_at(out, end - n, n) while n > 0 && peek8(SCRATCH + n - 1) == '\n' { n = n - 1 }
+  i = n while i > 0 && peek8(SCRATCH + i - 1) >= ' ' { i = i - 1 } last = "" if i < n { last = ": " + str(SCRATCH + i, n - i) }     # the last line it printed
+  ret refuse(E_CRASH, "%sexit code %d%s", addr(why), code, addr(last))
+}
+
 # ---------- save the current version to the program's own file ----------
 # The new file is written without a name, so an interrupted save leaves nothing behind, and it is
 # complete on the disk before it takes the place of the old one in a single step.
-fixed fn replace_file(text, n, start) {                # 0, a negative error number, or 1: the file is not the one this program came from
-  id = BUF + 512 fd = sys(SYS_open, OWN, 0xa0000) if fd < 0 { ret fd }                       # O_CLOEXEC|O_NOFOLLOW
-  identify(fd, id) sys(SYS_close, fd) if !same(id, OWN_ID, ID) { ret 1 }
+# 0, a negative error number, 1: the file is not the one this program came from, or an error code of test_file().
+# since: when the save began, if the new file has to pass a test start, otherwise 0.
+fixed fn replace_file(text, n, start, since) {
+  id = BUF + 512
+  if !$testing {                                       # at its test start, a file has no name yet
+    fd = sys(SYS_open, OWN, 0xa0000) if fd < 0 { ret fd } identify(fd, id) sys(SYS_close, fd) if !same(id, OWN_ID, ID) { ret 1 }   # O_CLOEXEC|O_NOFOLLOW
+  }
   size = clen(OWN) copy(DIR, OWN, size + 1) k = size while k > 1 && peek8(DIR + k) != '/' { k = k - 1 } poke8(DIR + k, 0)
   poke(BUF, 0) sys(SYS_getrandom, BUF, 8) r = peek(BUF) k = 0 while k < 16 { poke8(BUF + 16 + k, "0123456789abcdef"[r >> 4 * k & 15]) k = k + 1 }
   copy(TMP, OWN, size) compose(TMP + size, 0, ".%..tmp", BUF + 16, 16, 0, 0, 0, 0) named = 0 e = 0
   while named < 2 {                                    # with a name only where the file system knows no other way
-    if named { fd = sys(SYS_open, TMP, 0xa00c1, 0600) } else { fd = sys(SYS_open, DIR, 0x490001, 0600) }   # O_WRONLY|O_CLOEXEC, O_CREAT|O_EXCL|O_NOFOLLOW or O_TMPFILE
-    ok = fd >= 0
+    if named { fd = sys(SYS_open, TMP, 0xa00c1, 0600) } else { fd = sys(SYS_open, DIR, UNNAMED, 0600) }     # O_WRONLY|O_CLOEXEC|O_CREAT|O_EXCL|O_NOFOLLOW
+    ok = fd >= 0 e = 0
     if ok {
       sys(SYS_fchown, fd, peek(OWN_UID), peek(OWN_GID)) sys(SYS_fchmod, fd, peek(OWN_MODE))
       if text { e = put(fd, text, n) } else { e = write_elf(fd, start) } if !e { e = sys(SYS_fsync, fd) }
-      if !e && !named {
+      if since && !e {                                 # it cannot be started while it is open for writing
+        path = TMP if !named { path = BUF compose(BUF, 0, "/proc/self/fd/%d", fd, 0, 0, 0, 0, 0) } file = sys(SYS_open, path, 0x80000)
+        if file >= 0 {
+          sys(SYS_close, fd) fd = file r = test_file(fd, named, since)
+          if r { if named { sys(SYS_unlink, TMP) } ret r }
+        } else if named { e = file } else { ok = 0 }   # without /proc, a file without a name cannot be opened again
+      }
+      if ok && !e && !named {
         compose(BUF, 0, "/proc/self/fd/%d", fd, 0, 0, 0, 0, 0)
         ok = sys(SYS_linkat, fd, "", -100, TMP, 0x1000) >= 0 || sys(SYS_linkat, -100, BUF, -100, TMP, 0x400) >= 0
       }
@@ -1759,14 +1848,16 @@ fixed fn replace_file(text, n, start) {                # 0, a negative error num
   ret e
 }
 fixed fn save_child() {                                # works on a copy, so the running program is not touched
-  main = $text + $ntext n = whole(0) $ntext = $ntext + n + 1 own = $text + $ntext m = -1 if n >= 0 { m = whole(1) }
+  since = now() main = $text + $ntext n = whole(0) $ntext = $ntext + n + 1 own = $text + $ntext m = -1 if n >= 0 { m = whole(1) }
   if m < 0 { report_back(V_REFUSED, refuse(E_LIMIT, "the program is too large", 0, 0, 0)) }
-  changed = m != $ncore || !same(own, $text + $core, m)
-  if changed && !$image { report_back(V_REFUSED, refuse(E_SYSTEM, "a program that has changed its compiler can only be saved as a built one", 0, 0, 0)) }
+  if $altered && !$image { report_back(V_REFUSED, refuse(E_SYSTEM, "a program that has changed its compiler can only be saved as a built one", 0, 0, 0)) }
   if !empty_image() { report_back(V_REFUSED, refuse(E_SYSTEM, "cannot reserve memory to save", 0, 0, 0)) }
-  place_texts(own, m, main, n) $quiet = 1 e = program()              # what is saved is what `build` would make of the source
+  place_texts(own, m, main, n) $quiet = 1 e = program() start = 0    # what is saved is what `build` would make of the source
+  if $image && !e { start = start_code(1) e = $failed }
   if e { copy(OUT, MSG, 1024) report_back(V_REFUSED, refuse(e, "the saved program would not compile: %.", OUT, $nmsg, 0)) }
-  if $image { r = replace_file(0, 0, start_code(1)) } else { r = replace_file($text + $main, n, 0) }
+  if !$altered || $testing { since = 0 }
+  if $image { r = replace_file(0, 0, start, since) } else { r = replace_file($text + $main, n, 0, 0) }
+  if r > 1 { report_back(V_REFUSED, r) }
   if r > 0 { refuse(0, "the file has changed since this program started", 0, 0, 0) } else if r { refuse(0, "cannot save: %s", addr(errtext(r)), 0, 0) }
   if r { report_back(V_REFUSED, E_SYSTEM) }
   $nmsg = 0 report_back(V_PASSED, 0)
@@ -1781,7 +1872,7 @@ fixed fn save_program() {                              # 0, or an error code
   pid = split() if !pid { save_child() } if pid < 0 { ret refuse(E_SYSTEM, "cannot save: %s", addr(errtext(pid)), 0, 0) }
   await(pid, -1) id = BUF + 512 clear(id, ID) fd = sys(SYS_open, OWN, 0xa0000)       # the new file can be in place even if something failed after that
   if fd >= 0 { identify(fd, id) sys(SYS_close, fd) } if same(id, $verdict + 16, ID) { copy(OWN_ID, id, ID) }
-  if $verdict[0] == V_PASSED { $nmsg = 0 ret 0 }
+  if $verdict[0] == V_PASSED { $nmsg = 0 if $testing { put(1, addr(PASSED), len(PASSED)) } ret 0 }
   if $verdict[0] == V_REFUSED { ret hear() }
   ret refuse(E_SYSTEM, "saving was interrupted", 0, 0, 0)
 }

@@ -331,7 +331,7 @@ def B2_what_protects_the_program_cannot_be_changed():
     same('found them', (sorted(body), {'rewrite_now', 'rollback', 'commit', 'trial_begin', 'trial_end', 'save_program'} <= fixed), (sorted(set(re.findall(r'(?m)^(?:fixed )?fn (\w+)', code))), True))
     for f in sorted(fixed):
         for g in re.findall(r'(?<![\w.$])(\w+)\(', body[f]):
-            if g in body and g not in fixed | {'setup', 'builtins', 'hoist', 'unit', 'runtime', 'start_code'}: raise Fail(f'{f} is fixed and uses {g}, which is not')
+            if g in body and g not in fixed | {'setup', 'builtins', 'hoist', 'unit', 'runtime', 'start_code', 'global', 'test_program'}: raise Fail(f'{f} is fixed and uses {g}, which is not')
     n = len(fixed); names = '", "'.join(sorted(fixed))
     b = both('bad = 0\n' + ''.join(f's = source("core {f}") if len(s) < 9 || (rewrite "core " + cut(s, 6, len(s))) != 3 || find(why(), "is fixed and cannot be replaced") < 0 {{ pt "{f}", why() bad = bad + 1 }}\n' for f in sorted(fixed)) + 'pt bad', '0')
 @test

@@ -194,6 +194,15 @@ pt rewrite "$late = 1 fn new(a: float, b) -> float { ret a * b } fn h(x) { ret i
 4 line 1: unknown type 'S'
 0 | 7''')
 @test
+def A3_why_names_the_line_of_the_mistake():
+    """not the line of the next word, which has been read by then"""
+    cases = [('fn f(a) {\n  x = 1\n  ret x +\n    "a"\n}\npt 1', "2 line 4: '+' needs a string on both sides; convert with str(x)"), ('x = f(1,\n  2)\ny = 1', "2 line 2: 'f' takes 1 argument(s)"), ('x = "a"\n\n\nx = 5\ny = 1', '2 line 4: this needs a string; convert with str(x)'),
+        ('fn f(a,\n  b)\n{ ret 1 }', "3 line 2: 'f' has a different argument count elsewhere"), ('fn f(a: float)\n{ ret 1 }', "3 line 1: 'f' was defined with other types"), ('pt 1\nstruct P { b }\npt 2', "3 line 2: struct 'P' already exists with other fields"), ('const K = 5\nconst K = 6\npt K', "3 line 2: 'K' has another value since line 1"),
+        ('$n = 2\n$n = "a"\npt 1', "2 line 2: '$n' holds integers since line 2; declare it first: $n: str"), ('$new = 2\n$old = 3\n$new = "a"\npt 1', "2 line 3: '$new' holds integers since line 1; declare it first: $new: str"), ('const C = 1\nconst D = f(1)\npt C', "2 line 2: 'D' needs a value that is known when it is compiled"),
+        ('x = "a\\\nb\n"\ny = 1 + x\nz = 2', "2 line 4: '+' needs a string on both sides; convert with str(x)"), ('pt 1\nx = y\npt 2', "4 line 2: unknown variable 'y'"), ('pt 1\nnowhere(\n1\n)\npt 2', "4 line 2: function 'nowhere' is never defined"), ('x = (1 +\n2\n3)', "1 line 3: expected ')'")]
+    q = lambda s: s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+    both('struct P { a }\nfn f(a) { ret a } $n = 1\nfn attempt(s: str) { e = rewrite s pt e, why() }\n' + ''.join(f'attempt("{q(s)}")\n' for s, _ in cases), '\n'.join(w for _, w in cases))
+@test
 def A3_as_a_statement_it_complains_and_goes_on():
     both('fn f() { ret 1 }\nrewrite "fn f() { ret }"\npt f()', '1', 'orbit: rewrite refused: line 1: expected a value\n')
 @test
