@@ -15,6 +15,7 @@ declare -A want=(
   [sieve]="78498"
   [zero]="1669 19"
   [keep]=$'1.500000 199.500000\n1 2 3 4 5 6 0.500000 1.500000 2.500000 3.500000 4.500000 5.500000 6.500000'
+  [slow]="1229 primes 5000050000 21"
   [rewrite]=$'version 1\nversion 2'
   [generations]="1000 generations were right. Now it reads: 函 f(x) { 返 x * 3 + 1000 }"
   [improve]=$'refused: the check did not hold\nrefused: the candidate crashed: division by zero or overflow (signal 8)
@@ -33,6 +34,8 @@ wait
 check "random programs match gcc" "$(tail -1 $tmp/fuzz.log)" "fuzz ok"
 check "strings, globals, float literals" "$(tail -5 $tmp/values.log)" "values ok"
 grep -v '^rewrite tests ok' $tmp/rewrite.log; check "programs that rewrite themselves" "$(tail -1 $tmp/rewrite.log)" "rewrite tests ok"
+python3 tests/better.py > $tmp/better.log 2>&1                                   # these need the processors for themselves
+grep -v '^better tests ok' $tmp/better.log; check "the program that improves programs" "$(tail -1 $tmp/better.log)" "better tests ok"
 # orbit.orb, the compiler in its own language: its own tests, then all of the above with the compiler that it has built of itself
 if [ -z "$SELF" ]; then
   python3 tests/selfhost.py > $tmp/self.log 2>&1

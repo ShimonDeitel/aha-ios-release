@@ -1,0 +1,6 @@
+# how many primes are there, and a few other things, all in the simplest way
+fn prime(n) { if n < 2 { ret 0 } i = 2 while i < n { if n % i == 0 { ret 0 } i = i + 1 } ret 1 }
+fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }
+fn gcd(a, b) { while a != b { if a > b { a = a - b } else { b = b - a } } ret a }
+n = 0 k = 0 while k < 10000 { n = n + prime(k) k = k + 1 }
+pt n, "primes", sum(100000), gcd(1071, 462)

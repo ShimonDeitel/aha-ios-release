@@ -1,0 +1,13 @@
+# The fewest logic gates that add three bits. Every bit of the words is a case of its own.
+fn add(a, b, c) { $sum = a $carry = b }
+
+$sum = 0 $carry = 0
+fixed fn ones(x) { n = 0 while x { x = x & x - 1 n = n + 1 } ret n }
+fixed fn right(a, b, c) {                              # out of 128
+  $sum = 0 $carry = 0 add(a, b, c) n = 128 i = 0
+  while i < 64 { s = (a >> i & 1) + (b >> i & 1) + (c >> i & 1) n = n - (($sum >> i & 1) != (s & 1)) - (($carry >> i & 1) != s >> 1) i = i + 1 }
+  ret n
+}
+fixed fn reward() { ret right(0x1b7f3a5c96e2d048, 0x7c3e91d05ab6f824, -0x2d58c6f1b3907ea4) + right(0x5ac1e38f7206b9d4, -0x61f5a80d3c7b2e96, 0x39d6047be2c58f1a) }
+fixed fn enough() { ret 256 }
+fixed fn check() { ret right(-0x3b1f6c8ea5d27940, 0x2e95b7d40c6a813f, 0x74a0d3691fbe58c2) }

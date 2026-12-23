@@ -83,6 +83,72 @@ compiled with `orbit.orb`, the same works for the compiler that the program carr
 add an operator or a keyword and go on in the new language.
 [SELF_REWRITE.md](SELF_REWRITE.md) has the details and the limits.
 
+### Programs that get better
+
+`better.orb` is an Orbit program that improves other Orbit programs. It takes their functions
+into its own running code, changes them at random, runs every version at once, about 100,000
+per second and processor, and keeps what is better. At the end the best version goes into the
+file. The old one stays as `FILE~`, or `FILE~2` if there is one already, and so on.
+
+    ./orbit run better.orb examples/slow.orb 10     # 10 seconds: the same answers with less work
+    ./orbit run better.orb goals/leap.orb 10        # better means what the goal file says
+
+**A program without a goal** is run once, to see what its functions are asked for. From then on
+better means: the same answers with less work. After 10 seconds with the first line above:
+
+    fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }    # before
+    fn sum(n) { ret n + n * n >> 1 }                                        # after
+
+    sum(0..200001): the same answer in 808 cases chosen at random
+    prime(0..19999): the same answer in all 20,000 cases
+    the whole program: 9.73 ms -> 5.18 ms, the same output
+
+**A goal file** says in Orbit what better means. This one asks for a line through some points:
+
+    fn f(x) { ret 0 }                                          # what may change
+    fixed fn off(from, to) { ... }                             # how far f is from the points
+    fixed fn reward() { ret -off(-6, 6) }                      # the more the better
+    fixed fn enough() { ret 0 }                                # there is no more than this
+    fixed fn check() { ret -off(7, 20) }                       # who gets worse here is out
+    fixed fn test() { ret -off(-90, 90) }                      # only told, before and after
+
+`reward()` is all it needs. If the first line is `# improve lib.orb: f g`, it is about `f` and
+`g` in `lib.orb`. These goals are examples. Each was run 4 times, 20 seconds on one processor:
+
+| | at the start | after 20 seconds |
+|---|---|---|
+| `goals/leap.orb`: which years are leap years? Learn it from a list | 606 of 800 years right | all 800 in all 4 runs. Of 7,600 years that were not in the list, at most one wrong |
+| `goals/adder.orb`: add three bits with few logic operators | 160 of 256 | all 256 in 3 runs, 242 in one |
+| `goals/pole.orb`: keep a pole upright on a cart by pushing the cart | falls after 27 steps | stays up for all 500 steps from all 10 starts. From 100 new starts it stayed up for 90 to 100 % of 5,000 steps |
+| `goals/sort.orb`: sort lists in as few rounds as possible | exchange sort | 34 to 37 % of the work |
+| `goals/packs.orb`: things come one by one. Which box does each go into? | best fit: 4.5 % more boxes than the least possible, for 20 new lists | 1.2, 1.2, 1.6 and 3.1 % more |
+
+What it finds can be short. This one kept the pole up from all 100 new starts. `x` and `v` are
+the place and speed of the cart, `a` and `w` the angle and turning speed of the pole:
+
+    fn push(x: float, v: float, a: float, w: float) -> float { ret w + a * 6 + (w + v) }
+
+What to know before using it:
+
+- It tests, it does not prove. Without a goal, answers are compared for arguments from 0 to
+  twice the largest ones that the program used: all of them if that is at most 4 million cases,
+  otherwise up to 200,000 at random. The report says which. Beyond that an answer can be wrong.
+- Without a goal it only takes functions that compute numbers from numbers. Those that use memory,
+  text or global variables stay as they are: write a goal for them.
+- It does what the reward says and not what you meant. Everything that a version could do wrong
+  has to cost something in `reward()` or `check()`.
+- It finds steps, not ideas. A loop becomes a formula, a test moves to the right place, a rule
+  is found from examples. It will not invent a new algorithm for a long function.
+- What it finds can also be hard to read.
+- Without a goal the program is run several times, with its output kept back. Do not do this
+  with one that deletes, sends or orders something. Versions that are only tried are locked
+  in: they cannot write files, open connections or start anything.
+
+**It also improves itself.** `./orbit run better.orb goals/self.orb 600` puts a second `better.orb`
+into the running one, lets it solve 16 small problems, and counts its tries. One change that it
+found in its own code this way is part of it now. On fresh runs of these problems it needs about
+7 % fewer tries than before, and about 4 % fewer on problems that it had not practised on.
+
 ### Broken code: `--force`
 
 With `--force` the compiler adds a missing `)`, `]`, `}` or `"` when there is one
@@ -129,6 +195,9 @@ can also be run alone:
 - `tests/rewrite.py`: programs that rewrite and save themselves, live and built. They are
   given broken, crashing, endless and hostile candidates. At every system call of a trial
   and of a save, one after the other, the process is killed or the call fails.
+- `tests/better.py`: the improver finds what it should, keeps to the functions it was given, and
+  does not lose a rare case. Its versions stay locked in, and every program in this folder is the
+  same machine code after it has read and written it.
 - `tests/selfhost.py`: `orbit.orb` compiles itself to the same bytes, gives the same answers
   as `orbit.c` for 6,000 damaged programs and 320 random programs that rewrite themselves,
   and keeps its promises when a running program changes it, 8,000 times at random. After
@@ -137,8 +206,8 @@ can also be run alone:
 Then everything except the last one runs again with the compiler that `orbit.orb` has
 built of itself.
 
-`fuzz.py` and `values.py` take a number for a different random set, the other two take parts
-of the names of tests. `ORBIT=path` tests another compiler binary.
+`fuzz.py` and `values.py` take a number for a different random set, the others take parts of
+the names of tests. `ORBIT=path` tests another compiler binary.
 
 ## Not there yet
 

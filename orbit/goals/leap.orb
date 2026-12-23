@@ -1,0 +1,10 @@
+# Learn a rule from examples: which years are leap years?
+fn leap(y) { ret 0 }
+
+# The examples come from a list, made by counting: every 4th year, but in every 100th only every 4th of those.
+$known = alloc(8 * 12401) y = 4 n = 0 while y <= 12400 { n = n + 1 $known[y] = n < 25 y = y + 4 if n == 25 { n = 0 $c = $c + 1 if $c == 4 { $c = 0 $known[y - 4] = 1 } } }
+fixed fn right(from, to) { n = 0 y = from while y <= to { n = n + ((leap(y) != 0) == $known[y]) y = y + 1 } ret n }
+fixed fn reward() { ret right(1601, 2400) }
+fixed fn enough() { ret 800 }
+fixed fn check() { ret right(2401, 6400) }
+fixed fn test() { ret right(1, 1600) + right(6401, 12400) }

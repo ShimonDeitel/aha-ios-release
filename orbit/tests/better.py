@@ -1,0 +1,186 @@
+"""Tests of better.orb, the improver. python3 tests/better.py [part of a name...]; ORBIT=path picks the compiler.
+What it finds depends on chance, so the problems here are easy ones, and each run gets one processor for itself."""
+import queue, re, signal, struct
+from tools import *
+better = os.path.join(os.path.dirname(here), 'better.orb'); root = os.path.dirname(here)
+free = queue.Queue(); [free.put(c) for c in sorted(os.sched_getaffinity(0))]
+def put(d, **files):
+    for name, s in files.items(): open(f'{d}/{name}.orb', 'w').write(s)
+def got(d, name): return open(f'{d}/{name}').read()
+def improve(d, name, seconds=2, *words, timeout=60):
+    c = free.get()
+    try: return sh([ORBIT, 'run', better, f'{name}.orb', str(seconds), *words], timeout, cwd=d, preexec_fn=lambda: os.sched_setaffinity(0, {c}))
+    finally: free.put(c)
+def has(what, s, *parts):
+    for p in parts:
+        if not re.search(p, s, re.M): raise Fail(f'{what}: no {p!r} in\n{s[-3000:]}')
+def code(path):
+    """the machine code in a built program, without the numbers that are addresses of its texts"""
+    b = open(path, 'rb').read(); n = struct.unpack_from('<H', b, 56)[0]
+    for i in range(n):
+        kind, flags, off, at, _, size = struct.unpack_from('<IIQQQQ', b, 64 + 56 * i)
+        if kind == 1 and flags & 1: return b[off:off + size]
+
+@test
+def reads_and_writes_every_program():
+    """every function of every program here goes through its tree and back into the file, and the compiler makes the same code of it"""
+    names = [f for f in ['orbit.orb', 'better.orb'] + sorted(f'{p}/{f}' for p in ('examples', 'goals', 'tests') for f in os.listdir(f'{root}/{p}')) if f.endswith('.orb') and os.path.basename(f) not in ('broken.orb', 'self.orb')]
+    d = folder(); shutil.copy(better, f'{d}/better.orb'); texts = [open(f'{root}/{n}').read() for n in names]
+    ops = '|| && | ^ & == != < <= > >= << >> + - * / %'.split(); pairs = [e for a in ops for b in ops for e in (f'(a {a} b) {b} c', f'a {a} (b {b} c)', f'!(a {a} -b)', f'-(a {a} !b) {b} c')]
+    names.append('all pairs of operators'); texts.append(''.join(f'fn p{i}(a, b, c) {{ ret {e} }}\n' for i, e in enumerate(pairs)) + 'pt p0(1, 2, 3)\n')
+    for i, s in enumerate(texts): put(d, **{f'old{i}': s, f'new{i}': s})
+    put(d, goal="""# improve better.orb: habits
+fixed fn reward() { ret 0 }                            # it does not come to that: what is below uses the functions of a second better.orb
+fixed fn through(name: str) {
+  from = 0 more = 1 $_backup = 1
+  while more {                                         # 40 functions at a time
+    $_home = read_file(name) $_home_name = name $_written_text = "" $_nhomes = 0 survey(0) k = 0 while k < $_nhomes { H = $_homes + k * 32 H[3] = k >= from && k < from + 40 k = k + 1 } from = from + 40 more = from < $_nhomes
+    find_parts(addr($_home)) i = 0 while i < $_np { $_dirty[i] = 1 i = i + 1 } write_file(name)
+  }
+  pt name, $_nhomes
+}
+"""+''.join(f'through("new{i}.orb")\n' for i in range(len(names)))+'sys(60, 7)\n'); r = improve(d, 'goal'); same(r[0] + r[1], r[2], 7)
+    def one(i):
+        old, new = got(d, f'old{i}.orb'), got(d, f'new{i}.orb'); n = len(re.findall(r'^(?:fixed |固 ?)?(?:fn|函) ', old, re.M))
+        if n and old == new and len(old) > 2000: raise Fail(f'{names[i]}: nothing was written')
+        for f in 'old', 'new': same(f'{names[i]}: {f} compiles', sh([ORBIT, 'build', f'{d}/{f}{i}.orb', '-o', f'{d}/{f}{i}']), ('', '', 0))
+        a, b = code(f'{d}/old{i}'), code(f'{d}/new{i}')
+        if len(a) != len(b) or sum(x != y for x, y in zip(a, b)) > len(a) // 50: raise Fail(f'{names[i]}: {len(a)} bytes of code before, {len(b)} after')
+    with ThreadPoolExecutor(os.cpu_count()) as pool: list(pool.map(one, range(len(names))))
+    left = re.findall('^left alone: .*', r[0], re.M)
+    if len(left) > 40: raise Fail(f'{len(left)} functions were left alone:\n' + '\n'.join(left))
+@test
+def finds_what_the_goal_asks_for():
+    d = folder(); put(d, line='''# a line through some points
+fn f(x) { ret 0 }                                      # nothing yet
+fixed fn off(from, to) { n = 0 x = from while x <= to { d = f(x) - (5 * x - 3) if d < 0 { d = -d } if d > 1000 || d < 0 { d = 1000 } n = n + d x = x + 1 } ret n }
+fixed fn reward() { ret -off(-6, 6) }
+fixed fn enough() { ret 0 }
+fixed fn check() { ret -off(7, 20) }
+fixed fn test() { ret -off(-90, 90) }
+'''); os.chmod(f'{d}/line.orb', 0o640); old = got(d, 'line.orb'); r = improve(d, 'line', 20); same('ends', r[1:], ('', 0))
+    has('what it says', r[0], r'^reward -\d+ -> 0 ', r'^check: -\d+ -> 0$', r'^on cases it has never seen: -\d+ -> 0$', r'^written to line.orb, the old one is line.orb~$')
+    new = got(d, 'line.orb'); same('the old file', got(d, 'line.orb~'), old); same('its rights', os.stat(f'{d}/line.orb').st_mode & 0o777, 0o640)
+    same('the rest', re.sub(r'^fn f\(x\) \{.*\}  ', 'fn f(x) { ret 0 }  ', new, flags=re.M), old)
+    put(d, use=new + 'pt f(1000), f(-77)\n'); same('the function', sh([ORBIT, 'run', f'{d}/use.orb']), ('4997 -388\n', '', 0))
+@test
+def improves_functions_of_another_file():
+    """only the one that it was told, and the old versions stay under names of their own"""
+    d = folder(); lib = '''# a library
+fn twice(x) { ret x + x }                              # stays
+fn far(x) { ret twice(x) }  # says too little
+fixed fn never(x) { ret 1 }
+fn text(s: str) -> str { ret s + "!" }
+pt far(1)
+'''; goal = '# improve lib.orb: far\nfixed fn reward() { n = 0 x = 0 while x < 20 { n = n - (far(x) != twice(x) + 1) x = x + 1 } ret n } fixed fn enough() { ret 0 }\n'
+    put(d, lib=lib, goal=goal); r = improve(d, 'goal', 20); same('ends', r[1:], ('', 0)); has('what it says', r[0], '^reward -20 -> 0 ', 'the old one is lib.orb~$'); new = got(d, 'lib.orb')
+    same('the goal', got(d, 'goal.orb'), goal); same('the rest', re.sub(r'^fn far\(x\) \{.*\}  #', 'fn far(x) { ret twice(x) }  #', new, flags=re.M), lib); same('it runs', sh([ORBIT, 'run', f'{d}/lib.orb']), ('3\n', '', 0))
+    put(d, goal=goal.replace('+ 1)', '+ 2)')); r = improve(d, 'goal', 20); has('again', r[0], '-> 0 ', 'the old one is lib.orb~2$'); same('the first', got(d, 'lib.orb~'), lib); same('the second', got(d, 'lib.orb~2'), new)
+@test
+def improves_a_program_without_a_goal():
+    """the same answers with less work, and nothing else changes: not what it prints, not the other functions, not the comments"""
+    prog = '''# all in the simplest way
+const STEP = 2, NAME = "abc"
+fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }   # a loop
+fixed fn slow(n) { i = 0 while i < n { i = i + 1 } ret i }
+fn cube(x) { r = 0 i = 0 while i < x { j = 0 while j < x { r = r + x j = j + 1 } i = i + 1 } ret r }
+fn main(rnd) { ret slow(rnd) * STEP }                  # better.orb has functions of these names itself
+fn half(x: float) -> float { i = 0 while i < 40 { x = x * 1.0 i = i + 1 } ret x / 2.0 }
+fn unused(x) { ret x * 1 } fn say(s: str) { pt s }
+$fuel = 5 i = 0 while i < 60 { $fuel = $fuel + sum(i) + cube(i) + main(i) i = i + 1 } say(NAME) pt $fuel, half(3.0), half(5.5), arg(1), arg(2)
+'''; d = folder(); put(d, prog=prog); r = improve(d, 'prog', 6, 'one', '2'); same('ends', r[1:], ('', 0)); new = got(d, 'prog.orb')
+    has('what it says', r[0], r'^better: prog.orb ran for .* called: sum \(60\) cube \(60\) main \(60\) half \(2\)$', r'^work 100 % -> \d\d?\.\d %', r'^sum\(0\.\.119\): the same answer in all 120 cases$', r'^cube\(0\.\.119\): the same answer in all 120 cases$', r'^the whole program: .* ms -> .* ms, the same output$')
+    same('what it prints', [sh([ORBIT, 'run', f'{d}/prog.orb{e}', 'one', '2']) for e in ('', '~')], [('abc\n3172435 1.500000 2.750000 one 2\n', '', 0)] * 2)
+    keep = [l for l in prog.split('\n') if not re.match('fn (sum|cube|main|half)', l)]; same('the rest', [l for l in new.split('\n') if l in keep], keep); has('comments', new, '# a loop$', '# better.orb has functions of these names itself$')
+    if float(re.search(r'^work 100 % -> ([\d.]+)', r[0], re.M)[1]) > 70: raise Fail('hardly anything found:\n' + r[0])
+@test
+def a_rare_case_is_not_lost():
+    """one answer in 200,000 is different, and the program never asks for it. Whoever stops the search early must not get a wrong version either"""
+    prog = 'fn f(n) { if n == 54321 { ret 7 } i = 0 while i < 20 { i = i + 1 } ret n + i }\ni = 0 s = 0 while i < 300 { s = s ^ f(i * 337) i = i + 1 }\npt s, f(1)\n'
+    def one(stop):
+        d = folder(); put(d, prog=prog)
+        try: r = improve(d, 'prog', 60 if stop else 5, timeout=stop or 60); has('what was compared', r[0], r'^f\(0\.\.201527\): the same answer in all 201,528 cases$')
+        except Fail as e:
+            if not stop: raise
+        put(d, use=got(d, 'prog.orb') + 'pt f(54321), f(54320), f(54322), f(0)\n'); same(f'stopped after {stop}', sh([ORBIT, 'run', f'{d}/use.orb'])[0].split('\n')[1:], ['7 54340 54342 20', '']); same('left', left_running(d), []); return got(d, 'prog.orb') != prog
+    with ThreadPoolExecutor(4) as pool: done = list(pool.map(one, [0, 3, 5]))
+    if not all(done[::2]): raise Fail(f'nothing found: {done}')
+@test
+def large_programs_and_links():
+    d = folder(); f = 'fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }\n'
+    put(d, big=f + ''.join(f'fn f{i}(p, q) {{ $x{i} = p[{i}] + q x = p + q y = x * 3 if y > {i} {{ ret x }} ret y - p }}\n' for i in range(1500)) + 'pt sum(40)\n', large=f + ('#' * 99 + '\n') * 21000 + 'pt sum(40)\n',
+        many=''.join(f'fn f{i}(x) {{ ret x + {i} }}\n' for i in range(300)) + 'fixed fn reward() { ret f1(1) }\n', names=f + ''.join(f'$v{i} = {i}\n' for i in range(120000)) + 'pt sum(40)\n')
+    os.mkdir(f'{d}/x'); os.symlink('../big.orb', f'{d}/x/link.orb'); old = got(d, 'big.orb'); r = improve(d, 'x/link', 3); same('ends', r[1:], ('', 0)); has('link', r[0], r'^sum\(0\.\.81\): the same answer in all 82 cases$', '^written to x/../big.orb, the old one is x/../big.orb~$')
+    same('the link', os.readlink(f'{d}/x/link.orb'), '../big.orb'); same('the rest', got(d, 'big.orb').split('\n')[1:], old.split('\n')[1:]); same('the old one', got(d, 'big.orb~'), old); same('it is new', got(d, 'big.orb') != old, True)
+    for name, want in ('large', 'large.orb is too large: more than 2 MB'), ('names', 'too many names: this program is too large'), ('many', 'more than 200 open functions. Name some of them in the first line of the goal'): same(name, improve(d, name, 1), ('', f'better: {want}\n', 1))
+@test
+def leaves_alone_what_does_more_than_compute():
+    def one(case):
+        s, want, left = case; d = folder(); put(d, prog=s); r = improve(d, 'prog', 1); has(s, r[0] + r[1], want); same(s, (got(d, 'prog.orb') == s, r[2]), (left, 1 if left else 0))
+    cases = [('fn shout(s: str) -> str { ret s + "!" } fn first(s: str) { ret s[0] } fn count(x) { $n = $n + x ret $n } fn at(p) { ret p[0] } fn pid(x) { ret sys(39) + x }\npt shout("a"), first("b"), count(1), at("12345678"), pid(1) > 1\n', 'no function in prog.orb only computes a number from numbers', 1),
+             ('fn twice(x) { ret x * 2 }\npt 1\n', 'no function that only computes was asked for anything', 1),
+             ('fn f(x) { ret x + 1 }\n\npt f(1)\ny = "a" + 1\n', r"^better: prog.orb, line 4: '\+' needs a string on both sides", 1), ('fn f(x) { ret x + 1 }\npt f(1), g(2)\n', "^better: prog.orb, line 2: function 'g' is never defined", 1),
+             ('fn f(x) { ret x + 0 }\ni = 0 while 1 { i = f(i) + 1 & 0xff }\n', r'did not end in this time.*\n(.*\n)*f\(0\.\.511\): the same answer in all 512 cases$', 0), ('fn f(x) { ret x + 0 }\npt f(1)\npoke(8, 1)\n', 'It crashed.*\n(.*\n)*^f\\(0..3\\): the same answer in all 4 cases$', 0),
+             ('fn f(x) { ret x + 0 } fn now() { t = alloc(16) sys(228, 1, t) ret t[1] }\npt f(1), now()\n', 'what it says is different every time', 0),
+             ('fn f(x) { ret x + 0 }\npt f(1), source("f")\n', '^nothing better found$', None)]
+    for c in cases[:-1]: one(c)
+    s, want, _ = cases[-1]; d = folder(); put(d, prog=s); r = improve(d, 'prog', 1); has(s, r[0], want); same('the file', got(d, 'prog.orb'), s)      # another source is another output
+@test
+def says_what_is_wrong_with_a_goal():
+    d = folder(); put(d, lib='fn f(x) { ret x } fn odd(x) { rewrite "fn f(x) { ret 1 }" }\n', bad='fn f(x) { ret x }\npt f(1)\n# and\nfn g(x) { ret "a" + x }\n')
+    for s, want in [('fn f(x) { ret 1 }\nfixed fn reward() { ret peek(8) }\n', 'reward\\(\\) has no value: it crashes or never ends'), ('fn f(x) { ret 1 }\nfixed fn reward() { while 1 { x = f(1) } }\n', 'reward\\(\\) has no value: it crashes or never ends'),
+                    ('fn f(x) { ret 1 }\n\nfixed fn reward() { ret f(1) + g(1) }\n', "goal.orb, line 3: function 'g' is never defined"), ('fixed fn f(x) { ret 1 }\nfixed fn reward() { ret f(1) }\n', 'no open function in goal.orb'), ('# improve lib.orb: g\nfixed fn reward() { ret 1 }\n', 'no open function in lib.orb'),
+                    ('# improve lib.orb: odd\nfixed fn reward() { ret 1 }\n', 'cannot change fn odd\\(x\\)'), ('# improve lib.orb: f\n\nfixed fn reward() { ret f(1) + g(1) }\n', "goal.orb, line 3: function 'g' is never defined"),
+                    ('# improve bad.orb: f\nfixed fn reward() { ret 1 }\n', "bad.orb, line 4: '\\+' needs a string on both sides"), ('# improve none.orb: f\nfixed fn reward() { ret 1 }\n', 'cannot read none.orb')]:
+        put(d, goal=s); r = improve(d, 'goal', 1); same(s, r[2], 1); has(s, r[1], '^better: .*' + want)
+    for args in [], ['x.orb', '0'], ['x.orb', 'abc']: r = sh([ORBIT, 'run', better, *args], cwd=d); same(str(args), (r[0], r[2]), ('', 1)); has(str(args), r[1], 'usage: ')
+    r = sh([ORBIT, 'run', better, 'x.orb'], cwd=d); same('no file', r, ('', 'better: cannot read x.orb\n', 1))
+@test
+def new_code_is_locked_in():
+    """a version that would get its reward for deleting files, for writing or for a signal does not get to do it"""
+    d = folder(); open(f'{d}/victim', 'w').write('here'); put(d, goal=f'''fn f(x) {{ ret 1 }}
+fixed fn reward() {{ n = f(1) if n > 5 {{ sys(87, "{d}/victim") }} if n > 5 && n % 4 == 1 {{ fd = sys(2, "{d}/new", 0x41, 0644) }} if n > 5 && n % 4 == 2 {{ sys(62, sys(110), 9) }} if n > 5 && n % 4 == 3 {{ sys(1, 1, "out\\n", 4) }} if n > 9 {{ ret 9 }} ret n }}
+'''); r = improve(d, 'goal', 2); same('ends', r[1:], ('', 0)); same('the files', sorted(os.listdir(d)), ['goal.orb', 'goal.orb~', 'victim']); has('it goes on', r[0], '^reward 1 -> 5 ', ' [1-9][0-9,]* workers started again'); same('no output', '\nout\n' in r[0], False); same('left', left_running(d), [])
+@test
+def claims_are_tried_before_they_are_believed():
+    """after 300 versions this reward gives everything 100 more, but only in the process where that happened"""
+    d = folder(); put(d, goal='fn f(x) { ret 1 }\nfixed fn reward() { $asked = $asked + 1 ret (f(1) & 15) + ($asked > 300) * 100 }\n'); r = improve(d, 'goal', 3)
+    same('ends', r[1:], ('', 0)); has('what it believes', r[0], '^reward 1 -> 15 ', ' [1-9][0-9,]* claims not confirmed$')
+@test
+def crashes_and_endless_loops_are_only_bad_versions():
+    d = folder(); put(d, goal='''fn sum(p, n) { s = 0 i = 0 while i < n { s = s + p[i] - 1 i = i + 1 } ret s }
+$p = alloc(80) i = 0 while i < 10 { $p[i] = i * i + 1 i = i + 1 }
+fixed fn reward() { good = 0 n = 0 while n < 10 { want = 0 i = 0 while i < n { want = want + $p[i] i = i + 1 } good = good + (sum($p, n) == want) n = n + 1 } ret good } fixed fn enough() { ret 10 }
+'''); r = improve(d, 'goal', 20); same('ends', r[1:], ('', 0)); has('found', r[0], '^reward 1 -> 10 ')
+    put(d, goal='fn f(p, n) { ret p[n] }\n$p = alloc(80)\nfixed fn reward() { ret (f($p, 3) == 0) + (f($p, 5) == 1) }\n'); r = improve(d, 'goal', 2); same('ends', r[1:], ('', 0)); has('crashes', r[0], '^[1-9][0-9,]* crashed')
+@test
+def does_not_overwrite_what_somebody_else_wrote():
+    d = folder(); s = 'fn f(x) { ret 1 }\nfixed fn reward() { ret f(1) & 0xffffff }\n'; put(d, goal=s); t = threading.Timer(2, lambda: put(d, goal=s + '# mine\n')); t.start()
+    r = improve(d, 'goal', 4); same('stops', r[2], 1); has('why', r[1], 'goal.orb has changed in the meantime.*goal.orb.new'); same('the file', got(d, 'goal.orb'), s + '# mine\n'); same('the new version is there', 'fixed fn reward' in got(d, 'goal.orb.new'), True); same('left', left_running(d), [])
+@test
+def who_stops_it_keeps_the_best_so_far():
+    d = folder(); put(d, goal='fn f(x) { ret 1 }\nfixed fn reward() { ret f(1) & 0xffffff }\n'); c = free.get()
+    try:
+        p = subprocess.Popen([ORBIT, 'run', better, 'goal.orb', '60'], cwd=d, stdout=subprocess.DEVNULL, preexec_fn=lambda: os.sched_setaffinity(0, {c})); until = time.time() + 20
+        while not os.path.exists(f'{d}/goal.orb~') and time.time() < until: time.sleep(.1)
+        time.sleep(.2); p.kill(); p.wait()
+    finally: free.put(c)
+    same('left', left_running(d), []); put(d, use=got(d, 'goal.orb') + 'pt reward() > 1\n'); same('it is better', sh([ORBIT, 'run', f'{d}/use.orb']), ('1\n', '', 0))
+@test
+def improves_itself():
+    """a second better.orb in the running one, with other habits, solves small problems"""
+    d = folder(); os.mkdir(f'{d}/goals'); shutil.copy(better, f'{d}/better.orb'); s = open(f'{root}/goals/self.orb').read().replace('RUNS = 256', 'RUNS = 32'); open(f'{d}/goals/self.orb', 'w').write(s)
+    r = improve(d, 'goals/self', 8); same('ends', r[1:], ('', 0)); has('it works', r[0], r'^reward -\d+ -> -\d+ ', r'^check: -\d+ -> -\d+$', r'^on cases it has never seen: -\d+ -> -\d+$'); same('its habits are part of it', 'habits' in r[0] or 'reward' in r[0], True)
+
+def main():
+    chosen = [t for t in tests if not sys.argv[1:] or any(a in t.__name__ for a in sys.argv[1:])]; bad = 0; lock = threading.Lock()
+    def one(t):
+        start = time.time()
+        try: t(); r = f'ok   {t.__name__.replace("_", " ")}'
+        except Fail as e: r = f'FAIL {t.__name__}: {e}'
+        except Exception as e: r = f'FAIL {t.__name__}: {type(e).__name__} {e}'
+        with lock: print(f'{r} ({time.time() - start:.1f} s)', flush=True)
+        return r.startswith('FAIL')
+    with ThreadPoolExecutor(os.cpu_count()) as pool: bad = sum(pool.map(one, chosen))
+    print(f'better tests FAILED: {bad} of {len(chosen)}' if bad else 'better tests ok'); sys.exit(bad > 0)
+if __name__ == '__main__': main()

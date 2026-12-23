@@ -1,0 +1,60 @@
+# improve ../better.orb: habits number_near fresh_number fresh_leaf fresh assignment fresh_statement
+#
+# better.orb improves itself: this puts a second better.orb into the running one, gives it small problems
+# and counts how many versions it has to try. Fewer is better. Names of better.orb mean that second one
+# here; what the second one takes from its own goal is called reward_, enough_ and so on.
+
+const RUNS = 256, MOST_TRIES = 6000
+fixed fn values(target: str, from, to) -> str {        # how far f(x) is from the target, for x from..to
+  ret "fixed fn reward_() { n = 0 x = " + str(from) + " while x <= " + str(to) + " { d = f(x) - (" + target + ") if d < 0 { d = -d } if d > 1000 || d < 0 { d = 1000 } n = n - d x = x + 1 } ret n } fixed fn enough_() { ret 0 }"
+}
+fixed fn pairs(target: str) -> str {                   # the same with two numbers
+  ret "fixed fn reward_() { n = 0 a = 0 while a < 7 { b = 0 while b < 7 { d = f(a, b) - (" + target + ") if d < 0 { d = -d } if d > 1000 || d < 0 { d = 1000 } n = n - d b = b + 1 } a = a + 1 } ret n } fixed fn enough_() { ret 0 }"
+}
+fixed fn exact(target: str, from, to) -> str {         # how many x from..to get the right answer
+  ret "fixed fn reward_() { n = 0 x = " + str(from) + " while x <= " + str(to) + " { n = n + (f(x) == (" + target + ")) x = x + 1 } ret n } fixed fn enough_() { ret " + str(to - from + 1) + " }"
+}
+$problems = alloc(8 * 32)
+fixed fn problem(text: str) { $problems[$known] = addr(text) $known = $known + 1 }
+# for reward(): a line, a square, the larger one, no sign, a sum and a power with a mistake in them, a sign, a divisor
+problem("fn f(x) { ret 0 } " + values("5 * x - 3", -6, 6))
+problem("fn f(x) { ret x } " + values("x * x + x", -5, 5))
+problem("fn f(a, b) { ret a } " + pairs("(a > b) * a + (a <= b) * b"))
+problem("fn f(x) { ret x } " + values("(x > 0) * 2 * x - x", -9, 9))
+problem("fn f(n) { s = 0 i = 0 while i < n { s = s + i i = i + 1 } ret s } " + values("x * (x + 1) / 2", 0, 9))
+problem("fixed fn power(b, n) { if n == 0 { ret 1 } ret b * power(b, n - 1) } fn f(b, n) { r = 0 while n > 0 { r = r * b n = n - 1 } ret r } " + pairs("power(a, b)"))
+problem("fn f(x) { ret 0 } " + exact("(x > 0) - (x < 0)", -12, 12))
+problem("fn f(x) { ret 0 } " + exact("x % 3 == 0", 1, 45))
+# for check(): another line, another square, the smaller one, a limit, a divisor and a count with a mistake, one bit, an order
+problem("fn f(x) { ret 0 } " + values("20 - 3 * x", -6, 6))
+problem("fn f(x) { ret x } " + values("x * x - 4", -4, 5))
+problem("fn f(a, b) { ret b } " + pairs("(a > b) * b + (a <= b) * a"))
+problem("fn f(x) { ret x } " + values("(x > 8) * 8 + (x <= 8) * x", 0, 20))
+problem("fixed fn divisor(a, b) { if b == 0 { ret a } ret divisor(b, a % b) } fn f(a, b) { while b { t = a % b a = t b = a } ret a } " + pairs("divisor(a, b)"))
+problem("fixed fn cross(x) { if x == 0 { ret 0 } ret x % 10 + cross(x / 10) } fn f(x) { s = 0 while x > 9 { s = s + x % 10 x = x / 10 } ret s } " + values("cross(x)", 0, 60))
+problem("fn f(x) { ret x } " + exact("(x & x - 1) == 0", 1, 70))
+problem("fn f(a, b) { ret 0 } " + pairs("(a > b) - (a < b)"))
+
+
+$_shared = alloc(2 * SLOT) $_luck = $_shared + LUCK * 8 $_alone = 1 $_quiet = 1
+fixed fn solve(k, s, most) {                           # how many versions it tries for problem k, counted double if it does not solve it
+  text = str_at($problems[k]) if rewrite text { ret most * 9 } $_home = text $_wanted = "" $_nhomes = 0 survey(0) learn_numbers(addr(text))
+  i = 0 while i < 80 { $_shared[i] = 0 i = i + 1 } p = slot(0) i = 0 while i < 80 { p[i] = 0 i = i + 1 } p = $_seen i = 0 while i < 65536 { p[i] = 0 i = i + 1 }
+  i = 0 while i < 2 * NOPS { $_ops[i] = 0 i = i + 1 } $_steps = 0 habits() seed(s * 7919 + 77) begin(addr(text)) n = search(most) if n >= most { n = most * 2 } undo() undo() ret n
+}
+# The effort for a problem is measured by what the first better.orb needed for it, on average over 300 runs: 1000 is as much.
+# Easy ones are mostly luck, so 1000 tries are added on both sides.
+$usual = alloc(8 * 32)
+fixed fn usual(k, n) { $usual[k] = n }
+usual(0, 3632) usual(1, 1235) usual(2, 6320) usual(3, 8656) usual(4, 178) usual(5, 194) usual(6, 4445) usual(7, 10508) usual(8, 1903) usual(9, 5867) usual(10, 6578) usual(11, 3763) usual(12, 10946) usual(13, 52) usual(14, 10123) usual(15, 10147)
+fixed fn sum(first, s, need) {                         # of RUNS runs. It stops when it is clearly worse than what is to beat
+  n = 0 i = 0 r = 4
+  while i < RUNS {
+    k = first + i % 8 n = n + (solve(k, s + i, MOST_TRIES) + 1000) * 1000 / ($usual[k] + 1000) i = i + 1
+    if i == r * r { if (n / i + need / RUNS) * r > 900 { ret -1 << 50 } r = r + 2 }
+  }
+  ret -n
+}
+fixed fn reward() { ret sum(0, 1, $need) }
+fixed fn check() { ret sum(8, 1000, -1 << 40) }
+fixed fn test() { ret sum(0, 5000, -1 << 40) + sum(8, 6000, -1 << 40) }

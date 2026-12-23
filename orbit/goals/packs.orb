@@ -1,0 +1,29 @@
+# Things of size 1 to 100 come one by one, and each has to go into a box of 100 at once. Which box?
+# priority() says how much it likes a box that has `left` room for a thing of size `size`; the highest wins.
+# The start is the classic answer, best fit: the box with the least room that is enough.
+fn priority(size, left) { ret -left }
+
+const THINGS = 2000, LISTS = 2
+fixed fn exp(x: float) -> float { r = 1.0 k = 20 while k > 0 { r = 1 + x / k * r k = k - 1 } ret r }
+fixed fn lists(seed, n) {                              # sizes with a Weibull distribution (shape 3, scale 45), as in the literature
+  p = alloc(8 * n * THINGS) limit = alloc(808) i = 0 x = seed
+  while i < 101 { z = float(i) / 45 z = z * z * z e = 0.0 if z < 12 { e = exp(z / -4) e = e * e e = e * e } limit[i] = int((1 - e) * 2147483648) i = i + 1 }
+  limit[100] = 1 << 31 i = 0
+  while i < n * THINGS { x = x ^ x << 13 x = x ^ (x >> 7 & 0x1ffffffffffffff) x = x ^ x << 17 r = x >> 32 & 0x7fffffff k = 1 while r >= limit[k] { k = k + 1 } p[i] = k i = i + 1 }
+  ret p
+}
+$train = lists(88172645463325252, LISTS) $test = lists(5551212, 20) $liked = alloc(8 * 101 * 101) $open = alloc(808)
+fixed fn ask() { s = 1 while s <= 100 { b = s while b <= 100 { $liked[s * 101 + b] = priority(s, b) b = b + 1 } s = s + 1 } }     # every answer once
+fixed fn boxes(p) {                                    # how many boxes one list needs
+  i = 0 while i < 100 { $open[i] = 0 i = i + 1 } $open[100] = 1 << 40 i = 0
+  while i < THINGS {
+    s = p[i] row = $liked + s * 808 b = s best = -1 << 63 to = 100
+    while b <= 100 { if $open[b] { v = row[b] if v > best { best = v to = b } } b = b + 1 }
+    $open[to] = $open[to] - 1 $open[to - s] = $open[to - s] + 1 i = i + 1
+  }
+  ret (1 << 40) - $open[100]
+}
+fixed fn least(p) { n = 0 i = 0 while i < THINGS { n = n + p[i] i = i + 1 } ret (n + 99) / 100 }       # fewer cannot be enough
+fixed fn over_least(p, n, stop) { ask() sum = 0 i = 0 while i < n && sum <= stop { q = p + i * 8 * THINGS sum = sum + boxes(q) - least(q) i = i + 1 } ret sum }
+fixed fn reward() { ret -over_least($train, LISTS, -$need) }
+fixed fn check() { ret -over_least($test, 20, 1 << 40) }
