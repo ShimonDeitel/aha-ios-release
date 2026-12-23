@@ -1,0 +1,70 @@
+# Damages the compiler it carries at random, hundreds of times in one process, and offers the
+# result to that same compiler. Whatever was refused must have changed nothing, whatever was tried
+# must have hurt nobody, and the compiler must go on working. Needs a compiler built from orbit.orb.
+$seed = 1                                          # tests/selfhost.py puts other numbers here
+fn rnd(n) { $seed = ($seed * 1103515245 + 12345) & 2147483647  ret ($seed >> 8) % n }
+
+struct P { a, x: float, s: str, next: P }
+fn a(n) { ret 0 }
+fn b(n, x: float) -> float { ret 0.0 }
+fn c(s: str) -> str { ret "" }
+fn d(p: P) { ret 0 }
+# the compiler at work: a bit of everything, and what the result does, as one string
+fixed fn work() -> str {
+  e = rewrite "
+    fn a(n) { t = 0 i = 0 while i < n { if i % 3 == 0 && i > 2 || i == 7 { t = t + i * i } else if i & 1 { t = t - i / 2 } else { t = t ^ 0x1f } i = i + 1 } ret t }
+    fn b(n, x: float) -> float { y = x * 2.5 if n > 3 { y = y + n } else { y = -y } while y < 100.0 { y = y + 7.25 } ret y }
+    函 c(s: str) -> str { r = \"\" i = len(s) 当 i > 0 { i = i - 1 r = r + cut(s, i, i + 1) } 返 r + str(1.5) + 'x' }
+    fn d(p: P) { t = 0 while p { t = t + p.a + int(p.x) + len(p.s) p = p.next } m = alloc(24) m[2] = t ret m[2] + peek(m + 16) }"
+  if e != 2 { ret "a mistake was not found" }      # str + number
+  e = rewrite "
+    fn a(n) { t = 0 i = 0 while i < n { if i % 3 == 0 && i > 2 || i == 7 { t = t + i * i } else if i & 1 { t = t - i / 2 } else { t = t ^ 0x1f } i = i + 1 } ret t }
+    fn b(n, x: float) -> float { y = x * 2.5 if n > 3 { y = y + n } else { y = -y } while y < 100.0 { y = y + 7.25 } ret y }
+    函 c(s: str) -> str { r = \"\" i = len(s) 当 i > 0 { i = i - 1 r = r + cut(s, i, i + 1) } 返 r + str(1.5) + 'x'[0] }"
+  if e == 0 { ret "another mistake was not found" }
+  e = rewrite "
+    fn a(n) { t = 0 i = 0 while i < n { if i % 3 == 0 && i > 2 || i == 7 { t = t + i * i } else if i & 1 { t = t - i / 2 } else { t = t ^ 0x1f } i = i + 1 } ret t }
+    fn b(n, x: float) -> float { y = x * 2.5 if n > 3 { y = y + n } else { y = -y } while y < 100.0 { y = y + 7.25 } ret y }
+    函 c(s: str) -> str { r = \"\" i = len(s) 当 i > 0 { i = i - 1 r = r + cut(s, i, i + 1) } 返 r + str(1.5) + str('x') }
+    fn d(p: P) { t = 0 while p { t = t + p.a + int(p.x) + len(p.s) p = p.next } m = alloc(24) m[2] = t ret m[2] + peek(m + 16) }"
+  if e { ret "refused: " + why() }
+  ret str(a(20)) + "," + str(b(5, 1.25)) + "," + c("orbit") + "," + str(d(P(1, 2.5, "abc", P(4, 5.5, "de", 0))))
+}
+$names = "keywords word key keyhash functions built operators op place characters class digit setup keyword character number text rare next eat want hold back aside eb e32 e64 emit_bytes emit op3 jump set4 patch movimm fn_find const_find fn_slot find_struct add_struct in_library borrow find_var new_var load_to store fload_to fstore put_away keep_reg forget rewind_to label constant fconstant push spill drop in_tmp use_tmp unspill to_float coerce type_name args lib_slot call_slot libcall literal str_op to_str global global_value global_set builtin new_struct name named_constant peeks atom system_call deeper field element negated primary rcx_const to_rcx jump_false truth compared small divided by_constant fold float_op after_test int_op climb expr block char_out statement if_statement name_statement expression_statement core_call hook enter_unit rewriting nops prologue keep_regs finish signature give_types same_types function open_scope structure constants constant_value start_top definition define item guarded unit missing library_fn skip_block learn hoist builtins die die1 die2 die3 fail describe cat "
+fn name() -> str { i = rnd(len($names) - 1) while i > 0 && $names[i - 1] != ' ' { i = i - 1 } ret cut($names, i, find($names, " ", i)) }
+fn piece(i) -> str {                               # something to put in the wrong place
+  ret cut("{   }   (   )   \"   fn  if  ret while-   1.5 $s  $lib+ 1 == 0$here9999\\   #   \n   [0] .s  ,   !   ->  &&  \xff   改   函   $n  0   1   ret 0   = 0 $op  next()  ", i * 4, i * 4 + 4)
+}
+fn damage(s: str) -> str {
+  k = rnd(6)  x = rnd(len(s) + 1)  y = x + rnd(9)
+  if k == 0 { ret cut(s, 0, x) + cut(s, y, len(s)) }                          # drop some
+  if k == 1 { ret cut(s, 0, x) + piece(rnd(40)) + cut(s, x, len(s)) }         # insert
+  if k == 2 { ret cut(s, 0, y) + cut(s, x, len(s)) }                          # repeat some
+  if k == 3 { z = rnd(len(s) + 1) ret cut(s, 0, x) + cut(s, z, z + 9) + cut(s, y, len(s)) }   # copy from elsewhere
+  while x < len(s) && (s[x] < '0' || s[x] > '9') { x = x + 1 }                # another number
+  ret cut(s, 0, x) + str(rnd(12)) + cut(s, x + 1, len(s))
+}
+fn fail(what: str, s: str) { pt "FAILED:", what, "after offering:"  pt s  pt "why:", why()  sys(60, 1) }
+
+want = work()  if want != "879,102.375000,tibro1.500000120,34" { fail(want, "") }
+i = 0  held = 0  refused = alloc(80)
+while i < 2000 {
+  n = name()  good = source("core " + n)  if good == "" { fail("no source for", n) }
+  s = damage(good)  k = rnd(2)  while k { s = damage(s)  k = k - 1 }
+  size = codesize()
+  e = rewrite "core " + s + "\nfn never( { }"       # a unit that is wrong further on: no part of it may count
+  if e < 1 || e > 5 { fail("a broken unit got through", s) }
+  if codesize() != size || source("core " + n) != good { fail("a broken unit left something behind", s) }
+  # The changed compiler has to do its work and to accept the way back. Even then it is not kept: a
+  # check cannot see everything, such as a byte written behind the end of a string.
+  e = rewrite "core " + s try work() == want && (rewrite "core " + good) == 0 && work() == want && sys(60, 3) within 150
+  if e < 1 || e > 8 { fail("the trial went wrong", s) }
+  if find(why(), "exit code 3") > 0 { held = held + 1 } else { refused[e] = refused[e] + 1 }
+  if codesize() != size || source("core " + n) != good { fail("a trial left something behind", s) }
+  if rnd(4) == 0 && rewrite "core " + good { fail("the compiler refused its own source", good) }   # a new copy, made by the running one
+  if work() != want { fail("the compiler changed", s) }
+  i = i + 1
+}
+pt "did no harm", held, "refused for syntax", refused[1], "types", refused[2], "signature", refused[3], "undefined", refused[4], "limit", refused[5], "wrong", refused[6], "crash", refused[7], "time", refused[8]
+if held == 0 || refused[1] == 0 || refused[2] == 0 || refused[4] == 0 || refused[6] == 0 || refused[7] == 0 || refused[8] == 0 { fail("one kind never happened", "") }
+pt "corefuzz ok"

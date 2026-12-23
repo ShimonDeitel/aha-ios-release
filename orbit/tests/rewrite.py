@@ -4,28 +4,7 @@
    and as a binary from `build`, and must do exactly the same in both."""
 import os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
-ORBIT = os.path.abspath(os.environ.get('ORBIT', './orbit'))
-here = os.path.dirname(os.path.abspath(__file__))
-top = tempfile.mkdtemp(prefix='orbit-rewrite-')
-tests, count = [], [0]
-class Fail(Exception): pass
-def test(f): tests.append(f); return f
-def folder():
-    count[0] += 1; d = f'{top}/{count[0]}-{threading.get_ident()}'; os.mkdir(d); return d
-def sh(cmd, timeout=60, **k):
-    try: r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, **k)
-    except subprocess.TimeoutExpired: raise Fail(f'{cmd} still running after {timeout} s')
-    return r.stdout, r.stderr, r.returncode
-def same(what, got, want):
-    if got != want: raise Fail(f'{what}:\n--- got\n{str(got)[-3000:]}\n--- want\n{str(want)[-3000:]}')
-def build(src, name='prog'):
-    d = folder(); open(f'{d}/{name}.orb', 'w').write(src)
-    same('build', sh([ORBIT, 'build', f'{d}/{name}.orb', '-o', f'{d}/{name}']), ('', '', 0)); return f'{d}/{name}'
-def both(src, want, err=''):
-    """the program prints `want`, live and built, and its error output is `err`"""
-    b = build(src); want = want.strip('\n') + '\n'
-    same('orbit run', sh([ORBIT, 'run', b + '.orb']), (want, err, 0))
-    same('built binary', sh([b]), (want, err, 0)); return b
+from tools import *
 
 # ---------- A1: new source, computed at run time ----------
 @test
@@ -425,13 +404,6 @@ pt sys(61, 0 - 1, 0, 1, 0)''')                                        # wait for
     if state not in ('Z', 'gone'): raise Fail(f'trial {k} outlived its program: {state}')   # Z: dead, process 1 has not collected it yet
 
 # ---------- A5: without a compiler on the machine ----------
-def alone(binary, *more, keep=None):
-    """run it in a directory tree that holds this one file and nothing else: no compiler, no libraries, no /proc, no /dev"""
-    d = keep or folder()
-    if not keep: shutil.copy(binary, f'{d}/prog')
-    root = [] if os.geteuid() == 0 else ['unshare', '-r']          # chroot needs root, or a name space where we are root
-    if subprocess.run(root + ['chroot', '/', '/bin/true'], capture_output=True).returncode: raise Fail('chroot is not allowed here, so this could not be tested')
-    return d, sh(root + ['chroot', d, '/prog', *more])
 @test
 def A5_alone_in_an_empty_file_system():
     _, r = alone(build(GENERATIONS % 3000)); same('generations', (r[0].split('\n')[0], r[1], r[2]), ('3000 fn f(x) { ret x * 3 + 3000 }', '', 0))
@@ -450,6 +422,23 @@ def A5_the_compiler_is_only_carried_when_needed():
     small, big = (os.path.getsize(build(s)) for s in ('pt "hello" + str(5)', 'pt "hello" rewrite "fn f() { }"'))
     if small > 16384 or big > 300000: raise Fail(f'{small} and {big} bytes')
 
+@test
+def A5_programs_that_need_a_second_pass():
+    """something is used before its definition says that it is a string, so the first pass over the file ends with a mistake"""
+    both('''fn f() { ret 1 }
+pt why() + ".", rewrite "fn f() { ret 2 }"
+s = later() + "b"
+pt s, f(), rewrite "fn f() { ret 4 }", f()
+fn later() -> str { ret "a" }''', '. 0\nab 2 0 4')
+@test
+def A5_when_force_skips_the_first_rewrite():
+    d = folder(); open(f'{d}/a.orb', 'w').write('''fn f() { ret 1 }
+x = (rewrite "fn f() { ret 2 }") + "a"
+fn g() { ret rewrite "fn f() { ret 3 }" + 1 }
+fn h() { ret rewrite "fn f() { ret 4 }" }
+pt h(), f(), rewrite "fn f() { ret 5 }", f()''')
+    sh([ORBIT, 'build', '--force', f'{d}/a.orb', '-o', f'{d}/a'])
+    for how in [ORBIT, 'run', '--force', f'{d}/a.orb'], [f'{d}/a']: r = sh(how); same(how[0], (r[0], r[2]), ('0 4 0 5\n', 0))
 # ---------- A6: saving ----------
 COUNTER = '''# counts its own starts
 fn starts() { ret 0 }
@@ -500,6 +489,14 @@ def A6_keeps_name_mode_and_links():
     b = build(COUNTER); os.chmod(b, 0o741); os.symlink(b, b + '-link')
     same('through a link', sh([b + '-link'], cwd='/'), ('1 0 0 \n', '', 0)); same('again', sh(['./prog'], cwd=os.path.dirname(b)), ('2 0 0 \n', '', 0))
     same('mode and link', (oct(os.stat(b).st_mode & 0o7777), os.path.islink(b + '-link')), ('0o741', True))
+@test
+def A6_first_used_by_a_rewrite():
+    """nothing in the program asks for its source or saves it: that comes with a new version, whose top-level code does it at once"""
+    src = 'fn f() { ret 1 }\npt rewrite "fn f() { ret f0() + 1 } fn f0() { ret 5 } pt save(), why(), len(source())", why(), f()\n'
+    b = build(src); new = 'fn f() { ret f0() + 1 }\n' + src.split('\n')[1] + '\nfn f0() { ret 5 }\n'; want = (f'0  {len(new)}\n0  6\n', '', 0)
+    for i in range(3):
+        same('orbit run', sh([ORBIT, 'run', b + '.orb']), want); same('built binary', sh([b]), want)
+        same('source file', open(b + '.orb').read(), new); same('text in the binary', new.encode() in open(b, 'rb').read(), True)
 @test
 def A6_twice_in_one_run():
     b = build(COUNTER + 'rewrite "fn starts() { ret 50 }" pt save()\n')
@@ -607,15 +604,4 @@ for seed in range(1, 5):
     def one(seed=seed): kill_at_random(seed)
     one.__name__ = f'A6_killed_at_random_moments_{seed}'; test(one)
 
-# ---------- run them ----------
-def run(f):
-    t = time.time()
-    try: f(); return f'ok   {f.__name__.replace("_", " ")} ({time.time()-t:.1f} s)'
-    except Fail as e: return f'FAIL {f.__name__}: {e}'
-    except Exception as e: return f'FAIL {f.__name__}: {type(e).__name__}: {e} (line {e.__traceback__.tb_next.tb_lineno})'
-chosen = [f for f in tests if not sys.argv[1:] or any(w in f.__name__ for w in sys.argv[1:])]
-bad = 0
-with ThreadPoolExecutor(os.cpu_count()) as pool:
-    for line in pool.map(run, chosen): print(line, flush=True); bad += line.startswith('FAIL')
-shutil.rmtree(top)
-print('rewrite tests ok' if not bad else f'rewrite tests FAILED: {bad} of {len(chosen)}'); sys.exit(bad > 0)
+run_tests('rewrite tests')

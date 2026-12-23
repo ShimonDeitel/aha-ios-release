@@ -730,7 +730,8 @@ static int primary(void) {
     if (eat("-")) {
         size_t at = len; int ty = primary(); if (ty==STR) coerce(ty,INT);
         if (ty>=STRUCT) die("a struct is not a number");
-        if (ty==FLOAT) E("\x48\xb8\0\0\0\0\0\0\0\x80\x66\x48\x0f\x6e\xc8\x66\x0f\x57\xc1");
+        if (ty==FLOAT && fc.at==at && fc.end==len) { int64_t b = fc.bits; rewind_to(at); fconstant(b ^ INT64_MIN); }
+        else if (ty==FLOAT) E("\x48\xb8\0\0\0\0\0\0\0\x80\x66\x48\x0f\x6e\xc8\x66\x0f\x57\xc1");
         else if (lc.at==at && lc.end==len) { int64_t v = lc.val; rewind_to(at); constant((int64_t)-(uint64_t)v); }
         else E("\x48\xf7\xd8");
         return ty;
@@ -1049,7 +1050,8 @@ static void constants(void) {
     do {
         next(); if (tk.t!=T_ID) die("expected a name for the constant");
         const char *name = tk.s; int nl = tk.n, at = errline; next(); want("=");
-        size_t begin = len, strings = nlit; forget(); int ty = expr(); int64_t v = lc.val;
+        size_t begin = len, strings = nlit; forget(); int ty = expr(), here = errline; int64_t v = lc.val;
+        errline = at;                                         /* the next token may be on another line */
         if (fc.at==begin && fc.end==len) v = fc.bits; else if (lc.at!=begin || lc.end!=len) die("'%.*s' needs a value that is known when it is compiled", nl, name);
         rewind_to(begin); const char *end = tk.s; while (end>name && (end[-1]==' ' || end[-1]=='\t' || end[-1]=='\r' || end[-1]=='\n')) end--;
         int c = const_find(name,nl);
@@ -1058,6 +1060,7 @@ static void constants(void) {
             c = nconst++; consts[c] = (Const){name,name,nl,end-name,ty,at,v}; enter(name,nl,-1-c);
         } else if (consts[c].ty!=ty || (ty==STR ? !same_text(consts[c].v,v) : consts[c].v!=v)) die("'%.*s' has another value since line %d", nl, name, consts[c].line);
         else nlit = strings;                                  /* saying the same again is fine */
+        errline = here;
     } while (isop(","));
 }
 typedef struct { const char *s[MAXARG]; int n[MAXARG], count, rty; int16_t ty[MAXARG]; } Params;
@@ -1141,7 +1144,7 @@ static void guarded(int top) {
     if (!__builtin_setjmp(here)) { item(top); recover = outer; return; }
     show();
     recover = outer; sc = scope; sc->n = vars0; sc->ni = ni0; sc->nf = nf0; sc->nest = nest0; sc->rets = rets0;
-    waiting[0] = waiting[1] = 0; rewind_to(len0); top_at = top0;
+    waiting[0] = waiting[1] = 0; rewind_to(len0); if (rt_ccall>=len) rt_ccall = 0; top_at = top0;
     src = s0; tk = t0; line = line0; errline = err0; prevline = prev0;
     int depth = 0, was = problems;
     do {                                                      /* skip the line and any block it opens */
@@ -1293,7 +1296,7 @@ static void hoist(const char *text) {
 static int attempt(const char *text, int first_hoist, size_t *entry) {
     void *here[5]; recover = here;
     base.len = len; base.nlit = nlit; base.nfn = nfn; base.nstruct = nstruct; base.nconst = nconst; nundo = 0; waiting[0] = waiting[1] = 0;
-    if (!__builtin_setjmp(here)) { if (first_hoist) hoist(text); *entry = unit(text); recover = NULL; nundo = 0; return 0; }
+    if (!__builtin_setjmp(here)) { if (first_hoist) hoist(text); *entry = unit(text); recover = NULL; nundo = 0; msg[0] = 0; return 0; }
     recover = NULL; lib = 0; sc = NULL; quiet = 0; rollback(); return errcode;
 }
 static int compile(const char *text, size_t *entry) {
@@ -1701,6 +1704,7 @@ __attribute__((used)) static void main_(long *sp) {
     uint64_t entry; long argc = *sp; char **argv = (char**)sp+1;
     asm volatile("mov %%rsp,%%rbx\n\tmov %[top],%%rsp\n\tcall *%[f]\n\tmov %%rbx,%%rsp"   /* compile on the compiler's own stack */
         : "=a"(entry), "+D"(argc), "+S"(argv) : [f]"r"(compile_file), [top]"r"(STACK_TOP) : "rbx","rcx","rdx","r8","r9","r10","r11","memory","cc");
+    if (!carries) for (int r=R_FNS;r<NREGION;r++) S3(SYS_munmap,region[r].at,region[r].cap,0);   /* then the program is alone, as in a built binary */
     asm volatile("mov %0,%%rsp\n\tjmp *%1" :: "r"(args_from), "r"(entry)); __builtin_unreachable();
 }
 asm(".globl _start\n_start:\n\tmov %rsp,%rdi\n\tand $-16,%rsp\n\tcall main_\n");

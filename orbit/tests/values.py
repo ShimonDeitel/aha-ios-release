@@ -1,7 +1,8 @@
 """Strings, global variables and float literals. Usage: values.py [seed]; ORBIT=path picks another compiler.
    1) decimal numbers must become the same 64 bits as in Python, down to the last one
    2) random string operations must give what the same operations on Python bytes give
-   3) global variables, and the messages for mistakes with strings and globals"""
+   3) global variables, and the messages for mistakes with strings and globals
+   4) constants, characters, the command line"""
 import os, random, shutil, struct, subprocess, sys, tempfile
 from fractions import Fraction
 rnd = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
@@ -90,5 +91,30 @@ for src, message in {
     'pt cut("abc", 1)': 'cut takes 3 argument(s)', 'pt len(5)': 'this needs a string; convert with str(x)', 'fn len(x) { }': "'len' is built in", 'if "a" { }': 'this is a string, not a number',
     'rewrite 5': 'rewrite needs a string of Orbit source', 'pt "abc"["x"]': 'this is a string, not a number', '$x.y = 5': "'.' needs a struct value"}.items():
     err = orbit(src)[1]; check(src, err, f'orbit: line {1 + src.count(chr(10))}: {message}\n' if message else '')
+# ---------- 4) constants, characters, the command line ----------
+check('constants', orbit('''
+pt SIZE, HALF, TEXT, LETTER, MORE, twice(SIZE)               # they count from the start of the file
+const SIZE = 3 * (4 + 1), HALF = -0.5,
+  TEXT = "a\\"b", LETTER = 'a' + 1, MORE = SIZE << 4 | 1, MASK = 0x80000000 - 1
+fn twice(n) { SIZE2 = n & MASK ret SIZE2 * 2 }
+fn hide(SIZE) { MASK = SIZE + 1 ret MASK }                   # a parameter or a variable of the same name hides them
+const SIZE = 15                                              # saying the same again is fine
+恒 NEG = -SIZE  const LESS = SIZE < 20, HALVED = SIZE >> 1, FLIP = HALF, BACK = -FLIP
+pt NEG, len(TEXT), MASK, LESS, HALVED, BACK, hide(1), "abc"[1] == 'b', '\\n' + '\\\\' + '\\\'' + '\\x41' + '"', ' ', '#', '{'
+s = "abc" pt str_at(addr(s)) == s, str_at(addr(s)) + "d", len(串(addr("")))
+'''), (b'15 -0.500000 a"b 98 241 30\n-15 3 2147483647 1 7 0.500000 2 1 240 32 35 123\n1 abcd 0\n', ''))
+for src, message in {
+    'const A = 1.5 * 2.0': "'A' needs a value that is known when it is compiled", 'const A = "a" + "b"\nx = 1': "'A' needs a value that is known when it is compiled", 'const A = B\nx = 1': "unknown variable 'B'",
+    'const A = 7 / 2\nx = 1': "'A' needs a value that is known when it is compiled", 'const A = f()\nfn f() { ret 1 }': "'A' needs a value that is known when it is compiled", 'const A = 1 const A = 2\nx = 1': "'A' has another value since line 1", 'const A = 1 const A = 1.0': "'A' has another value since line 1",
+    'const A = "x" const A = "y"': "'A' has another value since line 1", 'const A = "x" const A = "x"': None, 'const 5 = 1': 'expected a name for the constant', 'const A = 5,': 'expected a name for the constant', 'const A 5': "expected '='",
+    'fn f() { const A = 1 }': 'definitions go at the top level', "pt ''": "expected one character between quotes, like 'a'", "pt 'ab'": "expected one character between quotes, like 'a'", "pt 'é'": "expected one character between quotes, like 'a'",
+    'pt arg()': 'arg takes 1 argument(s)', 'pt arg("a")': 'this is a string, not a number', 'pt str_at("a")': 'this is a string, not a number', 'fn arg(n) { }': "'arg' is built in"}.items():
+    check(src, orbit(src)[1], f'orbit: line 1: {message}\n' if message else '')
+prog = 'i = 0 while arg(i) != "" { pt i, 参(i), len(arg(i)) i = i + 1 } pt arg(-1) + "|" + arg(9999999) + "|"\n'; open(d+'/t.orb', 'w').write(prog)
+subprocess.run([ORBIT, 'build', d+'/t.orb', '-o', d+'/t'])
+for name, how in ('run', [ORBIT, 'run', d+'/t.orb']), ('built', [d+'/t']):
+    out = subprocess.run(how + ['a', '--force', 'x y', '-o', 'é', '', 'z'], capture_output=True).stdout.decode()
+    check(f'arguments, {name}', out, f'0 {how[-1]} {len(how[-1])}\n1 a 1\n2 --force 7\n3 x y 3\n4 -o 2\n5 é 2\n||\n')
+check('source() of a program that never rewrites', orbit('pt source()  # é\n'), ('pt source()  # é\n\n'.encode(), ''))
 shutil.rmtree(d)
 print('values ok' if not bad else f'values FAILED: {bad}'); sys.exit(bad > 0)
