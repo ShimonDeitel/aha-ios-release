@@ -125,17 +125,18 @@ can also be run alone:
 - `tests/values.py`: float literals must give the same 64 bits as in Python, and 1,500
   random string operations the same bytes.
 - `tests/rewrite.py`: programs that rewrite and save themselves, live and built. They are
-  given broken, crashing, endless and hostile candidates, and are killed at every system
-  call of a save.
+  given broken, crashing, endless and hostile candidates. At every system call of a trial
+  and of a save, one after the other, the process is killed or the call fails.
 - `tests/selfhost.py`: `orbit.orb` compiles itself to the same bytes, gives the same answers
   as `orbit.c` for 6,000 damaged programs and 320 random programs that rewrite themselves,
-  and keeps its promises when a running program changes it, 8,000 times at random.
+  and keeps its promises when a running program changes it, 8,000 times at random. After
+  such changes, every file that `save()` accepts must be able to go on.
 
 Then everything except the last one runs again with the compiler that `orbit.orb` has
 built of itself.
 
-`fuzz.py` and `values.py` take a number for a different random set. `ORBIT=path` tests
-another compiler binary.
+`fuzz.py` and `values.py` take a number for a different random set, the other two take parts
+of the names of tests. `ORBIT=path` tests another compiler binary.
 
 ## Not there yet
 

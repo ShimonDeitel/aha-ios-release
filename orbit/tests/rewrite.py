@@ -389,6 +389,23 @@ while len(s) { $e = 0 while !$e { $e = rewrite s } s = cut(s, 0, len(s) / 2) } c
 1
 5 program too large 0 2 0 1
 5 the source is too large 5 1 5 1''')
+@test
+def A3_a_refused_rewrite_uses_nothing_up():
+    """its names are free again, and it takes no room in any table, however often it is repeated"""
+    both(r'''pt rewrite "struct Q { a } const K = 1 $g: str fn q() { ret 1 } x = )", rewrite "struct Q { a, b } const K = \"k\" $g: float fn q(x: Q) -> str { $g = 1.5 ret K + str(x.b) + str($g) }"
+rewrite "pt q(Q(1, 2))"
+fn many(a: str, from, to, b: str) -> str { r = "" while from < to { s = "" k = from from = from + 100 while k < from { s = s + a + str(k) + b k = k + 1 } r = r + s } ret r }
+fn often(a: str, n, b: str) {                          # three times refused, each time with other names, and then it is right
+  i = 0 e = 0 while i < 3 { e = e + rewrite many(a, i * n, i * n + n, b) + "x = )" i = i + 1 } pt e, rewrite many(a, i * n, i * n + n, b)
+}
+often("struct S", 3000, " { a }\n") often("const C", 30000, " = 5\n")
+fn first() -> str { ret "" } fn next() -> str { ret "" }
+e = rewrite "fn first() -> str { ret \"first\" } x = )" + "fn next() -> str { ret \"next\" }" i = 0 while i < 9 { e = e + rewrite "x = \"0123456789 0123456789 0123456789\" x = )" i = i + 1 }
+pt e, rewrite "fn first() -> str { ret \"first\" }", rewrite "x = \"0123456789 0123456789 0123456789\" x = )", rewrite "fn next() -> str { ret \"next\" }", addr(next()) - addr(first())''', '''1 0
+k21.500000
+3 0
+3 0
+10 0 1 0 16''')          # 5 bytes of text, a zero byte and the length of the next one: nothing of what was refused is between them
 FUZZ = open(f'{here}/selffuzz.orb').read()
 def fuzz(seed):
     if FUZZ.count('$seed = 1 ') != 1: raise Fail('no place for the seed')
@@ -605,12 +622,13 @@ pt h(), f(), rewrite "fn f() { ret 5 }", f()''')
 # ---------- A6: saving ----------
 @test
 def A4_disturbed_at_every_system_call():
-    """whatever fails or is killed in a trial: nothing gets out of it, the program goes on, what it is told is true, and the next trial works"""
+    """whatever fails or is killed in a trial: nothing gets out of it, the program goes on, what it is told is true, and the next
+       trial works. The tracer makes every call slow, so the time limits are long"""
     b = build('''fn v() { ret 0 }
 fn outside() { fd = sys(2, "made", 0x41, 0644) ret 2 }
-e = rewrite "fn v() { pt \\"inside\\" ret 1 }" try v() == 1
-e2 = rewrite "fn v() { pt \\"inside\\" ret outside() }" try v() == 2
-e3 = rewrite "fn v() { pt \\"inside\\" ret 3 }" try v() == 3
+e = rewrite "fn v() { pt \\"inside\\" ret 1 }" try v() == 1 within 60000
+e2 = rewrite "fn v() { pt \\"inside\\" ret outside() }" try v() == 2 within 60000
+e3 = rewrite "fn v() { pt \\"inside\\" ret 3 }" try v() == 3 within 60000
 pt e, e2, e3, source("v")
 '''); told = []
     def judge(k, who, name, how, r, d):
@@ -752,8 +770,9 @@ def A6_is_on_disk_before_it_replaces_the_old_file():
 def kill_at_random(seed):
     """saves as fast as it can and is killed at some moment, many times over"""
     rnd = random.Random(seed); src = 'fn v() { ret 0 }\nn = v()\nwhile 1 { n = n + 1 rewrite "fn v() { ret " + str(n) + " }" if save() { pt why() } }\n'
-    b = build(src); path = b + '.orb' if seed % 2 else b; how = [ORBIT, 'run', path] if seed % 2 else [path]; seen = -1
-    for i in range(60):
+    b = build(src); path = b + '.orb' if seed % 2 else b; how = [ORBIT, 'run', path] if seed % 2 else [path]; seen = -1; i = 0; end = time.time() + 60
+    while i < 60 or seen < 20 and time.time() < end:           # a busy machine saves fewer versions in the same time
+        i += 1
         p = subprocess.Popen(how, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True); time.sleep(rnd.uniform(.001, .06))
         p.kill(); out = p.communicate()[0]; same('output', out, '')
         for f in [f for f in os.listdir(os.path.dirname(path)) if f.endswith('.tmp')]:   # complete, or it would not start

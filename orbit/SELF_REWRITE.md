@@ -34,7 +34,7 @@ As a statement of its own, a refused `改` prints the reason to stderr and the p
 | Code | Meaning | Code | Meaning |
 |---|---|---|---|
 | 1 | syntax | 6 | the check did not hold |
-| 2 | types | 7 | the candidate crashed or ended the process |
+| 2 | types | 7 | the candidate crashed or ended the process; the new file failed its test start |
 | 3 | changed signature or struct; fixed or built-in function | 8 | still running after the time limit |
 | 4 | unknown function, variable, type or field | 9 | the system refused: no trial or no save possible |
 | 5 | too large or nested too deeply | | |
@@ -66,20 +66,21 @@ compiler made of Orbit functions, and the program can read and replace these lik
   effect together and the tables of words and operators are filled again. If the new
   tables are refused, all of it goes back.
 - **Let the check compile something**, like `works()` above. What it rewrites is gone with
-  the copy. A change of the compiler without `try` is allowed, as for any function, but
-  a program with a broken compiler cannot repair it. It has to start again from its file.
-- **What protects the program is fixed.** 59 of the 258 functions cannot be replaced:
-  those that undo a refused rewrite, run and judge a trial, and save. A test makes sure
-  that they use only each other and the compiler's normal entry points.
-- **`save()` keeps the change.** The changed compiler goes into the binary, with its
-  source, and the program is compiled with it. So the saved source may use the new syntax.
+  the copy. A change of the compiler without `try` is allowed, as for any function.
+- **What protects the program is fixed.** 73 of the 273 functions cannot be replaced:
+  those that undo a refused rewrite, run and judge a trial, test a new file, and save. A
+  test makes sure that they use only each other and the compiler's normal entry points.
+- **`save()` keeps the change if the new file can go on.** The changed compiler goes into
+  the binary, with its source, and the program is compiled with it. So the saved source may
+  use the new syntax. A file that could not start, rewrite or save any more is refused
+  with code 7, and the old one stays.
 
 ## The compiler compiles itself
 
 `make self` builds `orbit.orb` with the compiler in C, then with the result, then with the
 result of that, and compares the last two. GCC checks itself in the same way: a difference
 "normally indicates that the stage2 compiler has compiled GCC incorrectly" [7]. Here even
-the first is the same, 225,936 bytes, because both compilers make the same code. The
+the first is the same, 254,656 bytes, because both compilers make the same code. The
 second one then has to pass all other tests in this folder, the random ones included.
 
 `orbit.c` stays, for two reasons. The compiler can always be built from source, without a
@@ -116,8 +117,8 @@ above, `build` writes them all into the binary as they are. Other programs stay 
 
 **The compiler is also a library.** `orbit.orb` is a program and, at the same time, the
 text from which it takes what other programs need. One that joins strings gets the function
-`cat`, and one that rewrites itself gets about 220 functions and the whole text. They have
-a name space of their own, so a program can use any name for its own functions.
+`cat`, and one that rewrites and saves itself gets 266 of the 273 functions and the whole
+text. They have a name space of their own, so a program can use any name for its own.
 
 **A save is one step.** The new text is the original file, comments included, with every
 rewritten function in the place of its old version and additions at the end. A child
@@ -127,24 +128,42 @@ of the saved text. It is written to a file without a name, flushed to disk, name
 is the complete old or the complete new version. If the file changed since the program
 started, the save is refused.
 
+**A changed compiler has to prove itself before it is saved.** A wrong one can make a file
+that no longer starts, or that starts but cannot rewrite or save. Nothing in the program
+could then bring it back. So after a change of the compiler, `save()` starts the new file
+once before the old one is replaced. The new file compares some calculated values with the
+right ones. Then it compiles and runs a small program that rewrites, tries and saves. What
+this saves must be the same file again, byte for byte, so the one after it can do the same.
+A filter like that of a trial surrounds all this: the calls that would change files do
+nothing and report success, and what is written arrives in memory. A crash, a wrong value,
+another file, or no answer within 2 seconds plus 10 times what the save has taken so far
+means code 7. A save without a change of the compiler skips the test.
+
 ## Measured
 
 `python3 bench/rewrite.py` on an Intel Xeon 2.1 GHz, 4 cores, Linux 6.18:
 
 | | orbit.c | orbit.orb |
 |---|---|---|
-| rewrite a one-line function | 0.4 to 0.5 µs | 1.0 to 1.2 µs |
-| read version N, make N+1 from its text, install it | 1.4 to 1.6 µs | 1.6 to 2.4 µs |
-| rewrite the compiler's table of operators | | 34 µs |
-| a trial with 0 MB / 100 MB / 1 GB of data in use | 0.4 / 2 / 15 ms | 0.6 / 2.5 / 20 ms |
-| save a built binary | 1 ms | 6 ms |
-| size of a binary that rewrites itself | 102 KB | 280 KB |
+| rewrite a one-line function | 0.4 to 0.6 µs | 0.7 to 1.2 µs |
+| read version N, make N+1 from its text, install it | 1.1 to 1.6 µs | 1.6 to 2.5 µs |
+| rewrite the compiler's table of operators | | 28 to 37 µs |
+| a trial with 0 MB / 100 MB / 1 GB of data in use | 0.4 / 2 / 17 ms | 0.5 / 2.5 / 16 ms |
+| save a built binary | 1 ms | 4 to 5 ms |
+| the same after a change of the compiler, with the test start | | 18 ms |
+| size of a binary that rewrites / and saves itself | 102 / 102 KB | 280 / 326 KB |
 | compile and run 1 million lines (median) | 0.14 to 0.17 s | 0.30 to 0.33 s |
 
 Code memory grows in a straight line: 72 bytes for each version of
 `fn f(x) { ret x * 3 + N }`, the same after 1,000 and after 1,000,000 versions. With source
 text and strings it is about 295 bytes. The 512 MB for code were full after about 7.4
 million versions. The next rewrite got code 5 and the program kept running.
+
+The test start against random damage: 8,000 programs changed one or two functions of their
+compiler at random and saved without trying them. 5,041 files passed, and each of them could
+start, rewrite and save again. 2,039 failed the test start. The other programs did not get
+that far. Before there was a test start, 315 of 2,000 such programs ended with a useless
+file. `tests/selfhost.py` repeats this with 400 programs.
 
 ## Why this design, and what was ruled out
 
@@ -158,16 +177,45 @@ million versions. The next rewrite got code 5 and the program kept running.
 | changing the fields of existing structs | GNU Smalltalk does it and warns that old objects "might happen to be initialized incorrectly" [4]. Use a new name |
 | a compiler library such as libtcc | libtcc also compiles "a C string containing the program" into memory [5], but it needs libc and does not undo a failed compile |
 | trying in the same process and catching the crash | a wrong candidate may have overwritten data before it crashes, and that cannot be undone |
-| trying in a separate, freshly started program | the check could not use the program's data |
+| trying in a separate, freshly started program | the check could not use the program's data. For a changed compiler, `save()` does it in addition |
 | adopting first and going back after a failure | systemd [6] does this for kernels, which cannot be tried any other way. A program may have given wrong answers by then. The second half of the idea is kept: Erlang makes a new release permanent only once it runs [3], and here `rewrite` and `save` are separate |
 | hooks for new keywords and operators | Perl calls an extension "whenever a possible keyword is seen" [11]. That opens only the places its authors thought of, and the extension is written in C. Here every part of the compiler is open except what protects the program |
 | macros | they combine what a language already has. A new operator with its own machine code, or a better optimizer, is out of reach |
 | the compiler only in Orbit | then a stored binary would be needed to build it, and nothing would check it |
 
+## What nothing catches
+
+All of the above makes sure that a candidate meets the check it was given, and that a saved
+file is complete and has a compiler that works. It does not know what the program is for.
+This is what a program can still do to itself:
+
+- **Save wrong code of its own.** After `rewrite "fn first() { ret peek(0) }"` and `save()`,
+  both answered with 0, the next start crashes. Without `try`, nobody has run the new code.
+  A test start does not either, because it could do something outside the program.
+- **Weaken its check.** A rewrite can replace a check together with the function it judges.
+  `fixed` prevents that. The functions that the check calls have to be fixed too.
+- **Deceive its check.** A candidate can find out that it is being tried or test-started and
+  behave well only then.
+- **Get wrong code from its compiler** where neither the check nor the test start looks. A
+  compiler that took `>=` between floats for `>` was saved, and the next version said that
+  2.0 >= 2.0 is false. Whoever changes a part of the language should let the check use it.
+- **Make its compiler worse**, but not wrong: slower code, or mistakes that are no longer
+  reported. One that accepted calls with too many arguments was saved.
+- **Weaken the test start.** `test_values` and `test_program` can be replaced, because a
+  changed language can need another test. The saving itself is still tested.
+- **Break the compiler it is running with**, by changing it without `try`. It cannot repair
+  that, since the broken one would compile the repair. The next rewrite can also hang. The
+  file is still good, so starting again helps.
+- **Go around everything.** `poke` can write over the code, the tables and what protects
+  them, and `sys` can delete the file.
+- **Use up its memory.** Old code and texts stay until the next start, see below. After
+  that every rewrite is refused with code 5. Saving and starting again helps.
+
+For most of these the remedy is outside the program: keep a copy of the last file that did
+its work well.
+
 ## Limits
 
-- A trial is a test, not a proof. What the check does not cover is not found, and a
-  candidate made to deceive could notice that it is being tried.
 - Only definitions are saved. Values, and top-level statements that came with a rewrite, are not.
 - The number and types of parameters, and the fields of a struct, cannot change. A struct
   that `--force` skipped has no fields, and that cannot change either. A check
@@ -176,6 +224,8 @@ million versions. The next rewrite got code 5 and the program kept running.
   compiled with `orbit.orb`. The compiler in C answers with code 3.
 - After a change of the compiler, a program started with `orbit run` cannot save (code 9):
   its file is source text for whatever compiler is installed. A built one can.
+- A compiler that makes something else each time, for example because it uses the clock,
+  cannot be saved: the test start compares files.
 - Expressions and blocks can be nested about 15,000 deep, less if the stack is limited to
   less than 8 MB.
 - Old code (512 MB), constants (206 MB) and source text (560 MB) are not freed until the
@@ -186,10 +236,12 @@ million versions. The next rewrite got code 5 and the program kept running.
 - A process killed between naming and renaming leaves a complete copy named `.tmp` beside
   the program. On file systems without unnamed files (`O_TMPFILE`) that copy can be
   incomplete. The program's own file is whole in every case.
-- A saved file keeps its name, owner and mode. Other hard links to it stay at the old
-  version, and access control lists and capabilities are lost.
+- "saving was interrupted" (code 9) can mean the old or the new version is in place. Either
+  is complete, and the program can save again.
+- A saved file keeps its name and mode, and its owner if the system permits that. Other hard
+  links to it stay at the old version, and access control lists and capabilities are lost.
 - The code memory of such a program is writable and executable. Systems that forbid this
-  cannot run it, and without seccomp every trial is refused.
+  cannot run it, and without seccomp every trial and every test start is refused.
 - A power failure was not tested. The order of the system calls (flush, rename, flush the
   directory) was.
 

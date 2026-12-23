@@ -1,7 +1,7 @@
 # Damages the compiler it carries at random, hundreds of times in one process, and offers the
 # result to that same compiler. Whatever was refused must have changed nothing, whatever was tried
 # must have hurt nobody, and the compiler must go on working. Needs a compiler built from orbit.orb.
-$seed = 1                                          # tests/selfhost.py puts other numbers here
+$seed = 1                                          # tests/selfhost.py puts other numbers here, and all functions of orbit.orb into $names
 fn rnd(n) { $seed = ($seed * 1103515245 + 12345) & 2147483647  ret ($seed >> 8) % n }
 
 struct P { a, x: float, s: str, next: P }

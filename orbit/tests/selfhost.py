@@ -373,10 +373,15 @@ pt rewrite "fn starts() { ret " + str(runs + 1) + " }", save(), why()
     d, r = alone(b); same('alone', r, ('4 1\n0  78125\n62 28 0 \n' + last, '', 0)); same('files', os.listdir(d), ['prog'])
     r = sh([orbit2, 'run', b + '.orb']); same('source file', (r[0].split('\n')[-2], r[2]), ('0 9 a program that has changed its compiler can only be saved as a built one', 0)); same('left alone', open(b + '.orb').read(), src)
 DAMAGE = open(f'{here}/corefuzz.orb').read()
+REPLACEABLE = [n for n in re.findall(r'(?m)^fn (\w+)\(', text) if n not in ('command_line', 'launch', 'later', 'stack_limit')]     # those are only for the compiler as a program
+def damage_with(seed, code):
+    """corefuzz.orb with this seed, for all functions that a program can replace"""
+    code, n = re.subn(r'(?m)^\$seed = 1 .*$', f'$seed = {seed}', code); code, k = re.subn(r'(?m)^\$names = ".*$', '$names = "' + ' '.join(REPLACEABLE) + ' "', code)
+    if (n, k) != (1, 1): raise Fail('corefuzz.orb has no place for the seed or the names')
+    return code
 for seed in range(1, 5):
     def f(seed=seed):
-        if DAMAGE.count('$seed = 1 ') != 1: raise Fail('no place for the seed')
-        b = build(DAMAGE.replace('$seed = 1 ', f'$seed = {seed} ')); out, err, code = sh([b] if seed % 2 else [orbit2, 'run', b + '.orb'], timeout=120)
+        b = build(damage_with(seed, DAMAGE)); out, err, code = sh([b] if seed % 2 else [orbit2, 'run', b + '.orb'], timeout=120)
         if code or err or not out.endswith('corefuzz ok\n'): raise Fail(f'seed {seed}: exit {code}\n{out[-1500:]}{err[-500:]}')
     f.__name__ = f'B2_random_damage_to_its_compiler_{seed}'; test(f)
 @test
@@ -603,9 +608,9 @@ def B2_a_test_start_can_be_interrupted_and_can_fail_anywhere():
 def damage_and_save(seed):
     """Random damage to one or two functions of the compiler, adopted without a trial, then save(). Many programs do
        not get that far, or go on with a compiler that does odd things: so each has a process name space of its own."""
-    names = [m for m in re.findall(r'(?m)^fn (\w+)\(', text) if m not in ('command_line', 'launch', 'later', 'stack_limit')]; tail = '} else if len(arg(1)) {'; own = ['unshare', *([] if os.geteuid() == 0 else ['-r']), '-p', '-f', '--kill-child']
+    tail = '} else if len(arg(1)) {'; own = ['unshare', *([] if os.geteuid() == 0 else ['-r']), '-p', '-f', '--kill-child']
     if subprocess.run([*own, 'true'], capture_output=True).returncode: raise Fail('a process name space is not allowed here, so this could not be tested')
-    first = build(DAMAGE[DAMAGE.index('fn rnd(n)'):DAMAGE.index('struct P')].join(['$seed = 1\n', '$names = "' + ' '.join(names) + ' "\n']) + DAMAGE[DAMAGE.index('fn name() -> str'):DAMAGE.index('fn fail(what')] + GOES_ON[:GOES_ON.index(tail)] + tail + """
+    first = build(damage_with(1, DAMAGE[DAMAGE.index('$seed ='):DAMAGE.index('struct P')] + DAMAGE[DAMAGE.index('$names ='):DAMAGE.index('fn fail(what')]) + GOES_ON[:GOES_ON.index(tail)] + tail + """
   $seed = int(arg(1)) k = rnd(3) / 2 + 1
   while k { e = 1 i = 0 while e && i < 200 { n = name() s = damage(source("core " + n)) e = rewrite "core " + s i = i + 1 } pt "adopted", n, s k = k - 1 }
   a = rewrite "fn starts() { ret 1 }" pt "saving" b = save() pt "saved", a, b, why()
