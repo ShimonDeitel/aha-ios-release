@@ -1,0 +1,11 @@
+# run with --force: every broken line is reported, the rest still works
+印 "start"
+x = (2 + 3
+y = nothere + 1
+若 x === 5 {
+  印 "never compiled"
+}
+印 "x =", x
+印 missing(1)
+函 ok(n) { 返 n * 2
+印 "unreached"

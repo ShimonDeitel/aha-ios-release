@@ -8,6 +8,8 @@ declare -A want=(
   [fib]="fib(32) = 2178309"
   [lowlevel]=$'Hi\n-12345 72'
   [ascii]="ok 5050 -3"
+  [structs]=$'dist2 = 18.250000\nsum = 55\n7 0.333333 1\n100000000000000000.000000e13 inf -inf nan 123456789.125000'
+  [sieve]="78498"
   [rewrite]=$'version 1\nversion 2'
 )
 for n in "${!want[@]}"; do
@@ -17,4 +19,7 @@ for n in "${!want[@]}"; do
 done
 printf 'x = y\n' > $tmp/bad.orb
 check "error message" "$(./orbit run $tmp/bad.orb 2>&1)" "orbit: line 1: unknown variable 'y'"
+check "force keeps going" "$(./orbit run --force examples/broken.orb 2>/dev/null)" $'start\nx = 5\n0'
+./orbit run examples/broken.orb >/dev/null 2>&1; check "no force stops" $? 1
+check "random programs match gcc" "$(python3 tests/fuzz.py 2>&1 | tail -1)" "fuzz ok"
 rm -rf "$tmp"; exit $fail

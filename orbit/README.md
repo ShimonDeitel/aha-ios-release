@@ -1,4 +1,4 @@
-# Orbit (v0)
+# Orbit (v0.2)
 
 A small compiled language meant to be written by AI agents. Orbit source goes
 straight to x86-64 machine code: no LLVM, no assembler, no linker, no libc.
@@ -26,14 +26,35 @@ Each keyword has a one-character form and an ASCII form.
 | 取 / 存 | peek8 / poke8 | read / write a byte |
 | 读 / 写 | peek / poke | read / write 8 bytes |
 | 系 | sys(nr, ...) | any Linux system call |
+| 型 | struct | declare a struct |
+| 浮 / 整 | float(x) / int(x) | convert a number; also the type names |
 
-Values are 64-bit integers; string literals work in `印` and `改`.
+Values are 64-bit integers, 64-bit floats (`1.5`), or pointers to structs. String
+literals work in `印` and `改`. A variable's type is fixed by its first assignment.
+Parameters, fields and return values are integers unless marked:
+
+    型 Point { x: float, y: float }
+    函 len2(p: Point) -> float { 返 p.x*p.x + p.y*p.y }
+    p = Point(3, 4)      # or Point() for zeros
+    p.x = 1.5
+    印 len2(p)
+
+A function whose signature uses types must be defined before it is called.
+`a[i]` is the i-th 8-byte integer at address `a`; it can be read or assigned.
 Operators: `+ - * / % == != < <= > >= && || ! & | ^ << >>`. `#` starts a comment.
+
+### Broken code: `--force`
+
+With `--force` the compiler adds a missing `)`, `]`, `}` or `"` when there is one
+obvious place for it, and skips any statement it still cannot compile. Every repair
+and skip is reported with its line, and a skipped statement prints a warning to
+stderr when the program reaches it. Without `--force` the first error stops the build.
+The program may behave differently from what was meant, so read the report.
 
 The one-character forms are shorter to type. Whether they use fewer model
 tokens than the ASCII forms has not been measured.
 
-## Measured (one run each, in the development container)
+## Measured for v0 (one run each, in the development container)
 
 | Test | Orbit | gcc |
 |---|---|---|
@@ -45,8 +66,8 @@ its code runs about 6x slower than optimized C on this benchmark.
 
 ## Not there yet
 
-- types other than integers: structs, floats, string values
-- an optimizer (register allocation, inlining)
+- string values, arrays of floats, global variables
+- inlining, and registers for more than the first five variables of a function
 - `改` in built binaries (it needs the compiler at run time, so `orbit run` only)
 - freeing memory, threads, modules, calling C libraries
 - other CPUs and operating systems

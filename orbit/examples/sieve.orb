@@ -1,0 +1,14 @@
+# count primes below n with an array
+函 primes(n) {
+  a = 内(n * 8)  count = 0  i = 2
+  当 i < n {
+    若 a[i] == 0 {
+      count = count + 1
+      j = i * i
+      当 j < n { a[j] = 1  j = j + i }
+    }
+    i = i + 1
+  }
+  返 count
+}
+印 primes(1000000)
