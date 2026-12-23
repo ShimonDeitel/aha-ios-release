@@ -16,6 +16,9 @@ declare -A want=(
   [zero]="1669 19"
   [keep]=$'1.500000 199.500000\n1 2 3 4 5 6 0.500000 1.500000 2.500000 3.500000 4.500000 5.500000 6.500000'
   [rewrite]=$'version 1\nversion 2'
+  [generations]="1000 generations were right. Now it reads: 函 f(x) { 返 x * 3 + 1000 }"
+  [improve]=$'refused: the check did not hold\nrefused: the candidate crashed: division by zero or overflow (signal 8)
+refused: still running after 300 ms\nrefused: line 1: expected a value\n5050\nadopted: fn sum(n) { ret n * (n + 1) / 2 }\n500000000500000000'
 )
 for n in "${!want[@]}"; do
   check "run $n" "$($ORBIT run examples/$n.orb)" "${want[$n]}"

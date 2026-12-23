@@ -75,6 +75,12 @@ f(5, 7, 1.5, 2.25)''', '''36 7.500000 2
 ''' + str((lambda a, b, c, d: (a + b) - ((a * b) - ((c + d) - ((c * d) - ((a + d) - ((b + c) - ((a - d) - d)))))))(5, 7, 6, 8)) + ' 3\n%.6f 4\n' %
         (lambda w, v, x, y: (w + v) - ((w * v) - ((x + y) - ((x * y) - ((w + y) - ((v + x) - ((w - y) - y)))))))(1.5, 2.25, 2.5, 3.25) + '36 5 5 7 6 8 1.500000 2.250000 2.500000 3.250000 5.750000')
 @test
+def A1_from_the_top_level_code_of_a_rewrite():
+    both('''
+fn f() { ret 1 }  fn g() { ret 0 }
+rewrite "pt f() rewrite \\"fn f() { ret 2 } pt f() + 10 rewrite \\\\\\"fn f() { ret 3 }\\\\\\" pt f() + 20\\" pt f() + 30 fn g() { ret f() + 40 }"
+pt f(), g()''', '1\n12\n23\n33\n3 43')
+@test
 def A1_inside_a_loop():
     both('''
 fn part(i) { ret 0 }
@@ -356,11 +362,32 @@ pt e, f(0)
 e = rewrite "fn f(x) { ret 3 }" try save() == 9 && why() == "a trial cannot save"
 pt e, f(0)''', '641 41 401 0\n0 1\n0 3')
 @test
+def A4_the_time_limit_is_worked_out_before_the_trial():
+    both('''
+fn f() { ret 1 }  fn limit() { $n = $n + 1 pt "limit", $n rewrite "fn f() { ret 10 }" ret 5000 }
+e = rewrite "fn g() { ret f() }" try $n == 1 && f() == 10 within limit()
+pt e, why() + "|", $n, f()''', 'limit 1\n0 | 1 10')
+@test
+def A4_a_program_that_has_forked_can_try_in_every_process():
+    """four processes run trials at the same time and must not mix up their answers"""
+    both('''
+fn f() { ret 0 }
+rewrite "fn f() { ret 0 }" try 1                                   # from here on there is something they could share by mistake
+me = 0 while me < 4 && sys(57) != 0 { me = me + 1 }                 # fork: 0 to 3 are the children
+if me == 4 { n = 0 bad = 0 st = alloc(8) while sys(61, 0 - 1, st, 0, 0) > 0 { n = n + 1 bad = bad + peek(st) } pt n, "processes, wrong answers:", bad >> 8 sys(60, 0) }
+i = 0 bad = 0
+while i < 150 {
+  e = rewrite "fn f() { ret " + str(me) + " }" try (i + me) % 4 == 0 && f() == me within 9999
+  if e != 6 * ((i + me) % 4 != 0) || f() != me && i > 3 { bad = 1 }
+  i = i + 1
+}
+sys(60, bad)''', '4 processes, wrong answers: 0')
+@test
 def A4_leaves_no_processes_behind():
     b = build('''
 fn f() { ret 1 }  i = 0
 while i < 30 { e = rewrite "fn f() { while 1 { } ret 1 }" try f() within 1  if e != 8 { pt e, why() } i = i + 1 }
-pt sys(61, 0 - 1, 0, 1)''')                                        # wait for any child: there is none
+pt sys(61, 0 - 1, 0, 1, 0)''')                                        # wait for any child: there is none
     same('children', sh([b]), ('-10\n', '', 0))
     p = subprocess.Popen([build('fn f() { ret 1 }  pt "go"  rewrite "fn f() { while 1 { } ret 1 }" try f() within 60000')], stdout=subprocess.PIPE)
     p.stdout.readline(); time.sleep(.2); kids = lambda pid: open(f'/proc/{pid}/task/{pid}/children').read().split()
@@ -475,6 +502,20 @@ def A6_killed_at_every_system_call():
     most = {c: max(n for (_, c2), n in calls.items() if c2 == c) for _, c in calls if c not in ('execve', 'nanosleep', 'clock_gettime', 'wait4')}
     with ThreadPoolExecutor(4) as pool: r = list(pool.map(run, [(c, k) for c, n in most.items() for k in range(1, n + 1)]))   # strace counts each call by itself
     if len(r) < 40 or not any(r) or all(r): raise Fail(f'the kills missed: {len(r)} {sum(r)}')
+@test
+def A6_goes_on_saving_after_an_interrupted_save():
+    if not shutil.which('strace'): return
+    for call, k in ('write', 3), ('fsync', 1), ('linkat', 1), ('rename', 1), ('fsync', 2), ('mprotect', 1):
+        b = build('''fn v() { ret 0 }  t = alloc(8)
+rewrite "fn v() { ret " + str(v() + 1) + " }"
+sys(1, 1, "a", 1) sys(0, 0, t, 1)  e = save() m = why()
+sys(1, 1, "b", 1) sys(0, 0, t, 1)  e2 = save()  pt e, m, e2, why()''')
+        p = subprocess.Popen([b], stdin=subprocess.PIPE, stdout=subprocess.PIPE); p.stdout.read(1)
+        s = subprocess.Popen(['strace', '-f', '-o', '/dev/null', '-e', f'inject={call}:signal=KILL:when={k}', '-p', str(p.pid)], stderr=subprocess.PIPE)
+        s.stderr.readline(); p.stdin.write(b'x'); p.stdin.flush(); p.stdout.read(1)               # attached: the first save loses its child
+        s.send_signal(signal.SIGINT); s.communicate(); out = p.communicate(b'x')[0].decode()      # detached: the second one does not
+        same(f'child killed at {call} {k}', (out, open(b, 'rb').read().count(b'fn v() { ret 1 }')), ('9 saving was interrupted 0 \n', 1))
+        same('the next start', (sh([b], input='xx')[0], open(b, 'rb').read().count(b'fn v() { ret 2 }')), ('ab0  0 \n', 1))
 @test
 def A6_every_system_call_of_a_save_can_fail():
     if not shutil.which('strace'): return

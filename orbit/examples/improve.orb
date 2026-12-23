@@ -1,0 +1,16 @@
+# A program that improves one of its own functions. It tries each candidate in a copy of
+# itself first and keeps only one that passes its check; the others cannot do any harm.
+fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }
+fixed fn check() { ret sum(0) == 0 && sum(1) == 1 && sum(10) == 55 && sum(1000) == 500500 }
+
+fn consider(body: str) {
+  e = rewrite "fn sum(n) { " + body + " }" try check() within 300
+  if e { pt "refused:", why() } else { pt "adopted:", source("sum") }
+}
+consider("ret n * n / 2")
+consider("ret n * (n + 1) / (n - n)")
+consider("while n + 1 { } ret 0")
+consider("ret n * (n + 1) / ")
+pt sum(100)
+consider("ret n * (n + 1) / 2")
+pt sum(1000000000)

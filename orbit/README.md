@@ -21,18 +21,21 @@ Each keyword has a one-character form and an ASCII form.
 | 当 | while | loop |
 | 返 | ret | return |
 | 印 | pt | print values and a newline |
-| 改 | rewrite | compile source now and replace functions while running |
+| 改 | rewrite | compile a string of source now and replace functions while running |
 | 内 | alloc(n) | get n bytes of memory |
 | 取 / 存 | peek8 / poke8 | read / write a byte |
 | 读 / 写 | peek / poke | read / write 8 bytes |
 | 系 | sys(nr, ...) | any Linux system call |
 | 型 | struct | declare a struct |
-| 浮 / 整 | float(x) / int(x) | convert a number; also the type names |
+| 浮 / 整 / 文 | float(x) / int(x) / str(x) | convert a value; also the type names |
+| 长 / 段 | len(s) / cut(s, from, to) | length of a string / bytes from..to-1 of it |
+| 寻 | find(s, t) or find(s, t, from) | where t begins in s, or -1 |
+| 址 | addr(s) | address of a string's bytes; a zero byte follows them |
 
-Values are 64-bit integers, 64-bit floats (`1.5`), or pointers to structs. String
-literals work in `印` and `改`. A variable's type is fixed by its first assignment,
-and one that is first set inside a branch or loop that never runs is 0.
-Parameters, fields and return values are integers unless marked:
+Values are 64-bit integers, 64-bit floats (`1.5`), strings, or pointers to structs. A
+variable's type is fixed by its first assignment, and one that is first set inside a
+branch or loop that never runs is 0. Parameters, fields and return values are integers
+unless marked:
 
     型 Point { x: float, y: float }
     函 len2(p: Point) -> float { 返 p.x*p.x + p.y*p.y }
@@ -40,9 +43,29 @@ Parameters, fields and return values are integers unless marked:
     p.x = 1.5
     印 len2(p)
 
-A function whose signature uses types must be defined before it is called.
 `a[i]` is the i-th 8-byte integer at address `a`; it can be read or assigned.
 Operators: `+ - * / % == != < <= > >= && || ! & | ^ << >>`. `#` starts a comment.
+Functions and structs may be defined in any order.
+
+Strings are bytes that never change. `+` joins them, comparisons compare them, and `s[i]`
+is a byte. `str(address, n)` copies n bytes from memory. Escapes: `\n \t \" \\ \x41`.
+
+`$name` is a global variable. Its type comes from `$name: type` or from its first
+assignment:
+
+    $log: str
+    fn note(s: str) { $log = $log + s + "\n" }
+
+### Programs that rewrite themselves
+
+A program can read its own source, build a new version of it as text, try that version in
+a copy of itself, install it while running, and save itself to its own file:
+
+    e = rewrite "fn price(n) { ret n * 5 / 2 }" try check() within 200
+    if e { pt "refused:", why() } else { save() }
+
+A rewrite that does not compile or does not pass its check changes nothing.
+[SELF_REWRITE.md](SELF_REWRITE.md) has the details and the limits.
 
 ### Broken code: `--force`
 
@@ -79,16 +102,24 @@ A generated file of about 1 million lines (166k small functions) compiles and ru
 
 ## How it is tested
 
-`make test` runs the examples both live and as built binaries, then `tests/fuzz.py`:
-3,000 random expressions and 500 random functions whose results must match gcc's
-exactly, and 3,000 corrupted programs that must never crash the compiler. Pass a
-number (`python3 tests/fuzz.py 7`) for a different random set.
+`make test` runs the examples both live and as built binaries, and these programs, which
+can also be run alone:
+
+- `tests/fuzz.py`: 3,000 random expressions and 500 random functions whose results must
+  match gcc's exactly, and 3,000 corrupted programs that must never crash the compiler.
+- `tests/values.py`: float literals must give the same 64 bits as in Python, and 1,500
+  random string operations the same bytes.
+- `tests/rewrite.py`: programs that rewrite and save themselves, live and built. They are
+  given broken, crashing, endless and hostile candidates, and are killed at every system
+  call of a save.
+
+`fuzz.py` and `values.py` take a number for a different random set. `ORBIT=path` tests
+another compiler binary.
 
 ## Not there yet
 
-- string values, arrays of floats, global variables
+- arrays of floats
 - inlining, and registers for more than five integers and six floats per function
-- `改` in built binaries (it needs the compiler at run time, so `orbit run` only)
 - freeing memory, threads, modules, calling C libraries
 - other CPUs and operating systems
 - runtime safety checks: a bad address or divide by zero crashes

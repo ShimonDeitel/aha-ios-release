@@ -1,0 +1,13 @@
+# Version N of f is read, version N+1 is made from its text and takes its place, 1000 times.
+函 f(x) { 返 x * 3 + 0 }
+函 successor() -> 文 {
+  s = 源("f")  at = 寻(s, "+ ") + 2
+  返 段(s, 0, at) + 文(整(段(s, at, 长(s))) + 1) + " }"
+}
+n = 1  good = 0
+当 n <= 1000 {
+  改 successor()
+  若 f(n) == n * 3 + n { good = good + 1 }
+  n = n + 1
+}
+印 good, "generations were right. Now it reads:", 源("f")

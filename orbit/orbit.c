@@ -1254,6 +1254,7 @@ static const char *errtext(long e) {
     static char other[32];
     switch (-e) {
     case 1: return "Operation not permitted";   case 2: return "No such file or directory"; case 13: return "Permission denied";
+    case 5: return "Input/output error";        case 11: return "Resource temporarily unavailable"; case 12: return "Cannot allocate memory";
     case 17: return "File exists";              case 20: return "Not a directory";          case 21: return "Is a directory";
     case 26: return "Text file busy";           case 27: return "File too large";           case 28: return "No space left on device";
     case 30: return "Read-only file system";    case 40: return "Too many levels of symbolic links";
@@ -1351,11 +1352,12 @@ static Answer rewrite_now(const char *s) {
    candidate and evaluates the check. Whatever it does to memory is lost with it. */
 typedef struct { int state, code; char msg[sizeof msg]; int64_t id[5]; } Verdict;
 enum { V_NONE, V_REFUSED, V_TRYING, V_PASSED, V_FAILED };
-static volatile Verdict *verdict;                             /* a page shared with the child */
+static volatile Verdict *verdict; static long verdict_of;     /* a page shared with the child, and the process it belongs to */
 /* The child has no exit signal, so the program itself never sees it: not in a SIGCHLD handler, not in wait(). */
 static long split(void) {
-    if (!verdict) { long p = sys(SYS_mmap,0,4096,3,0x21,-1,0); if (p<0 && p>-4096) return p; verdict = (Verdict*)p; }
-    verdict->state = V_NONE; long me = S1(SYS_getpid,0), pid = S1(SYS_clone,0);
+    long me = S1(SYS_getpid,0);                               /* if the program itself has forked, each process needs a page of its own */
+    if (!verdict || verdict_of!=me) { long p = sys(SYS_mmap,0,4096,3,0x21,-1,0); if (p<0 && p>-4096) return p; verdict = (Verdict*)p; verdict_of = me; }
+    verdict->state = V_NONE; verdict->id[1] = 0; long pid = S1(SYS_clone,0);
     if (!pid) { S3(SYS_prctl,1,9,0); if (S1(SYS_getppid,0)!=me) quit(0); }   /* die together with the parent */
     return pid;
 }
@@ -1490,7 +1492,7 @@ static size_t start_code(size_t at) {                         /* _start: call bo
     E("\x31\xff\xb8\x3c\0\0\0\x0f\x05"); return start;
 }
 static void asleep(void) {                                    /* nothing in the file may depend on this process */
-    awake = 0; image = 1; verdict = NULL; recover = NULL; sc = NULL; src = NULL; quiet = 0; trying = 0;
+    awake = 0; image = 1; verdict = NULL; verdict_of = 0; recover = NULL; sc = NULL; src = NULL; quiet = 0; trying = 0;
     memset(&own,0,sizeof own); memset(msg,0,sizeof msg); memset(&tk,0,sizeof tk);
 }
 /* Save the current version to the program's own file. The new file is written without a
@@ -1514,9 +1516,9 @@ static long replace_file(const char *t, size_t n, size_t start) {
             snprintf(link,sizeof link,"/proc/self/fd/%d",(int)fd);
             if (sys(SYS_linkat,fd,(long)"",-100,(long)tmp,0x1000,0)<0 && sys(SYS_linkat,-100,(long)link,-100,(long)tmp,0x400,0)<0) { S1(SYS_close,fd); continue; }
         }
+        identify(fd,id); for (int i=0;i<5;i++) verdict->id[i] = id[i];   /* how the program will know its new file */
         if (!e) e = S3(SYS_rename,tmp,own.path,0);
         if (e) { S1(SYS_unlink,tmp); return e; }
-        identify(fd,id); for (int i=0;i<5;i++) verdict->id[i] = id[i];
         fd = S3(SYS_open,dir,0x90000,0); return fd<0 ? fd : S1(SYS_fsync,fd);
     }
     return e;
@@ -1540,7 +1542,11 @@ static long save(void) {
     long pid = split(); if (!pid) save_child();
     if (pid<0) return refuse(E_SYSTEM,"cannot save: %s", errtext(pid)).code;
     int st = 0; await(pid,-1,&st);
-    if (verdict->state==V_PASSED) { for (int i=0;i<5;i++) own.id[i] = verdict->id[i]; msg[0] = 0; return 0; }
+    long fd = S3(SYS_open,own.path,0xa0000,0); int64_t id[5] = {0};       /* the new file can be in place even if something failed after that */
+    if (fd>=0) { identify(fd,id); S1(SYS_close,fd); }
+    int same_file = 1; for (int i=0;i<5;i++) same_file &= id[i]==verdict->id[i];
+    if (same_file) memcpy(own.id,id,sizeof id);
+    if (verdict->state==V_PASSED) { msg[0] = 0; return 0; }
     if (verdict->state!=V_REFUSED) return refuse(E_SYSTEM,"saving was interrupted").code;
     for (size_t i=0;i<sizeof msg;i++) msg[i] = verdict->msg[i];
     return verdict->code;
@@ -1553,12 +1559,12 @@ static void enter_unit(void) { E("\x48\x85\xd2\x74\x04\x50\xff\xd2\x58"); }   /*
 static int rewrite(void) {
     next(); if (expr()!=STR) die("rewrite needs a string of Orbit source");
     if (tk.t!=K_TRY) { E("\x48\x89\xc7"); hook(rewrite_now); enter_unit(); forget(); return INT; }
-    next(); eb(0x50); E("\x48\x89\xc7"); hook(trial_begin);   /* push rax; mov rdi,rax */
-    E("\x48\x85\xc0"); size_t parent = jmp32("\x0f\x85",2);   /* test rax,rax; jnz parent */
+    next(); eb(0x50); size_t limit = jmp32("\xe9",1), check = len;       /* push rax; the check is written first but runs last */
     enter_unit(); forget(); int_expr(); E("\x48\x89\xc7"); hook(trial_verdict);
-    label(parent); eb(0x50);
-    if (tk.t==K_WITHIN) { next(); int_expr(); } else movimm(1000);
-    E("\x48\x89\xc7\x5e\x5a"); hook(trial_end); enter_unit(); forget(); return INT;   /* mov rdi,rax; pop rsi; pop rdx */
+    label(limit); if (tk.t==K_WITHIN) { next(); int_expr(); } else movimm(1000);
+    E("\x50\x48\x8b\x7c\x24\x08"); hook(trial_begin);                   /* push rax; mov rdi,[rsp+8] */
+    E("\x48\x85\xc0"); patch(jmp32("\x0f\x84",2), check);              /* test rax,rax; jz check: this is the copy */
+    E("\x48\x89\xc6\x5f\x5a"); hook(trial_end); enter_unit(); forget(); return INT;   /* mov rsi,rax; pop rdi; pop rdx */
 }
 static const struct { const char *name; int min, max, rty; int16_t ty[3]; void *fn; } bi[] = {
     {"len",1,1,INT,{STR},0}, {"addr",1,1,INT,{STR},0}, {"cut",3,3,STR,{STR,INT,INT},0}, {"find",2,3,INT,{STR,STR,INT},0},
