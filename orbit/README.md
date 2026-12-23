@@ -133,6 +133,8 @@ What to know before using it:
 - It tests, it does not prove. Without a goal, answers are compared for arguments from 0 to
   twice the largest ones that the program used: all of them if that is at most 4 million cases,
   otherwise up to 200,000 at random. The report says which. Beyond that an answer can be wrong.
+  When a later check finds a mistake, that function goes back to an older version, and the others
+  keep what they have.
 - Without a goal it only takes functions that compute numbers from numbers. Those that use memory,
   text or global variables stay as they are: write a goal for them.
 - It does what the reward says and not what you meant. Everything that a version could do wrong

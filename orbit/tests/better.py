@@ -106,6 +106,40 @@ def a_rare_case_is_not_lost():
     with ThreadPoolExecutor(4) as pool: done = list(pool.map(one, [0, 3, 5]))
     if not all(done[::2]): raise Fail(f'nothing found: {done}')
 @test
+def only_the_function_at_fault_goes_back():
+    """versions made by hand, with mistakes that only a long check finds. The other functions keep what is better"""
+    text = open(better).read(); main = '\nmain()\n'
+    if not text.endswith(main): raise Fail('better.orb does not end in main()')
+    d = folder(); put(d, prog='''fn big(n) { ret prime(n) + 1 }
+fn prime(n) { if n < 2 { ret 0 } i = 2 while i < n { if n % i == 0 { ret 0 } i = i + 1 } ret 1 }
+fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }
+i = 0 c = 0 while i < 1000 { c = c + big(i) + prime(i) i = i + 1 } pt c, sum(500)
+''', unit=text[:-len(main)] + '''
+$first: str
+fixed fn swap(s: str, old: str, new: str) -> str { at = find(s, old) if at < 0 { stop("no " + old) } ret cut(s, 0, at) + new + cut(s, at + len(old), len(s)) }
+fixed fn adopt(text: str) {                            # as if a worker had found it
+  if put(addr(text)) { stop(why()) } $_mask = -1 $need = 0 $fuel = $_tank r = reward()
+  $_best = text $_history[$_gains & 1023] = addr(text) $_gains = $_gains + 1 set_base(addr(text)) set_best(addr(text), len(text), r, $_size, asked()) if $_shared[CHECKED] < 0 { stop("noticed at once") }
+}
+fixed fn again() { $_best = $first $_gains = 0 X = case_set($_nsets - 1) X.to = X.from adopt($_best) $_sure = $_best $_sure_reward = $_shared[REWARD] $_sure_checked = $_shared[CHECKED] pt "" }
+fixed fn unseen(n) { more = 1 while more { n = n + 1 more = 0 k = 0 while k < $_nsets { W = case_set(k) p = W.from while p < W.to { if p[0] == n { more = 1 } p = p + CASE } k = k + 1 } } ret n }        # no short check asks for it
+fixed fn long_check(want: str) { t = told(MEANWHILE, 60000) ok = go_back() pt t == CRASHED, ok, $_best == want }
+fixed fn last_one(want: str) { same = confirm($first) pt same, $_best == want }
+prepare(arg(1), 5) $_nw = 0 $first = $_best a = str(unseen(1200)) b = str(unseen(1300)) c = str(unseen(700))
+LOOP = "i = 2 while i < n { if n % i == 0 { ret 0 } i = i + 1 } ret 1" ROOT = swap(LOOP, "i < n", "i * i <= n") WRONGA = "if n == " + a + " { ret 5 } " + ROOT WRONGB = "if n == " + b + " { ret 5 } " + ROOT
+SUM = "t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t" SHORT = "ret n * (n + 1) / 2" BIG1 = "ret prime(n) + 1" BIG2 = "ret 1 + prime(n)"
+v1 = swap($first, LOOP, ROOT) v2 = swap(v1, SUM, SHORT) v3 = swap(v2, BIG1, BIG2)
+again() adopt(v1) adopt(v2) adopt(swap(v2, ROOT, WRONGA)) adopt(swap(v3, ROOT, WRONGA)) long_check(v3)
+again() adopt(v1) adopt(v2) adopt(swap(v2, ROOT, WRONGB)) adopt(swap(v2, ROOT, WRONGA)) long_check(v2)                       # one mistake after the other
+again() adopt(v1) adopt(v2) adopt(swap(v2, SHORT, SHORT + " + (n == " + c + ")")) adopt(swap($_best, ROOT, WRONGA)) long_check(v2)
+again() adopt(v1) $_sure = v1 adopt(v2) adopt(swap(v2, BIG1, "if n == " + a + " { ret big(n) } " + BIG1)) long_check(v1)      # nobody knows where it crashed
+again() adopt(v1) adopt(swap(v1, ROOT, WRONGA)) adopt(swap(v2, ROOT, WRONGA)) adopt(swap(v3, ROOT, WRONGA)) last_one(v3)
+again() adopt(swap($first, LOOP, "if n == " + a + " { ret 5 } " + LOOP)) adopt(swap($_best, SUM, SHORT)) last_one(swap($first, SUM, SHORT))
+'''); r = sh([ORBIT, 'run', 'unit.orb', 'prog.orb'], cwd=d); same('ends', r[1:], ('', 0)); prime, total = r'big\(12\d\d\) was wrong: prime goes back to an older version', r'sum\(7\d\d\) was wrong: sum goes back to an older version'
+    for i, (part, want) in enumerate(zip(r[0].split('\n\n')[1:], [[prime, '0 1 1'], [prime, prime.replace('12', '13'), '0 1 1'], [f'({prime}|{total})', f'({prime}|{total})', '0 1 1'], ['something was wrong: all of it goes back to the last version that passed', '1 0 1'], [prime, '1 1'], [prime, '1 1']], strict=True)):
+        lines = [re.sub('^.* %  ', '', l) for l in part.strip().split('\n')]
+        if len(lines) != len(want) or not all(re.fullmatch(w, l) for w, l in zip(want, lines)): raise Fail(f'situation {i + 1}: {part}\n--- want {want}')
+@test
 def large_programs_and_links():
     d = folder(); f = 'fn sum(n) { t = 0 i = 1 while i <= n { t = t + i i = i + 1 } ret t }\n'
     put(d, big=f + ''.join(f'fn f{i}(p, q) {{ $x{i} = p[{i}] + q x = p + q y = x * 3 if y > {i} {{ ret x }} ret y - p }}\n' for i in range(1500)) + 'pt sum(40)\n', large=f + ('#' * 99 + '\n') * 21000 + 'pt sum(40)\n',
