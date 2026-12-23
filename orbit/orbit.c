@@ -15,7 +15,7 @@ static long sys(long nr, long a, long b, long c, long d, long e, long f) {
     return r;                                                 /* a negative error number, or the result */
 }
 enum { SYS_read, SYS_write, SYS_open, SYS_close, SYS_fstat=5, SYS_mmap=9, SYS_mprotect, SYS_munmap,
-       SYS_dup2=33, SYS_nanosleep=35, SYS_getpid=39,
+       SYS_access=21, SYS_dup2=33, SYS_nanosleep=35, SYS_getpid=39,
        SYS_clone=56, SYS_exit=60, SYS_wait4=61, SYS_kill=62, SYS_fsync=74, SYS_getcwd=79, SYS_rename=82, SYS_unlink=87,
        SYS_readlink=89, SYS_fchmod=91, SYS_fchown=93, SYS_getppid=110, SYS_prctl=157, SYS_time=228, SYS_exit_group=231,
        SYS_linkat=265, SYS_prlimit=302, SYS_getrandom=318, SYS_close_range=436 };
@@ -687,6 +687,8 @@ static int atom(void) {
         next(); int n = args(0,0); calls++; if (n<1||n>7) die("sys takes 1 to 7 arguments");
         /* pop into rax rdi rsi rdx r10 r8 r9 */
         static const char *pop[] = {"\x58","\x5f","\x5e","\x5a","\x41\x5a","\x41\x58","\x41\x59"};
+        static const char *zero[] = {"","\x31\xff","\x31\xf6","\x31\xd2","\x45\x31\xd2","\x45\x31\xc0","\x45\x31\xc9"};
+        for (int i=6;i>=n;i--) emit(zero[i], strlen(zero[i]));   /* arguments left out are 0 */
         for (int i=n-1;i>=0;i--) emit(pop[i], strlen(pop[i]));
         E("\x0f\x05"); return INT;
     }
@@ -1230,6 +1232,7 @@ static size_t unit(const char *text) {
     src = text; line = errline = 1; next();
     while (tk.t!=T_EOF) guarded(1);
     if (top_at) finish(top_frame);
+    for (int i=base.nstruct;i<nstruct;i++) structs[i].done = 1;   /* one that --force skipped has no fields, for good */
     for (int i=base.nfn;i<nfn;i++) if (!fns[i].defined) {     /* a library function may add more of them */
         if (fns[i].lib) { library_fn(i); continue; }
         errline = fns[i].line;
@@ -1389,6 +1392,7 @@ static void origin(int fd, const char *name) {                /* full path witho
         if (n+strlen(name) < sizeof own.path) { memcpy(own.path+n,name,strlen(name)); n += strlen(name); } else n = 0;
     }
     own.path[n] = 0; identify(fd,own.id);
+    if (n>10 && same(own.path+n-10," (deleted)",10) && S3(SYS_access,own.path,0,0)<0) own.path[n-10] = 0;   /* another copy has replaced the file since */
     int32_t st[36] = {0}; S3(SYS_fstat,fd,st,0); own.mode = st[6] & 0777; own.uid = st[7]; own.gid = st[8];
     if (!regular(fd)) own.path[0] = 0;                        /* nothing else can be replaced */
 }
@@ -1590,6 +1594,7 @@ static long replace_file(const char *t, size_t n, size_t start) {
             if (sys(SYS_linkat,fd,(long)"",-100,(long)tmp,0x1000,0)<0 && sys(SYS_linkat,-100,(long)link,-100,(long)tmp,0x400,0)<0) { S1(SYS_close,fd); continue; }
         }
         identify(fd,id); for (int i=0;i<5;i++) verdict->id[i] = id[i];   /* how the program will know its new file */
+        S1(SYS_close,fd);                                     /* first: a file that is open for writing cannot be started */
         if (!e) e = S3(SYS_rename,tmp,own.path,0);
         if (e) { S1(SYS_unlink,tmp); return e; }
         fd = S3(SYS_open,dir,0x90000,0); return fd<0 ? fd : S1(SYS_fsync,fd);

@@ -159,7 +159,7 @@ for how in ([ORBIT, 'run', d+'/p.orb'], [ORBIT, 'run', '--force', d+'/p.orb'], [
         print(f'fuzz FAILED: {how[1:]} exit {got.returncode}, {len(bad)} of {len(want)} results differ'); sys.exit(1)
 
 # ---------- 3) corrupted source ----------
-srcs = [open(f).read() for f in glob.glob('examples/*.orb') if 'rewrite' not in f]
+srcs = [open(f).read() for f in glob.glob('examples/*.orb')]
 def mutate():
     s = rnd.choice(srcs)
     for _ in range(rnd.randrange(1, 6)):

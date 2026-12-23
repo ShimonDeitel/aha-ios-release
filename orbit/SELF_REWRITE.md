@@ -79,7 +79,7 @@ started, the save is refused.
 - Code memory grows in a straight line: 72 bytes for each version of
   `fn f(x) { ret x * 3 + N }`, the same after 1,000 and after 1,000,000 versions. With
   source text and strings it is about 295 bytes. The 512 MB for code were full after
-  7,456,501 versions. The next rewrite got code 5 and the program kept running.
+  about 7.4 million versions. The next rewrite got code 5 and the program kept running.
 - A trial takes 0.4 to 0.6 ms, 1.9 ms with 100 MB of data in use and 13 ms with 1 GB.
 - A save of a built binary takes about 1 ms on this machine's disk.
 
@@ -106,7 +106,8 @@ Stage B of this work will do the same.
 - A trial is a test, not a proof. What the check does not cover is not found, and a
   candidate made to deceive could notice that it is being tried.
 - Only definitions are saved. Values, and top-level statements that came with a rewrite, are not.
-- The number and types of parameters, and the fields of a struct, cannot change. A check
+- The number and types of parameters, and the fields of a struct, cannot change. A struct
+  that `--force` skipped has no fields, and that cannot change either. A check
   can only call functions that exist before the rewrite, so give new ones a stub first.
 - Old code (512 MB), constants (206 MB) and source text (560 MB) are not freed until the
   program starts again.
