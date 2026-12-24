@@ -5,17 +5,22 @@
 # The puzzles are those of the ARC Prize: pictures of up to 30 by 30 cells in 10 colours. Nobody tells the brain what a
 # puzzle is about. How it thinks:
 #
-#   It knows more than 600 small steps, such as "mirror left-right", "the things of one colour" or "how far from the
+#   It knows more than 800 small steps, such as "mirror left-right", "the things of one colour" or "how far from the
 #   edge" (`learn_steps`). A thought is a chain of such steps, tried on all examples and questions at once. It follows
 #   the likeliest thoughts first (`think`) and never thinks the same thing twice.
 #   A thought that turns every example into its answer is a solution. If the answers of an example look the same whenever
-#   the thought does, the answer of the example that looks like the question may be one too (`recall`).
+#   the thought does, the answer of the example that looks like the question may be one too (`recall`); it has to pay for what it only remembers.
 #   Most puzzles need rules on top: "where this thought is red and that one is not 2: yellow; else as it was"
-#   (`find_rules`), or a table (`tables`). It looks for the shortest rules that explain every cell of every example.
-#   Rules that explain only a part are not lost: it goes on thinking from the picture they make (`second_thoughts`).
-#   All this happens twice: with the colours as they are, and with "the most common colour" and so on instead.
+#   (`find_rules`), or a table (`tables`). It looks for the shortest rules that explain every cell of every example. There
+#   is room for only so many thoughts here, so they come in by price, and what a cheaper one already does is left out.
+#   It also asks what each thing in the picture does: "it goes to green and leaves a trail", "it is mirrored at red"
+#   (`what_things_do`), with rules that say which thing does what; and what always appears around something (`stamp_all`).
+#   Ideas that explain only a part are not lost: it goes on thinking from the picture they make (`second_thoughts`, `again`).
+#   All this happens twice: with the colours as they are, and with "the most common colour" and so on instead. If there are
+#   at least 2 seconds, it does everything once quickly and then once more with a wider view (`one_round`).
 #   Every solution has a price in bits, the simpler and the more usual the cheaper. Several ways to the same answer make
-#   it likelier, strange answers cost more (`doubts`). The two best answers count, as with the ARC Prize.
+#   it likelier, strange answers cost more (`doubts`),
+#   and so do rules that meet something in a question that no example has shown (`goes_on`, `shown_beyond`). The two best answers count, as with the ARC Prize.
 #
 # How it learns: for each puzzle it has solved it remembers which step helped after which. What has helped often is tried
 # earlier next time (`price`). The memory is a text file.
@@ -149,9 +154,14 @@ fn tiled(g, a, b, how) {                               # bit 0: every second one
       put(r, x, y, px(g, u, v)) x = x + 1 } y = y + 1 }
   ret r
 }
-fn wheel(g) {                                          # four quarter turns around the middle
-  w = g[WIDE] if w != g[HIGH] || !fits(2 * w, 2 * w) { ret 0 } r = grid(2 * w, 2 * w)
-  y = 0 while y < w { x = 0 while x < w { c = px(g, x, y) put(r, x, y, c) put(r, 2 * w - 1 - y, x, c) put(r, 2 * w - 1 - x, 2 * w - 1 - y, c) put(r, y, 2 * w - 1 - x, c) x = x + 1 } y = y + 1 }
+fn wheel(g, back) {                                    # four quarter turns around the middle, one way or the other
+  w = g[WIDE] if w != g[HIGH] || !fits(2 * w, 2 * w) { ret 0 } r = grid(2 * w, 2 * w) z = 2 * w - 1
+  y = 0 while y < w { x = 0 while x < w { c = px(g, x, y) put(r, x, y, c) put(r, z - x, z - y, c) if back { put(r, w + y, w - 1 - x, c) put(r, w - 1 - y, w + x, c) } else { put(r, z - y, x, c) put(r, y, z - x, c) } x = x + 1 } y = y + 1 }
+  ret r
+}
+fn folded(g, k) {                                      # with its mirror image, and the line where they meet only once: 0 to the right, 1 to the left, 2 below, 3 above
+  w = g[WIDE] h = g[HIGH] a = w b = h if k < 2 { a = 2 * w - 1 } else { b = 2 * h - 1 } if a == w && b == h || !fits(a, b) { ret 0 } r = grid(a, b)
+  y = 0 while y < b { x = 0 while x < a { u = x v = y if k == 0 && x >= w { u = a - 1 - x } if k == 1 { u = x - w + 1 if u < 0 { u = -u } } if k == 2 && y >= h { v = b - 1 - y } if k == 3 { v = y - h + 1 if v < 0 { v = -v } } put(r, x, y, px(g, u, v)) x = x + 1 } y = y + 1 }
   ret r
 }
 fn copies(g, how) {                                    # the picture for each of its own cells that is: 0 not empty, 1 empty, 2 of the most common colour, 3 of the rarest
@@ -228,10 +238,10 @@ fn nearest(g) {                                        # every empty cell takes 
 }
 
 # ---------- symmetry and repetition ----------
-fn mirrored(g, k) {                                    # empty cells take what is at the other side: 0 left-right, 1 up-down, 2 both, 3 across the diagonal, 4 all
+fn mirrored(g, k) {                                    # empty cells take what is at the other side: 0 left-right, 1 up-down, 2 both, 3 across the diagonal, 4 all, 5 across the other diagonal
   w = g[WIDE] h = g[HIGH] if k > 2 && w != h { ret 0 } r = copy_of(g)
   y = 0 while y < h { x = 0 while x < w { if !px(g, x, y) {
-        t = 1 while t < 8 { if k == 4 || k == 2 && t < 4 || k == 3 && t == 4 || t == k + 1 && k < 2 {
+        t = 1 while t < 8 { if k == 4 || k == 2 && t < 4 || k == 3 && t == 4 || k == 5 && t == 7 || t == k + 1 && k < 2 {
             a = x b = y if t & 1 { a = w - 1 - x } if t & 2 { b = h - 1 - y } if t & 4 { u = a a = b b = u } c = px(g, a, b) if c { put(r, x, y, c) t = 8 } } t = t + 1 } } x = x + 1 } y = y + 1 }
   ret r
 }
@@ -393,6 +403,13 @@ fn cut_up(g, a, b) {                                   # into a by b equal ones
   w = g[WIDE] h = g[HIGH] if a * b < 2 || a * b > MANY || w % a || h % b { ret 0 } l = room(8 * a * b + 8) l[0] = a * b w = w / a h = h / b
   j = 0 while j < b { i = 0 while i < a { l[j * a + i + 1] = part(g, i * w, j * h, w, h) i = i + 1 } j = j + 1 } ret l
 }
+fn windows(g, a, b) {                                  # parts as large as the answer: side by side, or with a line between them, or two that overlap
+  w = g[WIDE] h = g[HIGH] if a < 2 || b < 2 || a > w || b > h { ret 0 } u = a v = b
+  if w % a { u = w - a if (w + 1) % (a + 1) == 0 { u = a + 1 } } else if (w + 1) % (a + 1) == 0 && w > a && plain_column(g, a) >= 0 { u = a + 1 }
+  if h % b { v = h - b if (h + 1) % (b + 1) == 0 { v = b + 1 } } else if (h + 1) % (b + 1) == 0 && h > b && plain_row(g, b) >= 0 { v = b + 1 }
+  m = (w - a) / u + 1 n = (h - b) / v + 1 if m * n < 2 || m * n > MANY { ret 0 } l = room(8 * m * n + 8) l[0] = m * n
+  j = 0 while j < n { i = 0 while i < m { l[j * m + i + 1] = part(g, i * u, j * v, a, b) i = i + 1 } j = j + 1 } ret l
+}
 fn cuts(g, k) {
   w = g[WIDE] h = g[HIGH] if k == 0 { ret cut_up(g, 1, h) } if k == 1 { ret cut_up(g, w, 1) } if k == 2 { ret cut_up(g, 2, 1) } if k == 3 { ret cut_up(g, 1, 2) }
   if k == 4 { ret cut_up(g, 3, 1) } if k == 5 { ret cut_up(g, 1, 3) } if k == 6 { ret cut_up(g, 2, 2) } if w > h { ret cut_up(g, w / h, 1) } ret cut_up(g, 1, h / w)
@@ -432,19 +449,29 @@ fn pick(l, k, how) {                                   # the one with the most, 
   i = 0 while i < n { if $worth[i] == $worth[at] && !same(l[i + 1], l[at + 1]) { ret 0 } i = i + 1 }
   ret l[at + 1]
 }
-fn these(l, k, how) {                                  # only those: 0 with more than k cells, 1 whose shape is there more than once, 2 only once, 3 all but the largest, 4 all but the smallest
-  n = l[0] i = 0 while i < n { if how == 1 || how == 2 { $worth[i] = trait(l, i, 8) } else { $worth[i] = trait(l, i, 2) } i = i + 1 }
+fn these(l, k, how) {                                  # only those: 0 with more than k cells, 1 whose shape is there more than once, 2 only once, 3 all but the largest, 4 all but the smallest, 5 the largest ones, 6 the smallest ones, 7 of more than one colour, 8 with closed rooms
+  n = l[0] i = 0 while i < n { if how == 1 || how == 2 { $worth[i] = trait(l, i, 8) } else if how == 7 { $worth[i] = trait(l, i, 3) } else if how == 8 { $worth[i] = trait(l, i, 14) } else { $worth[i] = trait(l, i, 2) } i = i + 1 }
   hi = 0 lo = 0 i = 1 while i < n { if $worth[i] > $worth[hi] { hi = i } if $worth[i] < $worth[lo] { lo = i } i = i + 1 }
-  r = room(8 * n + 8) m = 0 i = 0 while i < n { v = $worth[i] on = v > k if how == 1 { on = v > 1 } if how == 2 { on = v == 1 } if how == 3 { on = v < $worth[hi] } if how == 4 { on = v > $worth[lo] } if on { m = m + 1 r[m] = l[i + 1] } i = i + 1 }
+  r = room(8 * n + 8) m = 0 i = 0 while i < n { v = $worth[i] on = v > k if how == 1 { on = v > 1 } if how == 2 { on = v == 1 } if how == 3 { on = v < $worth[hi] } if how == 4 { on = v > $worth[lo] } if how == 5 { on = v == $worth[hi] } if how == 6 { on = v == $worth[lo] } if how == 7 { on = v > 1 } if how == 8 { on = v > 0 } if on { m = m + 1 r[m] = l[i + 1] } i = i + 1 }
   if !m || m == n { ret 0 } r[0] = m ret r
 }
 fn ordered(l, k, down) { n = l[0] if n < 2 { ret 0 } i = 0 while i < n { $worth[i] = trait(l, i, k) i = i + 1 } by_worth(n, down) r = room(8 * n + 8) r[0] = n i = 0 while i < n { r[i + 1] = l[$rank[i] + 1] i = i + 1 } ret r }
-fn merged(l, k) {                                      # pieces of one size on top of each other: 0 the first that is not empty, 1 the last, 2 where all are, 3 where only one is, 4 the most common colour
-  n = l[0] if n < 2 { ret 0 } g = l[1] i = 2 while i <= n { q = l[i] if q[WIDE] != g[WIDE] || q[HIGH] != g[HIGH] { ret 0 } i = i + 1 }
+fn merged(l, k) {                                      # pieces of one size on top of each other: 0 the first that is not empty, 1 the last, 2 where all are, 3 where only one is, 4 the most common colour, 5 in the order that fits
+  n = l[0] if n < 2 || k == 5 && n != $fitted { ret 0 } g = l[1] i = 2 while i <= n { q = l[i] if q[WIDE] != g[WIDE] || q[HIGH] != g[HIGH] { ret 0 } i = i + 1 }
   r = like(g) j = CELLS e = CELLS + g[WIDE] * g[HIGH]
   while j < e { first = 0 last = 0 full = 0 i = 0 while i < 10 { $votes[i] = 0 i = i + 1 } i = 1 while i <= n { c = peek8(l[i] + j) $votes[c] = $votes[c] + 1 if c { if !first { first = c } last = c full = full + 1 } i = i + 1 }
-    c = first if k == 1 { c = last } if k == 2 && full < n || k == 3 && full != 1 { c = 0 } if k == 4 { c = 0 i = 1 while i < 10 { if $votes[i] > $votes[c] { c = i } i = i + 1 } } poke8(r + j, c) j = j + 1 }
+    c = first if k == 5 { c = 0 i = 0 while i < n && !c { c = peek8(l[$fitting[i] + 1] + j) i = i + 1 } } if k == 1 { c = last } if k == 2 && full < n || k == 3 && full != 1 { c = 0 } if k == 4 { c = 0 i = 1 while i < 10 { if $votes[i] > $votes[c] { c = i } i = i + 1 } } poke8(r + j, c) j = j + 1 }
   ret r
+}
+$fitting = alloc(8 * 16) $fitted = 0 $above = alloc(8 * 256)
+fn fitting(ls) {                                       # in which order must the pieces lie on top of each other to make the answers? Always the same number of them, $fitting: the topmost first
+  $fitted = 0 n = ls[0][0] if n < 2 || n > 8 { ret 0 } i = 0 while i < 256 { $above[i] = 0 i = i + 1 }
+  p = 0 while p < $pairs { l = ls[p] if l[0] != n { ret 0 } i = 1 while i <= n { if l[i][WIDE] != l[1][WIDE] || l[i][HIGH] != l[1][HIGH] { ret 0 } i = i + 1 }
+    if p < $shown { o = $out[p] if o[WIDE] != l[1][WIDE] || o[HIGH] != l[1][HIGH] { ret 0 } j = CELLS e = CELLS + o[WIDE] * o[HIGH]
+      while j < e { c = peek8(o + j) who = -1 m = 0 any = 0 i = 0 while i < n { q = peek8(l[i + 1] + j) any = any | q if q && q == c { who = i m = m + 1 } i = i + 1 }
+        if c && !m || !c && any { ret 0 } if m == 1 { i = 0 while i < n { q = peek8(l[i + 1] + j) if q && q != c { $above[who * 16 + i] = 1 } i = i + 1 } } j = j + 1 } } p = p + 1 }
+  k = 0 while k < n { who = -1 i = n - 1 while i >= 0 { free = !$above[i * 17] j = 0 while j < n { if $above[j * 16 + i] { free = 0 } j = j + 1 } if free { who = i } i = i - 1 } if who < 0 { ret 0 }
+    $fitting[k] = who j = 0 while j < n { $above[who * 16 + j] = 0 j = j + 1 } $above[who * 17] = 1 k = k + 1 } $fitted = n ret n
 }
 fn stacked(l, k) {                                     # 0 side by side, 1 one below the other
   n = l[0] if n < 2 { ret 0 } w = 0 h = 0 i = 1 while i <= n { q = l[i] if k { h = h + q[HIGH] if q[WIDE] > w { w = q[WIDE] } } else { w = w + q[WIDE] if q[HIGH] > h { h = q[HIGH] } } i = i + 1 }
@@ -473,10 +500,17 @@ fn measured(g, k, how) {                               # every cell of a thing g
   else { l = pieces(g, how) if !l { ret 0 } n = l[0] at = $mine i = 0 while i < m { $mine[i] = $lab[i] i = i + 1 } i = 0 while i < n { $worth[i] = trait(l, i, k) i = i + 1 } }
   if mode { lo = 1000 hi = 0 i = 0 while i < n { v = $worth[i] if v > 1000 { v = 1000 $worth[i] = v } if v < lo { lo = v } if v > hi { hi = v } i = i + 1 } i = lo while i <= hi { $howmany[i] = 0 i = i + 1 } i = 0 while i < n { v = $worth[i] $howmany[v] = $howmany[v] + 1 i = i + 1 }
     if mode == 3 { i = lo while i <= hi { $howmany[i] = $howmany[i] == 1 i = i + 1 } }
-    else { r = 0 i = hi e = lo - 1 s = -1 if mode == 2 { i = lo e = hi + 1 s = 1 } while i != e { v = $howmany[i] $howmany[i] = r r = r + (v > 0) i = i + s } }
+    else { r = 0 i = hi e = lo - 1 s = -1 if mode == 2 || mode > 3 { i = lo e = hi + 1 s = 1 } while i != e { v = $howmany[i] $howmany[i] = r if mode > 3 { $howmany[i] = r % (mode - 2) } r = r + (v > 0) i = i + s } }
     i = 0 while i < n { $worth[i] = $howmany[$worth[i]] i = i + 1 } }
   i = 0 while i < n { v = $worth[i] + 1 if v > 250 { v = 250 } $worth[i] = v i = i + 1 }
   r = like(g) i = 0 while i < m { j = at[i] if j >= 0 { poke8(r + CELLS + i, $worth[j]) } i = i + 1 } ret r
+}
+$shapes = alloc(8 * 200) $nshapes = 0 $outlines = alloc(8 * 200) $noutlines = 0
+fn shapes(g, how, any) {                               # each shape of the puzzle has a number: things of one shape get the same one, in all pictures
+  l = pieces(g, how) if !l { ret 0 } n = l[0] m = g[WIDE] * g[HIGH] r = like(g) i = 0 while i < m { $mine[i] = $lab[i] i = i + 1 } i = 0
+  while i < n { q = l[i + 1] k = 0 if any { h = outline_number(q) while k < $noutlines && $outlines[k] != h { k = k + 1 } if k == $noutlines { if k == 200 { ret 0 } $outlines[k] = h $noutlines = k + 1 } }
+    else { while k < $nshapes && !same_shape($shapes[k], q) { k = k + 1 } if k == $nshapes { if k == 200 { ret 0 } $shapes[k] = q $nshapes = k + 1 } } $worth[i] = k + 1 i = i + 1 }
+  i = 0 while i < m { j = $mine[i] if j >= 0 { poke8(r + CELLS + i, $worth[j]) } i = i + 1 } ret r
 }
 fn inside(g, k) {                                      # where a cell is in the box around its thing: from the left, from the top, from the edge, a chessboard, in the middle
   n = label(g, 1) r = like(g) w = g[WIDE] i = 0 m = w * g[HIGH]
@@ -530,8 +564,18 @@ fn arranged(l) {                                       # pieces of one size clos
   a = 0 b = 0 i = 1 while i <= n { if $worth[i] > a { a = $worth[i] } if $rank[i] > b { b = $rank[i] } i = i + 1 } a = a + 1 b = b + 1 if !fits(a * w, b * h) || a * b != n { ret 0 } r = grid(a * w, b * h)
   i = 1 while i <= n { q = l[i] y = 0 while y < h { x = 0 while x < w { put(r, $worth[i] * w + x, $rank[i] * h + y, px(q, x, y)) x = x + 1 } y = y + 1 } i = i + 1 } ret r
 }
-fn near(g, c, n) {                                     # 1 next to that colour
-  w = g[WIDE] h = g[HIGH] r = like(g) p = spread_out(g) q = r + CELLS while h { x = 0 while x < w { d = 0 while d < n && peek8(p + x + $leap[d]) != c { d = d + 1 } if d < n { poke8(q + x, 1) } x = x + 1 } p = p + 32 q = q + w h = h - 1 } ret r
+fn near(g, c, n) {                                     # 1 next to that colour: 4 to a side, 8 or at a corner, 12 only at a corner
+  w = g[WIDE] h = g[HIGH] r = like(g) p = spread_out(g) q = r + CELLS from = 0 if n > 8 { from = 4 n = 8 } while h { x = 0 while x < w { d = from while d < n && peek8(p + x + $leap[d]) != c { d = d + 1 } if d < n { poke8(q + x, 1) } x = x + 1 } p = p + 32 q = q + w h = h - 1 } ret r
+}
+fn flood(g, c, n) {                                    # the colour spreads over all empty cells that it reaches: 4 to the sides, 8 over corners too
+  w = g[WIDE] h = g[HIGH] r = like(g) p = spread_out(g) sp = 0 y = 0 while y < h { x = 0 while x < w { if peek8(p + y * 32 + x) == c { $stack[sp] = p + y * 32 + x sp = sp + 1 } x = x + 1 } y = y + 1 }
+  while sp { sp = sp - 1 q = $stack[sp] d = 0 while d < n { t = q + $leap[d] if !peek8(t) { poke8(t, c) $stack[sp] = t sp = sp + 1 } d = d + 1 } }
+  y = 0 while y < h { x = 0 while x < w { poke8(r + CELLS + y * w + x, peek8(p + y * 32 + x)) x = x + 1 } y = y + 1 } ret r
+}
+fn way_through(g, c, every) {                          # how many steps through empty cells it is from that colour, or only which of every so many it is
+  w = g[WIDE] h = g[HIGH] r = like(g) p = spread_out(g) from = 0 to = 0 far = 0 y = 0 while y < h { x = 0 while x < w { if peek8(p + y * 32 + x) == c { $stack[to] = p + y * 32 + x to = to + 1 } x = x + 1 } y = y + 1 }
+  while from < to && far < 240 { far = far + 1 e = to while from < e { q = $stack[from] from = from + 1 d = 0 while d < 4 { t = q + $leap[d] if !peek8(t) { poke8(t, 254) $stack[to] = t to = to + 1 u = t - p v = far if every { v = 1 + far % every } poke8(r + CELLS + (u >> 5) * w + (u & 31), v) } d = d + 1 } } }
+  ret r
 }
 fn having(g, c, how) {                                 # how many cells of that colour the thing has
   n = label(g, how) if n < 1 { ret 0 } i = 0 while i < n { $hue[i] = 1 i = i + 1 } m = g[WIDE] * g[HIGH] i = 0 while i < m { t = $lab[i] if t >= 0 && peek8(g + CELLS + i) == c && $hue[t] < 250 { $hue[t] = $hue[t] + 1 } i = i + 1 }
@@ -559,13 +603,19 @@ fn fields(g, k) {                                      # between lines from one 
     v = a if k == 1 { v = b } if k == 4 { v = $worth[i] } if k == 8 { v = a + b & 1 } if k > 8 { c = 0 x = s + q[WIDE] while x + 1 < g[WIDE] { c = c + ($colon[x] && !$colon[x + 1]) x = x + 1 } d = 0 y = t + q[HIGH] while y + 1 < g[HIGH] { d = d + ($rowon[y] && !$rowon[y + 1]) y = y + 1 } v = c if k == 10 { v = d } if k == 11 { v = (a == c) + 2 * (b == d) } } if k > 4 && k < 8 { v = 0 j = 1 while j <= n { if k == 5 { v = v + ($worth[j] > $worth[i]) } if k == 6 { v = v + ($worth[j] < $worth[i]) } if k == 7 { v = v + same(q, l[j]) } j = j + 1 } } if v > 240 { v = 240 }
     y = 0 while y < q[HIGH] { x = 0 while x < q[WIDE] { if k == 2 { v = x } if k == 3 { v = y } put(r, s + x, t + y, v + 1) x = x + 1 } y = y + 1 } i = i + 1 } ret r
 }
+fn in_corners(g) {                                     # the empty inside of a rectangle whose corners have one colour takes that colour
+  r = like(g) w = g[WIDE] h = g[HIGH] some = 0 y = 0
+  while y < h { x = 0 while x < w { c = px(g, x, y) if c { a = x + 1 while a < w && px(g, a, y) != c { a = a + 1 } b = y + 1 while b < h && px(g, x, b) != c { b = b + 1 }
+        if a < w && b < h && a > x + 1 && b > y + 1 && px(g, a, b) == c { free = 1 v = y + 1 while v < b { u = x + 1 while u < a { if px(g, u, v) { free = 0 } u = u + 1 } v = v + 1 } v = y + 1 while v < b && free { some = 1 u = x + 1 while u < a { put(r, u, v, c) u = u + 1 } v = v + 1 } } } x = x + 1 } y = y + 1 }
+  if !some { ret 0 } ret r
+}
 fn between(g) {                                        # 1 with something to the left and to the right, 2 above and below, 3 both
   r = like(g) a = seen(g, 0) b = seen(g, 1) c = seen(g, 2) d = seen(g, 3) i = CELLS e = CELLS + g[WIDE] * g[HIGH] while i < e { poke8(r + i, (peek8(a + i) && peek8(b + i)) + 2 * (peek8(c + i) && peek8(d + i))) i = i + 1 } ret r
 }
 
 # ---------- filling in what is missing ----------
-fn resized(g, w, h, k) {                               # to the size of the answer: 0 empty, 1 the picture at the top left, 2 its pattern goes on, 3 in the middle, 4 at the bottom right
-  if !fits(w, h) { ret 0 } r = grid(w, h) if !k { ret r } if k == 5 { c = commonest(g) if !$many[c] { ret 0 } i = CELLS while i < CELLS + w * h { poke8(r + i, c) i = i + 1 } ret r } u = g[WIDE] v = g[HIGH] a = 0 b = 0 if k == 3 { a = (w - u) / 2 b = (h - v) / 2 } if k == 4 { a = w - u b = h - v }
+fn resized(g, w, h, k) {                               # to the size of the answer: 0 empty, 1 the picture at the top left, 2 its pattern goes on, 3 in the middle, 4 at the bottom right, 9 at the top right, 10 at the bottom left
+  if !fits(w, h) { ret 0 } r = grid(w, h) if !k { ret r } if k == 5 { c = commonest(g) if !$many[c] { ret 0 } i = CELLS while i < CELLS + w * h { poke8(r + i, c) i = i + 1 } ret r } u = g[WIDE] v = g[HIGH] a = 0 b = 0 if k == 3 { a = (w - u) / 2 b = (h - v) / 2 } if k == 4 { a = w - u b = h - v } if k == 9 { a = w - u } if k == 10 { b = h - v }
   if k == 2 { a = period(g, 0) b = period(g, 1)
     y = 0 while y < h { x = 0 while x < w { put(r, x, y, px(g, x % a, y % b)) x = x + 1 } y = y + 1 } ret r }
   if k == 6 || k == 7 { if u % w || v % h || u == w && v == h { ret 0 } a = u / w b = v / h y = 0
@@ -603,6 +653,28 @@ fn stamped(g) {                                        # the largest thing again
     k = k + 1 }
   if !made { ret 0 } ret r
 }
+fn the_thing(g, k) {                                   # the last ones that were labelled: number k by itself
+  a = $cx0[k] b = $cy0[k] r = grid($cx1[k] - a + 1, $cy1[k] - b + 1) y = b while y <= $cy1[k] { x = a while x <= $cx1[k] { if $lab[y * g[WIDE] + x] == k { put(r, x - a, y - b, px(g, x, y)) } x = x + 1 } y = y + 1 } ret r
+}
+fn completed(g, gone) {                                # where only some colours of a thing are to be seen, the rest of it comes too: turned in any way, and up to 4 times as large
+  n = label(g, 3) if n < 2 { ret 0 } w = g[WIDE] h = g[HIGH] m = w * h few = 0 l = room(8 * n) i = 0 while i < n { l[i] = i | 1024 - $size[i] << 16 i = i + 1 } sort_words(l, n)
+  hs = room(8 * m) i = 0 while i < m { hs[i] = $lab[i] $mine[i] = 0 i = i + 1 } done = room(8 * n) i = 0 while i < n { done[i] = 0 i = i + 1 } ts = room(8 * 20 * 6) ways = room(8 * 6 * 32) nw = 0 i = 0
+  while i < n && few < 6 { t = l[i] & 65535 q = 0 if $size[t] > 1 { q = the_thing(g, t) } nc = 0 if q { nc = colours(q) } if nc > 1 && nc < 6 { e = ts + 160 * few e[18] = t e[0] = 0 c = 0 k = 1 while k < 10 { e[k] = 0 if $many[k] { e[k] = 1 << c c = c + 1 } k = k + 1 } k = 0 while k < 8 { e[10 + k] = q if k { e[10 + k] = turned(q, k) } k = k + 1 }
+      seen = 1 while seen < (1 << nc) - 1 { v = 0 k = 1 while k < 10 { if e[k] & seen { v = v + $many[k] } k = k + 1 } ways[nw] = 1024 - v << 20 | few << 8 | seen nw = nw + 1 seen = seen + 1 } few = few + 1 } i = i + 1 }
+  if !nw { ret 0 } sort_words(ways, nw) r = copy_of(g) made = 0 z = 0                               # what shows the most cells comes first: that is the surest
+  while z < nw { e = ts + 160 * (ways[z] >> 8 & 255) seen = ways[z] & 255 t = e[18] z = z + 1 free = 1 i = 0 while i < m && free { if hs[i] == t && $mine[i] == 1 { free = 0 } i = i + 1 } s = 1
+    while s < 5 && free { k = 0 while k < 8 { o = e[10 + k] u = o[WIDE] v = o[HIGH] j = 0 while !(e[peek8(o + CELLS + j)] & seen) { j = j + 1 } fc = peek8(o + CELLS + j) fx = j % u * s fy = j / u * s
+        if u * s <= w * 2 && v * s <= h * 2 { i = 0 while i < m { if peek8(g + CELLS + i) == fc && !$mine[i] && hs[i] != t && copy_at(g, o, i % w - fx, i / w - fy, s, seen, e) { made = 1 done[t] = 1
+              j = 0 while j < u * v * s * s { x = j % (u * s) y = j / (u * s) c = px(o, x / s, y / s) x = x + i % w - fx y = y + i / w - fy if c && see(g, x, y) >= 0 { put(r, x, y, c) $mine[y * w + x] = 1 } j = j + 1 } } i = i + 1 } } k = k + 1 } s = s + 1 }
+    if done[t] { i = 0 while i < m { if hs[i] == t && !$mine[i] { $mine[i] = 2 } i = i + 1 } } }
+  if !made { ret 0 } if gone { i = 0 while i < m { if $mine[i] == 2 { poke8(r + CELLS + i, 0) } i = i + 1 } } ret r
+}
+fn copy_at(g, o, a, b, s, seen, parts) {               # is this thing here, s times as large, but only its colours in `seen`?
+  u = o[WIDE] v = o[HIGH] w = g[WIDE] y = 0
+  while y < v { x = 0 while x < u { c = px(o, x, y) if c { on = parts[c] & seen j = 0
+        while j < s * s { p = a + x * s + j % s q = b + y * s + j / s e = see(g, p, q) if on { if e != c || $mine[q * w + p] { ret 0 } if see(g, p + 1, q) == c && at_scale(o, p + 1 - a, q - b, s) != c || see(g, p - 1, q) == c && at_scale(o, p - 1 - a, q - b, s) != c || see(g, p, q + 1) == c && at_scale(o, p - a, q + 1 - b, s) != c || see(g, p, q - 1) == c && at_scale(o, p - a, q - 1 - b, s) != c { ret 0 } } else if e > 0 { ret 0 } j = j + 1 } } x = x + 1 } y = y + 1 } ret 1
+}
+fn at_scale(o, x, y, s) { if x < 0 || y < 0 { ret 0 } ret see(o, x / s, y / s) }
 fn keyed(g, back) {                                    # two cells of two colours by themselves mean: this one becomes that one
   n = label(g, 2) i = 0 while i < 10 { $map[i] = i i = i + 1 } keys = 0 w = g[WIDE] k = 0
   while k < n { if $size[k] == 2 { a = px(g, $cx0[k], $cy0[k]) b = px(g, $cx1[k], $cy1[k]) if a != b { if back { $map[b] = a } else { $map[a] = b } keys = keys + 1 $size[k] = 0 } } k = k + 1 } if !keys { ret 0 }
@@ -650,6 +722,19 @@ fn largest_frame(g, k) {                               # the largest box with a 
   while y < h - 2 { x = 0 while x < w - 2 { c = px(g, x, y) i = y * w + x m = peek8($right + i) n = peek8($down + i)
       if c && $many[c] * 2 < w * h && m > 2 && n > 2 && m * n > best { b = n while b > 2 && b * m > best { v = peek8($right + i + (b - 1) * w) if v > m { v = m } a = v while a > 2 && a * b > best { if peek8($down + i + a - 1) >= b { best = a * b left = x top = y s = a t = b } a = a - 1 } b = b - 1 } } x = x + 1 } y = y + 1 }
   if best == 8 { ret 0 } if k { ret part(g, left + 1, top + 1, s - 2, t - 2) } ret part(g, left, top, s, t)
+}
+fn at_lines(g) {                                       # mirrored at the lines from one side to the other
+  w = g[WIDE] h = g[HIGH] s = -1 t = -1 a = 0 b = 0 x = 0 while x < w { if plain_column(g, x) > 0 { if s < 0 { s = x } a = x } x = x + 1 } y = 0 while y < h { if plain_row(g, y) > 0 { if t < 0 { t = y } b = y } y = y + 1 }
+  if s < 0 && t < 0 || s >= 0 && (a - s > 3 || !s || a == w - 1) || t >= 0 && (b - t > 3 || !t || b == h - 1) { ret 0 } s = s + a t = t + b r = copy_of(g) y = 0
+  while y < h { x = 0 while x < w { e = px(g, x, y) if e { i = 1 while i < 4 { if !(i & 1 && s < 0) && !(i & 2 && t < 0) { u = x v = y if i & 1 { u = s - x } if i & 2 { v = t - y } if see(r, u, v) == 0 { put(r, u, v, e) } } i = i + 1 } } x = x + 1 } y = y + 1 } ret r
+}
+fn overflow(g, k) {                                    # the box around each thing, or each colour: 1 inside, 2 an opening in its rim, 3 straight out of it to the edge or to something, 4 diagonally out of its ends
+  n = 9 if !k { n = label(g, 1) if n > MANY { ret 0 } } r = like(g) made = 0 i = 0
+  while i < n { ok = 1 if k { ok = box_of(g, i + 1) != 0 } else { $x0 = $cx0[i] $y0 = $cy0[i] $x1 = $cx1[i] $y1 = $cy1[i] }
+    if ok && $x1 - $x0 > 1 && $y1 - $y0 > 1 { a = $x0 b = $y0 c = $x1 d = $y1 y = b while y <= d { x = a while x <= c { if !px(g, x, y) { side = (x == a) + 2 * (x == c) + 4 * (y == b) + 8 * (y == d) if !side { put(r, x, y, 1) made = 1 }
+            if side == 1 || side == 2 || side == 4 || side == 8 { put(r, x, y, 2) p = 0 q = 0 if side == 1 { p = -1 } if side == 2 { p = 1 } if side == 4 { q = -1 } if side == 8 { q = 1 } u = x + p v = y + q while see(g, u, v) == 0 { if !px(r, u, v) { put(r, u, v, 3) } u = u + p v = v + q }
+              e = -1 while e < 2 { if see(g, x + e * (q != 0), y + e * (p != 0)) > 0 { u = x + p + e * (q != 0) v = y + q + e * (p != 0) while see(g, u, v) == 0 { if !px(r, u, v) { put(r, u, v, 4) } u = u + p + e * (q != 0) v = v + q + e * (p != 0) } } e = e + 2 } } } x = x + 1 } y = y + 1 } } i = i + 1 }
+  if !made { ret 0 } ret r
 }
 fn around(g, c, k) {                                   # mirrored at the middle of one colour: 0 left-right and up-down, 1 also across the diagonals
   if !c || !box_of(g, c) { ret 0 } s = $x0 + $x1 t = $y0 + $y1 if k && (s - t & 1) { ret 0 } w = g[WIDE] h = g[HIGH] r = copy_of(g) y = 0
@@ -723,7 +808,12 @@ fn pooled(g, n) {                                      # one cell for n by n cel
   w = g[WIDE] h = g[HIGH] if w % n || h % n || w == n && h == n { ret 0 } r = grid(w / n, h / n) y = 0
   while y < h / n { x = 0 while x < w / n { i = 0 while i < 10 { $votes[i] = 0 i = i + 1 } i = 0 while i < n * n { c = px(g, x * n + i % n, y * n + i / n) $votes[c] = $votes[c] + 1 i = i + 1 } c = 1 i = 2 while i < 10 { if $votes[i] > $votes[c] { c = i } i = i + 1 } if $votes[c] { put(r, x, y, c) } x = x + 1 } y = y + 1 } ret r
 }
-fn squared(g) {                                        # one row or one column becomes a square
+fn striped(g, down) {                                  # the colours of its rows, or its columns, each once, if each of them has only one
+  n = g[WIDE] if down { n = g[HIGH] } r = grid(1, n) m = 0 last = 0 i = 0 while i < n { c = 0 if down { c = plain_row(g, i) } else { c = plain_column(g, i) } if c < 0 { ret 0 } if c && c != last { poke8(r + CELLS + m, c) m = m + 1 } last = c i = i + 1 }
+  if m < 2 { ret 0 } r[HIGH] = m if !down { r[WIDE] = m r[HIGH] = 1 } ret r
+}
+fn squared(g) {                                        # one row or one column becomes a square, or the colours of its stripes do
+  if g[WIDE] > 1 && g[HIGH] > 1 { q = striped(g, 1) if !q { q = striped(g, 0) } if !q { ret 0 } g = q }
   w = g[WIDE] h = g[HIGH] if (w == 1) == (h == 1) { ret 0 } n = w * h r = grid(n, n) i = 0 while i < n * n { c = i % n if w == 1 { c = i / n } poke8(r + CELLS + i, peek8(g + CELLS + c)) i = i + 1 } ret r
 }
 fn field_facts(g, k) {                                 # one cell for each field with what `trait` says about it; with 32: its rank from the most, with 64: from the least
@@ -755,12 +845,12 @@ fn roomiest(g, thin) {                                 # 1 in the largest rectan
 }
 # ---------- what it can do: one step ----------
 const MOSTSTEPS = 1024
-$code = alloc(8 * MOSTSTEPS) $arg = alloc(8 * MOSTSTEPS) $family = alloc(8 * MOSTSTEPS) $takes = alloc(8 * MOSTSTEPS) $gives = alloc(8 * MOSTSTEPS)
-$named = alloc(8 * MOSTSTEPS) $members = alloc(8 * MOSTSTEPS) $open = alloc(8 * MOSTSTEPS) $steps = 0 $families = 0 $byrules = 0
+$code = alloc(8 * MOSTSTEPS) $arg = alloc(8 * MOSTSTEPS) $family = alloc(8 * MOSTSTEPS) $takes = alloc(8 * MOSTSTEPS) $gives = alloc(8 * MOSTSTEPS) $puts = alloc(8 * MOSTSTEPS) $cuts = alloc(8 * MOSTSTEPS)
+$named = alloc(8 * MOSTSTEPS) $members = alloc(8 * MOSTSTEPS) $open = alloc(8 * MOSTSTEPS) $steps = 0 $families = 0 $byrules = 0 $bythings = 0 $stamps = 0 $inthings = 0
 fn can(name: str, code, a, takes, gives) {             # steps of one name share what is known about them, whatever their colour
   if !$families || str_at($named[$families - 1]) != name { $named[$families] = addr(name) $families = $families + 1 }
   if $steps == MOSTSTEPS { pt "too many abilities: raise MOSTSTEPS" sys(60, 1) }
-  o = $steps $code[o] = code $arg[o] = a $family[o] = $families - 1 $takes[o] = takes $gives[o] = gives $steps = o + 1
+  o = $steps $code[o] = code $arg[o] = a $family[o] = $families - 1 $takes[o] = takes $gives[o] = gives $steps = o + 1 $puts[$family[o]] = takes == PIECES $cuts[$family[o]] = gives == PIECES
 }
 fn learn_steps() {
   can("start", 0, 0, 3, PICTURE)
@@ -775,7 +865,8 @@ fn learn_steps() {
   can("twice side by side", 8, 2 + 8, 0, 0) can("twice one below the other", 8, 1 + 16, 0, 0) can("2 by 2 times", 8, 2 + 16, 0, 0) can("3 by 3 times", 8, 3 + 24, 0, 0) can("3 times side by side", 8, 3 + 8, 0, 0) can("3 times one below the other", 8, 1 + 24, 0, 0)
   can("with its mirror image to the right", 8, 2 + 8 + 64, 0, 0) can("with its mirror image to the left", 8, 2 + 8 + 64 * 5, 0, 0) can("with its mirror image below", 8, 1 + 16 + 64 * 2, 0, 0) can("with its mirror image above", 8, 1 + 16 + 64 * 10, 0, 0)
   can("with mirror images all around", 8, 2 + 16 + 64 * 3, 0, 0) can("with mirror images all around, inside out", 8, 2 + 16 + 64 * 15, 0, 0) can("3 by 3 times, every second one mirrored", 8, 3 + 24 + 64 * 3, 0, 0) can("3 by 3 times, every second row mirrored", 8, 3 + 24 + 64 * 1, 0, 0) can("3 by 3 times around the middle, mirrored", 8, 3 + 24 + 64 * 15, 0, 0)
-  can("four quarter turns", 9, 0, 0, 0) can("itself for each coloured cell", 10, 0, 0, 0) can("itself for each empty cell", 10, 1, 0, 0) can("itself for each cell of its most common colour", 10, 2, 0, 0) can("itself for each cell of its rarest colour", 10, 3, 0, 0)
+  can("four quarter turns", 9, 0, 0, 0) can("four quarter turns, the other way", 9, 1, 0, 0) can("with its mirror image to the right, the middle once", 8, 1024, 0, 0) can("with its mirror image to the left, the middle once", 8, 1025, 0, 0) can("with its mirror image below, the middle once", 8, 1026, 0, 0) can("with its mirror image above, the middle once", 8, 1027, 0, 0)
+  can("with mirror images all around, at the top right", 8, 2 + 16 + 64 * 7, 0, 0) can("with mirror images all around, at the bottom left", 8, 2 + 16 + 64 * 11, 0, 0) can("itself for each coloured cell", 10, 0, 0, 0) can("itself for each empty cell", 10, 1, 0, 0) can("itself for each cell of its most common colour", 10, 2, 0, 0) can("itself for each cell of its rarest colour", 10, 3, 0, 0)
   can("an empty frame around it", 11, 0, 0, 0) can("without its outer cells", 11, 1, 0, 0) i = 0 while i < 25 { if i != 12 { can("what is up to 2 cells away", 12, i, 0, 0) } i = i + 1 } i = 4 while i < 8 { can("move by one " + to_side(i - 4) + ", around the edge", 34, i, 0, 0) i = i + 1 } can("sort its rows, the emptiest on top", 13, 0, 0, 0) can("sort its columns, the emptiest on the left", 13, 1, 0, 0) can("sort its rows, the fullest on top", 13, 2, 0, 0) can("sort its columns, the fullest on the left", 13, 3, 0, 0)
   can("its most common colour", 14, 0, 0, 0) can("its rarest colour", 14, 1, 0, 0) can("its colours in a column", 14, 2, 0, 0) can("its colours in a row", 14, 3, 0, 0)
   can("fall right", 15, 0, 0, 0) can("fall left", 15, 1, 0, 0) can("fall down", 15, 2, 0, 0) can("fall up", 15, 3, 0, 0)
@@ -783,13 +874,13 @@ fn learn_steps() {
   can("join equal colours across", 19, 0, 0, 0) can("join equal colours up and down", 19, 1, 0, 0) can("join equal colours", 19, 2, 0, 0) can("join equal colours diagonally", 19, 3, 0, 0) can("join equal colours in all directions", 19, 4, 0, 0)
   can("what joins equal colours across", 19, 8, 0, 0) can("what joins equal colours up and down", 19, 9, 0, 0) can("what joins equal colours", 19, 10, 0, 0) can("what joins equal colours diagonally", 19, 11, 0, 0)
   can("a line around, without corners", 20, 4, 0, 0) can("a line around", 20, 8, 0, 0) can("without the inside", 21, 4, 0, 0) can("without the inside, corners too", 21, 8, 0, 0) can("only the inside", 21, 20, 0, 0) can("only the inside, corners too", 21, 24, 0, 0)
-  can("the nearest colour", 22, 0, 0, 0) can("make it symmetric left-right", 23, 0, 0, 0) can("make it symmetric up-down", 23, 1, 0, 0) can("make it symmetric", 23, 2, 0, 0) can("make it symmetric across the diagonal", 23, 3, 0, 0) can("make it symmetric in all ways", 23, 4, 0, 0)
+  can("the nearest colour", 22, 0, 0, 0) can("make it symmetric left-right", 23, 0, 0, 0) can("make it symmetric up-down", 23, 1, 0, 0) can("make it symmetric", 23, 2, 0, 0) can("make it symmetric across the diagonal", 23, 3, 0, 0) can("make it symmetric across the other diagonal", 23, 5, 0, 0) can("make it symmetric in all ways", 23, 4, 0, 0)
   can("complete its symmetry", 24, 0, 0, 0) can("continue its pattern", 25, 0, 0, 0) can("the closed rooms", 26, 0, 0, 0) can("the rooms closed at the corners too", 26, 1, 0, 0) can("fill the closed rooms", 27, 0, 0, 0)
   can("without single cells", 28, 1, 0, 0) can("without things up to 2 cells", 28, 2, 0, 0) can("without things up to 3 cells", 28, 3, 0, 0) can("without single cells, corners do not count", 28, 5, 0, 0) can("single cells like their neighbours", 29, 0, 0, 0)
-  can("fill the box around each thing", 30, 1, 0, 0) can("fill the box around each thing of many colours", 30, 3, 0, 0) can("fill the rooms with their colour", 31, 0, 0, 0) can("back to its place", 32, 0, 0, 0) can("empty, of the size of the answer", 33, 0, 0, 0) can("at the top left, of the size of the answer", 33, 1, 0, 0) can("its pattern goes on to the size of the answer", 33, 2, 0, 0) can("in the middle, of the size of the answer", 33, 3, 0, 0) can("at the bottom right, of the size of the answer", 33, 4, 0, 0) can("full of its most common colour, of the size of the answer", 33, 5, 0, 0) can("shrunk to the size of the answer", 33, 6, 0, 0) can("shrunk to the size of the answer, empty cells count too", 33, 7, 0, 0) can("stretched to the size of the answer", 33, 8, 0, 0)
-  can("complete its quarter turns", 27, 1, 0, 0) can("a column for each colour, as high as it is common", 27, 2, 0, 0) can("a row for each colour, as long as it is common", 27, 3, 0, 0) can("the largest thing again wherever its marks are", 27, 4, 0, 0) can("change colours by the key", 27, 5, 0, 0) can("change colours by the key, backwards", 27, 6, 0, 0)
+  can("fill the box around each thing", 30, 1, 0, 0) can("fill the box around each thing of many colours", 30, 3, 0, 0) can("fill the rooms with their colour", 31, 0, 0, 0) can("back to its place", 32, 0, 0, 0) can("empty, of the size of the answer", 33, 0, 0, 0) can("at the top left, of the size of the answer", 33, 1, 0, 0) can("its pattern goes on to the size of the answer", 33, 2, 0, 0) can("in the middle, of the size of the answer", 33, 3, 0, 0) can("at the bottom right, of the size of the answer", 33, 4, 0, 0) can("at the top right, of the size of the answer", 33, 9, 0, 0) can("at the bottom left, of the size of the answer", 33, 10, 0, 0) can("full of its most common colour, of the size of the answer", 33, 5, 0, 0) can("shrunk to the size of the answer", 33, 6, 0, 0) can("shrunk to the size of the answer, empty cells count too", 33, 7, 0, 0) can("stretched to the size of the answer", 33, 8, 0, 0)
+  can("complete its quarter turns", 27, 1, 0, 0) can("a column for each colour, as high as it is common", 27, 2, 0, 0) can("a row for each colour, as long as it is common", 27, 3, 0, 0) can("the largest thing again wherever its marks are", 27, 4, 0, 0) can("every incomplete copy completed", 27, 31, 0, 0) can("every incomplete copy completed, the first one vanishes", 27, 32, 0, 0) can("change colours by the key", 27, 5, 0, 0) can("change colours by the key, backwards", 27, 6, 0, 0)
   can("repair the pattern, whatever hides it", 27, 9, 0, 0) can("what is now where something was hidden", 27, 10, 0, 0) can("what is behind the part that is hidden", 27, 13, 0, 0) can("all things go to the largest one", 27, 11, 0, 0) can("all things go one step to the largest one", 27, 12, 0, 0)
-  can("things go to the largest one of their colour or vanish", 27, 14, 0, 0) can("what ends in a tip grows on from there", 27, 15, 0, 0) can("the largest frame", 27, 16, 0, 0) can("what is in the largest frame", 27, 17, 0, 0) can("the smallest part that it repeats", 27, 18, 0, 0)
+  can("things go to the largest one of their colour or vanish", 27, 14, 0, 0) can("what ends in a tip grows on from there", 27, 15, 0, 0) can("the largest frame", 27, 16, 0, 0) can("the inside of four corners", 27, 43, 0, 0) can("what is in the largest frame", 27, 17, 0, 0) can("the smallest part that it repeats", 27, 18, 0, 0) can("mirrored at its lines", 27, 59, 0, 0)
   can("a ray out of one corner of each thing", 27, 64, 0, 0) can("a ray out of one corner of each thing", 27, 65, 0, 0) can("a ray out of one corner of each thing", 27, 66, 0, 0) can("a ray out of one corner of each thing", 27, 67, 0, 0) can("rays out of all corners of each thing", 27, 68, 0, 0) can("rays out of the missing corners of each thing", 27, 69, 0, 0)
   can("its rows or columns as a square", 27, 28, 0, 0) can("every plain box like the one with many colours", 27, 29, 0, 0) can("every field with what the others have", 27, 30, 0, 0)
   can("each row in the colour of its left end", 39, 11, 0, 0) can("each row in the colour of its right end", 39, 12, 0, 0) can("each column in the colour of its top", 39, 13, 0, 0) can("each column in the colour of its bottom", 39, 14, 0, 0)
@@ -805,28 +896,32 @@ fn learn_steps() {
 
   can("the things of one colour", 40, 1, 0, 1) can("the things of one colour, corners do not count", 40, 0, 0, 1) can("the things", 40, 3, 0, 1) can("the things, corners do not count", 40, 2, 0, 1) can("the empty rooms", 40, 4, 0, 1) can("the boxes around things of one colour", 40, 9, 0, 1) can("the boxes around things", 40, 11, 0, 1)
   can("each colour", 41, 0, 0, 1) can("what is between the lines", 42, 0, 0, 1) can("what is between empty lines", 42, 1, 0, 1)
-  can("the rows", 43, 0, 0, 1) can("the columns", 43, 1, 0, 1) can("the left and the right half", 43, 2, 0, 1) can("the top and the bottom half", 43, 3, 0, 1) can("the thirds from left to right", 43, 4, 0, 1) can("the thirds from top to bottom", 43, 5, 0, 1) can("the quarters", 43, 6, 0, 1) can("the squares", 43, 7, 0, 1)
+  can("the rows", 43, 0, 0, 1) can("the columns", 43, 1, 0, 1) can("the left and the right half", 43, 2, 0, 1) can("the top and the bottom half", 43, 3, 0, 1) can("the thirds from left to right", 43, 4, 0, 1) can("the thirds from top to bottom", 43, 5, 0, 1) can("the quarters", 43, 6, 0, 1) can("the squares", 43, 7, 0, 1) can("the parts as large as the answer", 44, 0, 0, 1)
 
   k = 0 while k < TRAITS { t = said(k) can("the one with the most " + t, 50, k, 1, 0) can("the one with the least " + t, 50, k + 32, 1, 0) if k { can("the odd one out by " + t, 50, k + 64, 1, 0) } k = k + 1 }
   c = 1 while c < 10 { can("the one with the most cells of one colour", 57, c, 1, 0) c = c + 1 }
-  can("all on top of each other", 51, 0, 1, 0) can("all on top of each other, the last first", 51, 1, 1, 0) can("where all have a colour", 51, 2, 1, 0) can("where only one has a colour", 51, 3, 1, 0) can("the most common colour at each place", 51, 4, 1, 0)
+  can("all on top of each other", 51, 0, 1, 0) can("all on top of each other, the last first", 51, 1, 1, 0) can("where all have a colour", 51, 2, 1, 0) can("where only one has a colour", 51, 3, 1, 0) can("the most common colour at each place", 51, 4, 1, 0) can("on top of each other, in the order that fits", 51, 5, 1, 0)
   can("side by side", 52, 0, 1, 0) can("one below the other", 52, 1, 1, 0) can("all back to their places", 53, 0, 1, 0) can("one cell for each in a row", 54, 0, 1, 0) can("one cell for each in a column", 54, 1, 1, 0) can("one cell for each diagonally", 54, 2, 1, 0) can("close together", 55, 0, 1, 0) can("fitted together without gaps", 58, 0, 1, 0) can("on top of each other, with the colour they share in one place", 58, 1, 1, 0) can("on top of each other, with the middle in one place", 58, 2, 1, 0) can("the second for each cell of the first", 56, 0, 1, 0) can("the first for each cell of the second", 56, 1, 1, 0)
-  can("only those with more than one cell", 60, 1, 1, 1) can("only shapes that are there more than once", 60, 8, 1, 1) can("only shapes that are there once", 60, 16, 1, 1) can("all but the largest", 60, 24, 1, 1) can("all but the smallest", 60, 32, 1, 1)
+  can("only those with more than one cell", 60, 1, 1, 1) can("only shapes that are there more than once", 60, 8, 1, 1) can("only shapes that are there once", 60, 16, 1, 1) can("all but the largest", 60, 24, 1, 1) can("all but the smallest", 60, 32, 1, 1) can("only the largest ones", 60, 40, 1, 1) can("only the smallest ones", 60, 48, 1, 1) can("only those of more than one colour", 60, 56, 1, 1) can("only those with closed rooms", 60, 64, 1, 1)
   can("the largest first", 61, 2 + 32, 1, 1) can("the smallest first", 61, 2, 1, 1) can("the one with the most colours first", 61, 3 + 32, 1, 1) can("from left to right", 61, 16, 1, 1) can("from top to bottom", 61, 15, 1, 1)
 
-  can("by rules", 99, 0, 9, 0) $byrules = $steps - 1
+  can("by rules", 99, 0, 9, 0) $byrules = $steps - 1 can("what things do", 98, 0, 9, 0) $bythings = $steps - 1 can("the most in the thing", 96, 0, 9, 0) can("the least in the thing", 96, 1, 9, 0) $inthings = $steps - 2 $stamps = $steps i = 0 while i < 20 { if i < 10 { can("what is always around it", 97, i, 9, 0) } else { can("what may always be around it", 97, i - 10, 9, 0) } i = i + 1 }
   h = 0 while h < 4 { if h != 2 { t = ways_to_hang(h) k = 1 while k <= TRAITS { if k != 9 && k != 12 && k != 13 && k != 16 && k != 15 { can(said(k) + t, 70, k * 64 + h, 0, 2) } k = k + 1 }
+      can("which shape it has" + t, 83, h, 0, 2) can("which shape it has, turned in any way" + t, 83, 8 + h, 0, 2)
       can("rank by size" + t, 70, 2 * 64 + 8 + h, 0, 2) can("rank from the smallest" + t, 70, 2 * 64 + 16 + h, 0, 2) can("rank by height" + t, 70, 5 * 64 + 8 + h, 0, 2) can("rank by width" + t, 70, 4 * 64 + 8 + h, 0, 2)
-      can("rank from the left" + t, 70, 16 * 64 + 16 + h, 0, 2) can("rank from the top" + t, 70, 15 * 64 + 16 + h, 0, 2) can("is its size the only one" + t, 70, 2 * 64 + 24 + h, 0, 2) can("rank by likeness" + t, 70, 8 * 64 + 8 + h, 0, 2) can("rank by the same colour" + t, 70, 13 * 64 + 8 + h, 0, 2) } h = h + 1 }
-  k = 1 while k <= TRAITS { if k == 2 || k == 4 || k == 5 || k == 7 || k == 8 || k == 10 || k == 17 || k == 18 || k == TRAITS { can(said(k) + " of the empty room", 70, k * 64 + 4, 0, 2) } k = k + 1 }
+      can("rank from the left" + t, 70, 16 * 64 + 16 + h, 0, 2) can("rank from the top" + t, 70, 15 * 64 + 16 + h, 0, 2) can("rank from the right" + t, 70, 16 * 64 + 8 + h, 0, 2) can("rank from the bottom" + t, 70, 15 * 64 + 8 + h, 0, 2) can("is its size the only one" + t, 70, 2 * 64 + 24 + h, 0, 2) can("rank by likeness" + t, 70, 8 * 64 + 8 + h, 0, 2) can("rank by the same colour" + t, 70, 13 * 64 + 8 + h, 0, 2) } h = h + 1 }
+  k = 1 while k <= TRAITS { if k == 2 || k == 4 || k == 5 || k == 7 || k == 8 || k == 10 || k == 17 || k == 18 || k == TRAITS { name = said(k) + " of the empty room" if k == 8 { name = "other empty rooms of its shape" } if k == TRAITS { name = "does the empty room touch the edge" } can(name, 70, k * 64 + 4, 0, 2) } k = k + 1 }
   can("rank of the empty room", 70, 2 * 64 + 8 + 4, 0, 2) can("rank of the empty room from the smallest", 70, 2 * 64 + 16 + 4, 0, 2)
   i = 0 while i < 7 { can(inside_said(i), 71, i, 0, 2) i = i + 1 } i = 0 while i < SPOTS { can(spot_said(i), 72, i, 0, 2) i = i + 1 } can("sides with a colour", 73, 4, 0, 2) can("directions with a colour", 73, 8, 0, 2) can("diagonals with a colour", 73, 72, 0, 2)
-  c = 0 while c < 10 { can("next to a colour", 74, 64 + c, 0, 2) c = c + 1 } c = 0 while c < 10 { can("next to a colour, corners too", 74, 128 + c, 0, 2) c = c + 1 } c = 1 while c < 10 { can("cells of a colour in the thing", 75, 48 + c, 0, 2) c = c + 1 }
+  c = 1 while c < 10 { can("a colour spreads over the empty cells", 84, 64 + c, 0, 0) c = c + 1 } c = 1 while c < 10 { can("a colour spreads over the empty cells, over corners too", 84, 128 + c, 0, 0) c = c + 1 }
+  c = 1 while c < 10 { can("steps through empty cells from a colour", 85, c, 0, 2) c = c + 1 } c = 1 while c < 10 { can("every second step through empty cells from a colour", 85, 32 + c, 0, 2) c = c + 1 }
+  c = 0 while c < 10 { can("next to a colour", 74, 64 + c, 0, 2) c = c + 1 } c = 0 while c < 10 { can("next to a colour, corners too", 74, 128 + c, 0, 2) c = c + 1 } c = 1 while c < 10 { can("a colour is at its corner", 74, 192 + c, 0, 2) c = c + 1 } c = 1 while c < 10 { can("cells of a colour in the thing", 75, 48 + c, 0, 2) c = c + 1 }
   c = 1 while c < 10 { can("touches a colour", 76, 16 + c, 0, 2) c = c + 1 } can("steps to the next colour", 77, 4, 0, 2) can("steps to the next colour, corners too", 77, 8, 0, 2) can("every second step from the next colour", 77, 4 + 32, 0, 2) can("every second step from the next colour, corners too", 77, 8 + 32, 0, 2) can("every third step from the next colour", 77, 4 + 48, 0, 2) can("every third step from the next colour, corners too", 77, 8 + 48, 0, 2)
   can("steps from the rarest colour", 77, 4 + 64, 0, 2) can("steps from the rarest colour, corners too", 77, 8 + 64, 0, 2) can("every second step from the rarest colour", 77, 4 + 96, 0, 2) can("every second step from the rarest colour, corners too", 77, 8 + 96, 0, 2)
   can("one cell for each field: its coloured cells", 82, 2, 0, 2) can("one cell for each field: its colours", 82, 3, 0, 2) can("one cell for each field: others of its shape", 82, 8, 0, 2) can("one cell for each field: others like it", 82, 9, 0, 2) can("one cell for each field: its symmetry", 82, 10, 0, 2) can("one cell for each field: the things in it", 82, 11, 0, 2) can("one cell for each field: its closed rooms", 82, 14, 0, 2) can("one cell for each field: its rank by coloured cells", 82, 32 + 2, 0, 2) can("one cell for each field: its rank from the emptiest", 82, 64 + 2, 0, 2)
   can("which field from the left", 80, 0, 0, 2) can("which field from the top", 80, 1, 0, 2) can("how far right in its field", 80, 2, 0, 2) can("how far down in its field", 80, 3, 0, 2) can("coloured cells in its field", 80, 4, 0, 2) can("rank of its field by coloured cells", 80, 5, 0, 2) can("rank of its field from the emptiest", 80, 6, 0, 2) can("fields like its own", 80, 7, 0, 2) can("a chessboard of fields", 80, 8, 0, 2) can("which field from the right", 80, 9, 0, 2) can("which field from the bottom", 80, 10, 0, 2) can("is its field in the middle", 80, 11, 0, 2)
-  can("how many colours, everywhere in the answer", 81, 0, 0, 2) can("how many coloured cells, everywhere in the answer", 81, 1, 0, 2) can("how many things, everywhere in the answer", 81, 2, 0, 2) can("how many things of many colours, everywhere in the answer", 81, 3, 0, 2) can("how many things of more than one cell, everywhere in the answer", 81, 4, 0, 2) can("between two colours", 78, 0, 0, 2) can("the largest empty rectangle", 79, 1, 0, 2) can("the largest empty rectangle that is not just a line", 79, 0, 0, 2)
+  can("how many colours, everywhere in the answer", 81, 0, 0, 2) can("how many coloured cells, everywhere in the answer", 81, 1, 0, 2) can("how many things, everywhere in the answer", 81, 2, 0, 2) can("how many things of many colours, everywhere in the answer", 81, 3, 0, 2) can("how many things of more than one cell, everywhere in the answer", 81, 4, 0, 2) can("between two colours", 78, 0, 0, 2) can("what flows into and out of each thing", 86, 0, 0, 2) can("what flows into and out of each colour", 86, 1, 0, 2) can("the largest empty rectangle", 79, 1, 0, 2) can("the largest empty rectangle that is not just a line", 79, 0, 0, 2)
+  $firstgrown = $steps i = 0 while i < 4 * GROWS { can(grown_said(i / GROWS, i % GROWS), GROWN, i, 9, PICTURE) i = i + 1 }          # nobody can take these: see part "what grows"
 }
 fn said(k) -> str {
   if k == 0 { ret "place in the list" } if k == 1 { ret "size of its box" } if k == 2 { ret "number of cells" } if k == 3 { ret "colours" } if k == 4 { ret "width" } if k == 5 { ret "height" } if k == 6 { ret "empty cells" } if k == 7 { ret "density" }
@@ -855,15 +950,15 @@ fn change(c, a, g, pair) {                             # one step with one pictu
   if c < 20 {
     if c == 1 { ret turned(g, a) } if c == 2 { ret recoloured(g, a >> 4, a & 15, pair) } if c == 3 { ret cropped(g) } if c == 4 { ret half(g, a) }
     if c == 5 { b = a if a == 0 { a = colours(g) b = a } if a == 1 { a = g[WIDE] b = g[HIGH] } if a == 5 { a = cells(g) b = a } if a < 2 && b < 2 { ret 0 } ret bigger(g, a, b) }
-    if c == 6 { ret fewer(g, a) } if c == 7 { if a { ret pooled(g, a) } ret smaller(g) } if c == 8 { ret tiled(g, a & 7, a >> 3 & 7, a >> 6) } if c == 9 { ret wheel(g) } if c == 10 { ret copies(g, a) } if c == 11 { ret framed(g, a) } if c == 12 { ret moved(g, a % 5 - 2, a / 5 - 2) } if c == 13 { ret sorted(g, a) }
+    if c == 6 { ret fewer(g, a) } if c == 7 { if a { ret pooled(g, a) } ret smaller(g) } if c == 8 { if a > 1023 { ret folded(g, a & 3) } ret tiled(g, a & 7, a >> 3 & 7, a >> 6) } if c == 9 { ret wheel(g, a) } if c == 10 { ret copies(g, a) } if c == 11 { ret framed(g, a) } if c == 12 { ret moved(g, a % 5 - 2, a / 5 - 2) } if c == 13 { ret sorted(g, a) }
     if c == 14 { ret palette(g, a) } if c == 15 { ret fallen(g, a) } if c == 16 { ret seen(g, a) } if c == 17 { ret over(g, seen(g, a)) } if c == 18 { ret lines(g, a) } ret joined(g, a) }
   if c < 40 {
     if c == 20 { ret outlined(g, a) } if c == 21 { ret inner(g, a & 15, a >> 4) } if c == 22 { ret nearest(g) } if c == 23 { ret mirrored(g, a) } if c == 24 { ret balanced(g) } if c == 25 { ret continued(g) } if c == 26 { ret closed(g, a) }
-    if c == 27 { if a == 0 { ret filled(g) } if a == 1 { ret spun(g) } if a < 4 { ret bars(g, a - 2) } if a == 4 { ret stamped(g) } if a < 7 { ret keyed(g, a - 5) } if a < 9 { ret by_company(g, a - 7) } if a == 9 { ret repaired(g) } if a == 10 { ret unhidden(g, pair) } if a == 13 { r = repaired(g) if !r { ret 0 } ret unhidden(r, pair) } if a < 14 { ret attracted(g, a - 11) } if a == 14 { ret attracted(g, 2) } if a == 15 { ret tips(g) } if a < 18 { ret largest_frame(g, a - 16) } if a == 18 { ret tile_of(g) } if a < 21 { ret spanned(g, a - 19) } if a < 23 { ret planted(g, a - 21) } if a < 25 { ret summary(g, a - 23) } if a < 27 { ret middles(g, a - 25) } if a == 27 { ret facing(g) } if a == 28 { ret squared(g) } if a == 29 { ret dressed(g) } if a == 30 { ret shared(g) } if a > 63 { ret rays(g, a - 64) } b = a & 15 if b == 10 { b = rarest(g) } ret around(g, b, a >> 4 & 1) } if c == 28 { ret cleaned(g, a) } if c == 29 { ret smooth(g) } if c == 30 { ret boxes(g, a) } if c == 31 { ret flooded(g) } if c == 32 { ret placed(g, pair) } if c == 34 { ret shifted(g, a) } if c == 35 { ret uniform(g, a) } if c == 36 { ret in_line(g, a) } if c == 37 { ret canvas(g, a >> 3, a & 7) } if c == 38 { ret dropped(g, a & 3, 1 + 2 * (a >> 2)) }
+    if c == 27 { if a == 0 { ret filled(g) } if a == 1 { ret spun(g) } if a < 4 { ret bars(g, a - 2) } if a == 4 { ret stamped(g) } if a < 7 { ret keyed(g, a - 5) } if a < 9 { ret by_company(g, a - 7) } if a == 9 { ret repaired(g) } if a == 10 { ret unhidden(g, pair) } if a == 13 { r = repaired(g) if !r { ret 0 } ret unhidden(r, pair) } if a < 14 { ret attracted(g, a - 11) } if a == 14 { ret attracted(g, 2) } if a == 15 { ret tips(g) } if a < 18 { ret largest_frame(g, a - 16) } if a == 18 { ret tile_of(g) } if a < 21 { ret spanned(g, a - 19) } if a < 23 { ret planted(g, a - 21) } if a < 25 { ret summary(g, a - 23) } if a < 27 { ret middles(g, a - 25) } if a == 27 { ret facing(g) } if a == 43 { ret in_corners(g) } if a == 28 { ret squared(g) } if a == 29 { ret dressed(g) } if a == 30 { ret shared(g) } if a == 31 || a == 32 { ret completed(g, a - 31) } if a == 59 { ret at_lines(g) } if a > 63 { ret rays(g, a - 64) } b = a & 15 if b == 10 { b = rarest(g) } ret around(g, b, a >> 4 & 1) } if c == 28 { ret cleaned(g, a) } if c == 29 { ret smooth(g) } if c == 30 { ret boxes(g, a) } if c == 31 { ret flooded(g) } if c == 32 { ret placed(g, pair) } if c == 34 { ret shifted(g, a) } if c == 35 { ret uniform(g, a) } if c == 36 { ret in_line(g, a) } if c == 37 { ret canvas(g, a >> 3, a & 7) } if c == 38 { ret dropped(g, a & 3, 1 + 2 * (a >> 2)) }
     if c == 39 { if a < 8 { ret by_thing(g, a) } if a == 10 { ret stripes(g) } if a > 10 && a < 15 { ret from_end(g, a - 11) } if a < 16 { ret by_line(g, a & 1) } if a == 32 { ret box_of(g, commonest(g)) } if a == 33 { ret box_of(g, rarest(g)) } if a > 47 { ret at_box(g, a & 15, pair) } ret box_of(g, a & 15) } if $asks { ret resized(g, $askw[pair], $askh[pair], a) } ret 0 }
-  if c < 60 { if c == 40 { ret pieces(g, a) } if c == 41 { ret layers(g) } if c == 42 { ret panes(g, a) } if c == 43 { ret cuts(g, a) } if c == 50 { ret pick(g, a & 31, a >> 5) } if c == 51 { ret merged(g, a) } if c == 52 { ret stacked(g, a) } if c == 53 { ret together(g, pair) } if c == 55 { ret arranged(g) } if c == 56 { ret woven(g, a) } if c == 57 { ret pick_colour(g, a) } if c == 58 { if a == 1 { ret aligned(g) } if a == 2 { ret centred(g) } ret jigsaw(g, pair) } ret counted(g, a) }
+  if c < 60 { if c == 40 { ret pieces(g, a) } if c == 41 { ret layers(g) } if c == 42 { ret panes(g, a) } if c == 43 { ret cuts(g, a) } if c == 44 { if $asks { ret windows(g, $askw[pair], $askh[pair]) } ret 0 } if c == 50 { ret pick(g, a & 31, a >> 5) } if c == 51 { ret merged(g, a) } if c == 52 { ret stacked(g, a) } if c == 53 { ret together(g, pair) } if c == 55 { ret arranged(g) } if c == 56 { ret woven(g, a) } if c == 57 { ret pick_colour(g, a) } if c == 58 { if a == 1 { ret aligned(g) } if a == 2 { ret centred(g) } ret jigsaw(g, pair) } ret counted(g, a) }
   if c == 60 { ret these(g, a & 7, a >> 3) } if c == 61 { ret ordered(g, a & 31, a >> 5) } if c == 70 { ret measured(g, a >> 6, a & 63) } if c == 71 { ret inside(g, a) } if c == 72 { ret spot(g, a) } if c == 73 { ret ways(g, a >> 4, a & 15) }
-  if c == 74 { ret near(g, a & 15, a >> 4) } if c == 75 { ret having(g, a & 15, a >> 4) } if c == 76 { ret touching(g, a & 15, a >> 4) } if c == 77 { if a > 15 { ret every_so_many(g, a & 15, a >> 4) } ret steps_away(g, a) } if c == 80 { ret fields(g, a) } if c == 82 { ret field_facts(g, a) } if c == 81 { if $asks { ret amount(g, $askw[pair], $askh[pair], a) } ret 0 } if c == 79 { ret roomiest(g, a) } ret between(g)
+  if c == 74 { ret near(g, a & 15, a >> 4) } if c == 75 { ret having(g, a & 15, a >> 4) } if c == 76 { ret touching(g, a & 15, a >> 4) } if c == 77 { if a > 15 { ret every_so_many(g, a & 15, a >> 4) } ret steps_away(g, a) } if c == 80 { ret fields(g, a) } if c == 84 { ret flood(g, a & 15, a >> 4) } if c == 85 { ret way_through(g, a & 15, a >> 4) } if c == 83 { ret shapes(g, a & 7, a >> 3) } if c == 86 { ret overflow(g, a) } if c == 82 { ret field_facts(g, a) } if c == 81 { if $asks { ret amount(g, $askw[pair], $askh[pair], a) } ret 0 } if c == 79 { ret roomiest(g, a) } ret between(g)
 }
 fn step(o, kind, v, pair) {
   if kind == PIECES && $takes[o] == PICTURE {          # what can be done with a picture can be done with each piece
@@ -874,7 +969,8 @@ fn step(o, kind, v, pair) {
 # ---------- what it has learned: how likely a step is ----------
 # All costs are in eighths of a bit: 8 more means half as likely.
 $once = alloc(8 * MOSTSTEPS) $onces = 0 $told = alloc(32 * MOSTSTEPS) $tolds = alloc(32) $after = alloc(8 * MOSTSTEPS * MOSTSTEPS) $afters = alloc(8 * MOSTSTEPS)
-$shape = 0 $order = alloc(8 * 2 * MOSTSTEPS)
+$shape = 0 $order = alloc(8 * 3 * MOSTSTEPS)
+$apart = alloc(8 * MOSTSTEPS) $aparts = 0 $variety3 = 0          # what has helped when the picture was in pieces: mostly steps that put it together again ($puts)
 fn bits(x) {                                           # 8 times the logarithm to the base 2
   if x < 1 { ret 0 } n = 0 while x >> n > 1 { n = n + 1 } if n > 30 { x = x >> n - 30 } else { x = x << 30 - n } n = n * 8 k = 4
   while k { x = x * x >> 30 if x >> 31 { x = x >> 1 n = n + k } k = k >> 1 } ret n
@@ -884,22 +980,26 @@ $variety = 0 $variety1 = alloc(32) $variety2 = alloc(8 * MOSTSTEPS)          # h
 $trust0 = 8 $trust1 = 8 $trust2 = 8 $open_mind = 50     # the more different things have helped, the less surprising is something new
 fn weigh() {
   $variety = 1 f = 0 while f < $families { $variety = $variety + ($once[f] > 0) f = f + 1 }
+  $variety3 = 1 f = 0 while f < $families { $variety3 = $variety3 + ($apart[f] > 0) f = f + 1 }
   i = 0 while i < 4 { $variety1[i] = 1 f = 0 while f < $families { $variety1[i] = $variety1[i] + ($told[i * MOSTSTEPS + f] > 0) f = f + 1 } i = i + 1 }
   i = 0 while i < $families { $variety2[i] = 1 f = 0 while f < $families { $variety2[i] = $variety2[i] + ($after[i * MOSTSTEPS + f] > 0) f = f + 1 } i = i + 1 }
 }
-fn price(prev, o) {                                    # of step o after a step of family prev, in a puzzle of this shape
+fn price(prev, o, kind) {                              # of step o after a step of family prev, in a puzzle of this shape, with a picture or with pieces
   f = $family[o] any = SCALE / $families t = $variety * $trust0 p = ($once[f] * SCALE * 4 + t * any) / ($onces * 4 + t)
   t = $variety1[$shape] * $trust1 p = ($told[$shape * MOSTSTEPS + f] * SCALE * 4 + t * p) / ($tolds[$shape] * 4 + t)
+  if kind == PIECES { if $puts[f] { p = p * 4 any = any * 4 } else { p = p / 2 any = any / 2 } t = $variety3 * $trust1 p = ($apart[f] * SCALE * 4 + t * p) / ($aparts * 4 + t) }
   t = $variety2[prev] * $trust2 p = ($after[prev * MOSTSTEPS + f] * SCALE * 4 + t * p) / ($afters[prev] * 4 + t)
   p = (p * (100 - $open_mind) + any * $open_mind) / 100 / $members[f] ret bits(SCALE) - bits(p)
 }
 fn sort_words(a, n) {                                  # ascending
   gap = n / 2 while gap { i = gap while i < n { v = a[i] j = i while j >= gap && a[j - gap] > v { a[j] = a[j - gap] j = j - gap } a[j] = v i = i + 1 } gap = gap / 2 }
 }
-fn order(prev, kind) {                                 # all steps that can follow, the likeliest first: how many, then price and step
-  l = $order[prev * 2 + kind] if l { ret l } l = room(8 * $steps + 8) n = 0 o = 1
-  while o < $steps { t = $takes[o] if $open[o] && (t == kind || kind == PIECES && t == PICTURE && $gives[o] == PICTURE) { n = n + 1 l[n] = price(prev, o) << 16 | o } o = o + 1 }
-  l[0] = n sort_words(l + 8, n) $order[prev * 2 + kind] = l ret l
+$slow = alloc(8 * MOSTSTEPS) $hurry = 8                  # how long a step takes, compared with the others: 8 more means twice as long. What is quick is tried earlier
+const MISFIT = 2                                         # a picture that has not the size of the answer: numbers for its cells are of no use
+fn order(prev, how) {                                  # all steps that can follow, the likeliest first: how many, then its place in line, price and step
+  l = $order[prev * 3 + how] if l { ret l } l = room(8 * $steps + 8) n = 0 o = 1 kind = how if how == MISFIT { kind = PICTURE }
+  while o < $steps { t = $takes[o] if $open[o] && (t == kind && (how != MISFIT || $gives[o] != NUMBERS) || kind == PIECES && t == PICTURE && $gives[o] == PICTURE) { n = n + 1 p = price(prev, o, kind) q = p + $slow[o] if q < 0 { q = 0 } l[n] = q << 40 | p << 16 | o } o = o + 1 }
+  l[0] = n sort_words(l + 8, n) $order[prev * 3 + how] = l ret l
 }
 
 # ---------- the puzzle ----------
@@ -912,9 +1012,23 @@ fn now() { sys(228, 1, $clock) ret $clock[0] * 1000000 + $clock[1] / 1000 }
 const COST = 0, FROM = 1, STEP = 2, KIND = 3, NEXT = 4, ITS = 5         # a thought: what it costs, where it comes from, and what it makes of each pair
 const BUCKETS = 1 << 12, TABLE = 1 << 21, MOSTCANDS = 6000, DEAREST = 50 * 8
 $bucket = alloc(8 * BUCKETS) $low = 0 $table = alloc(8 * TABLE) $thoughts = 0 $cand = alloc(8 * MOSTCANDS) $cands = 0 $tried = 0
+$rated = alloc(8 * MOSTCANDS) $late = 0 $bonus = 100      # when a candidate came up, as a price
+fn prefer(t) {                                         # what rules, things and stamps have made comes late, but takes its place by its price; if there is no room, others have to go
+  if $cands < MOSTCANDS { k = $cands $cands = k + 1 } else { k = MOSTCANDS - 1 - $late % (MOSTCANDS / 2) $late = $late + 1 } $cand[k] = t c = t[COST] - $bonus if c < 0 { c = 0 } $rated[k] = c
+}
+fn by_price() {                                        # the candidates by price
+  n = $cands if $full { ret 0 } a = room(8 * n) b = room(8 * n) c = room(8 * n) if $full { ret 0 } i = 0 while i < n { a[i] = $rated[i] << 13 | i b[i] = $cand[i] c[i] = $rated[i] i = i + 1 } sort_words(a, n)
+  i = 0 while i < n { k = a[i] & 8191 $cand[i] = b[k] $rated[i] = c[k] i = i + 1 } ret 1
+}
 fn wait_with(s) {                                      # its next step is tried when it is the likeliest of all
-  l = order($family[s[STEP]], s[KIND]) i = s[NEXT] if i >= l[0] { ret 0 } c = s[COST] + (l[i + 1] >> 16) if c > DEAREST { ret 0 }
+  l = order($family[s[STEP]], s[KIND] + (s[NEXT] >> 32)) i = s[NEXT] & 65535 if i >= l[0] { ret 0 } c = s[COST] + (l[i + 1] >> 40) if c > DEAREST { ret 0 } c = c - (s[NEXT] >> 16 & 65535) if c < $low { c = $low }
   e = room(16) e[0] = s e[1] = $bucket[c] $bucket[c] = e ret 0
+}
+$hint1 = 32 $hint2 = 48 $hint3 = 32 $wrongs = alloc(8 * MOSTPAIRS)
+fn wrong_cells(g, o) { n = 0 p = CELLS e = CELLS + g[WIDE] * g[HIGH] while p < e { n = n + (peek8(g + p) != peek8(o + p)) p = p + 1 } ret n }
+fn hint(t, fits) {                                         # is it a step in the right direction? Then what follows from it is tried earlier
+  if t[KIND] == PICTURE { if !fits { ret MISFIT << 16 } if $shape { ret $hint1 } i = 0 while i < $shown { if wrong_cells(t[ITS + i], $out[i]) * 3 > $wrongs[i] * 2 { ret 0 } i = i + 1 } ret $hint3 } if t[KIND] == NUMBERS { ret 0 }
+  i = 0 while i < $shown { l = t[ITS + i] w = 0 h = 0 j = 1 while j <= l[0] { q = l[j] if q[WIDE] > w { w = q[WIDE] } if q[HIGH] > h { h = q[HIGH] } j = j + 1 } o = $out[i] if w != o[WIDE] || h != o[HIGH] { ret 0 } i = i + 1 } ret $hint2          # the largest piece is as large as the answer
 }
 fn mix(h, g) {
   h = (h ^ g[WIDE] * 64 + g[HIGH] ^ (g[LEFT] << 20) ^ (g[TOP] << 30)) * 0x1E3779B97F4A7C15 h = h ^ h >> 29
@@ -923,37 +1037,40 @@ fn mix(h, g) {
 fn digest(t, kind) {
   h = kind + 77 i = 0 while i < $pairs { g = t[ITS + i] if kind == PIECES { j = 1 h = h * 31 + g[0] while j <= g[0] { h = mix(h, g[j]) j = j + 1 } } else { h = mix(h, g) } i = i + 1 } if !h { h = 1 } ret h
 }
+fn is_in(h, table, n) { i = h & n - 1 while table[i] { if table[i] == h { ret 1 } i = i + 1 & n - 1 } ret 0 }
 fn is_new(h, table, n) { i = h & n - 1 while table[i] { if table[i] == h { ret 0 } i = i + 1 & n - 1 } table[i] = h ret 1 }
 fn right_size(t) { i = 0 while i < $shown { g = t[ITS + i] o = $out[i] if g[WIDE] != o[WIDE] || g[HIGH] != o[HIGH] { ret 0 } i = i + 1 } ret 1 }
 fn right(t) { i = 0 while i < $shown { if !same(t[ITS + i], $out[i]) { ret 0 } i = i + 1 } ret 1 }
+fn stretches(g) { n = 1 p = g + CELLS e = p + g[WIDE] * g[HIGH] - 1 while p < e && n < 16 { n = n + (peek8(p) != peek8(p + 1)) p = p + 1 } ret n }      # how much there is to say about a picture
 fn recall(t) {                                         # the answer is that of the example that looks the same, seen this way
-  i = $shown while i < $pairs { j = 0 while j < $shown && !same(t[ITS + i], t[ITS + j]) { j = j + 1 } if j == $shown { ret 0 } i = i + 1 } again = 0
-  i = 1 while i < $shown { j = 0 while j < i { if same(t[ITS + i], t[ITS + j]) { if !same($out[i], $out[j]) { ret 0 } again = again + 1 } j = j + 1 } i = i + 1 } cost = t[COST] + 64 if !again { cost = cost + 320 }
+  i = $shown while i < $pairs { j = 0 while j < $shown && !same(t[ITS + i], t[ITS + j]) { j = j + 1 } if j == $shown { ret 0 } i = i + 1 } again = 0 cost = t[COST] + 64 - 8
+  i = 0 while i < $shown { j = 0 k = again while j < i { if same(t[ITS + i], t[ITS + j]) { if !same($out[i], $out[j]) { ret 0 } again = again + 1 } j = j + 1 } if again == k { cost = cost + 8 * stretches($out[i]) } i = i + 1 } if !again { cost = cost + 320 }
   if cost >= $enough { ret 0 } p = room(32) p[0] = -2 p[1] = t p[2] = 0 a = room(8 * MOSTPAIRS)
   i = $shown while i < $pairs { j = 0 while !same(t[ITS + i], t[ITS + j]) { j = j + 1 } a[i - $shown] = $out[j] i = i + 1 } ret answer(cost, p, a)
 }
 fn imagine(s, o, cost) {
   mark = $heap t = room(8 * (ITS + $pairs)) kind = s[KIND] i = 0 $tried = $tried + 1 c = $code[o] a = $arg[o]
   if c == 72 && (a < 13 || a > 29 && a < 38) || c == 33 && !a { h = o * 7919 + kind while i < $pairs { h = (h * 961 + s[ITS + i][WIDE] * 31 + s[ITS + i][HIGH]) * 0x1E3779B97F4A7C15 h = h ^ h >> 29 i = i + 1 } i = 0 if !is_new(h | 1, $table, TABLE) { $heap = mark ret 0 } }
+  if c == 51 && a == 5 { k = fitting(s + 8 * ITS) if !k { $heap = mark ret 0 } while k > 1 { cost = cost + bits(k) k = k - 1 } }
   while i < $pairs { r = step(o, kind, s[ITS + i], i) if !r || $full { $heap = mark ret 0 } t[ITS + i] = r i = i + 1 }
   gives = $gives[o] if kind == PIECES && $takes[o] == PICTURE { gives = PIECES }
   if !is_new(digest(t, gives), $table, TABLE) { $heap = mark ret 0 }
   t[COST] = cost t[FROM] = s t[STEP] = o t[KIND] = gives t[NEXT] = 0 $thoughts = $thoughts + 1 if $thoughts > TABLE / 2 { $full = 1 }
-  if gives != PIECES && right_size(t) { if $cands < MOSTCANDS { $cand[$cands] = t $cands = $cands + 1 } if gives == PICTURE && right(t) { answer_with(t) } }
+  fits = gives != PIECES && right_size(t) if fits { if $cands < MOSTCANDS { $cand[$cands] = t $rated[$cands] = $low $cands = $cands + 1 } if gives == PICTURE && right(t) { answer_with(t) } }
   if gives != PIECES && $shown > 2 { recall(t) }
-  if gives != NUMBERS { wait_with(t) } ret t
+  if gives != NUMBERS { t[NEXT] = hint(t, fits) << 16 wait_with(t) } ret t
 }
 fn think(until) {
   n = 0
   while !$full && $low < BUCKETS {
     e = $bucket[$low]
     if !e { $low = $low + 1 if $low > $enough { ret 0 } }
-    else { $bucket[$low] = e[1] s = e[0] l = order($family[s[STEP]], s[KIND]) i = s[NEXT] s[NEXT] = i + 1 c = $low wait_with(s) imagine(s, l[i + 1] & 65535, c) n = n + 1 if now() > until { ret 1 } } }
+    else { $bucket[$low] = e[1] s = e[0] l = order($family[s[STEP]], s[KIND] + (s[NEXT] >> 32)) i = s[NEXT] & 65535 s[NEXT] = s[NEXT] + 1 wait_with(s) imagine(s, l[i + 1] & 65535, s[COST] + (l[i + 1] >> 16 & 0xffffff)) n = n + 1 if now() > until { ret 1 } } }
   ret 0
 }
 
 # ---------- answers ----------
-const ANSWERS = 64, ASIZE = 7                          # each: digest, cost, cost of the cheapest program, that program, the pictures, how it looked at the puzzle, after how many thoughts it came up
+const ANSWERS = 64, ASIZE = 8, NEVER = 4 * DEAREST                          # each: digest, cost, cost of the cheapest program, that program, the pictures, how it looked at the puzzle, after how many thoughts it came up
 $answers = alloc(8 * ASIZE * ANSWERS) $nanswers = 0 $enough = 0 $view = 0 $names = alloc(8 * 10 * MOSTPAIRS)
 fn doubts(pictures) {                                  # what would be strange, seen from the examples
   odd = 0 i = 0 moved = 1 plain = 1 k = 0 while k < 10 { $votes[k] = 0 k = k + 1 }
@@ -968,26 +1085,31 @@ fn answer(cost, program, pictures) {
   h = 5 i = 0 while i < $pairs - $shown { g = pictures[i] a = g[LEFT] b = g[TOP] g[LEFT] = 0 g[TOP] = 0 h = mix(h, g) g[LEFT] = a g[TOP] = b i = i + 1 }
   i = 0 while i < $nanswers && $answers[i * ASIZE] != h { i = i + 1 }
   if i == $nanswers {
-    if i == ANSWERS { k = 0 j = 1 while j < i { if $answers[j * ASIZE + 1] > $answers[k * ASIZE + 1] { k = j } j = j + 1 } if $answers[k * ASIZE + 1] <= cost { ret 0 } i = k } else { $nanswers = i + 1 }
-    a = $answers + i * 8 * ASIZE a[0] = h a[1] = cost a[2] = cost a[3] = program a[4] = pictures a[5] = $view a[6] = $thoughts }
+    if i == ANSWERS { k = 0 j = 1 while j < i { if $answers[j * ASIZE + 2] > $answers[k * ASIZE + 2] { k = j } j = j + 1 } if $answers[k * ASIZE + 2] <= cost { ret 0 } i = k } else { $nanswers = i + 1 }
+    a = $answers + i * 8 * ASIZE a[0] = h a[1] = cost a[2] = cost a[3] = program a[4] = pictures a[5] = $view a[6] = $thoughts a[7] = NEVER }
   else { a = $answers + i * 8 * ASIZE d = a[1] - cost if d < 0 { d = -d } if cost < a[1] { a[1] = cost } if cost < a[2] { a[2] = cost a[3] = program a[4] = pictures a[5] = $view }     # two ways to the same answer make it likelier
     if d < 4 { a[1] = a[1] - 8 } else if d < 12 { a[1] = a[1] - 5 } else if d < 20 { a[1] = a[1] - 3 } else if d < 32 { a[1] = a[1] - 1 } }
   if a[2] + 48 < $enough { $enough = a[2] + 48 } ret 1
 }
 fn answer_with(t) { p = room(16) p[0] = 0 p[1] = t a = room(8 * MOSTPAIRS) i = $shown while i < $pairs { a[i - $shown] = t[ITS + i] i = i + 1 } answer(t[COST], p, a) }
+fn new_round() { i = 0 while i < $nanswers { a = $answers + i * 8 * ASIZE a[7] = a[1] a[1] = NEVER i = i + 1 } }      # what was found is not forgotten, but finding it again does not make it likelier
 fn best_answers() {                                    # the likeliest first
+  i = 0 while i < $nanswers { a = $answers + i * 8 * ASIZE if a[7] < a[1] { a[1] = a[7] } i = i + 1 }
   i = 1 while i < $nanswers { j = i while j > 0 && $answers[j * ASIZE + 1] < $answers[(j - 1) * ASIZE + 1] { k = 0 while k < ASIZE { t = $answers[j * ASIZE + k] $answers[j * ASIZE + k] = $answers[(j - 1) * ASIZE + k] $answers[(j - 1) * ASIZE + k] = t k = k + 1 } j = j - 1 } i = i + 1 }
 }
 # ---------- rules: which cells get which colour ----------
 # All cells of all pairs are one row: first those of the examples, whose colours are known, then those of the questions.
 # A test is "picture A has the value v there", "A and B agree there", or two of these at once. A rule is a test and what to put where it holds.
 # Rules are looked for that are never wrong and together leave nothing open.
-const MOSTTESTS = 5000, MOSTSOURCES = 90, MOSTSEEN = 700, BEAM = 8, MOSTRULES = 6, SORTS = 1 << 14, KINDS = 24, EQUAL = 256
-$sorts = alloc(8 * SORTS) $rulecost = 8 $leftcost = 14
+const TESTSPACE = 20000, SOURCESPACE = 360, SEENSPACE = 2800, BEAM = 8, MOSTRULES = 6, SORTS = 1 << 15, KINDS = 24, EQUAL = 256, ALIKE = 2
+$sorts = alloc(8 * SORTS * 4) $rulecost = 8 $leftcost = 14
+$mosttests = 5000 $mostsources = 90 $mostseen = 700 $mostsorts = SORTS      # how many tests, things to put and thoughts are looked at: more of them if there is more time
+fn make_use_of(time) { s = 10 while s < 40 && (s + 1) * (s + 1) * 10000 <= time { s = s + 1 } $mosttests = 500 * s $mostsources = 9 * s $mostseen = 70 * s $mostsorts = SORTS if s > 11 { $mostsorts = SORTS * 2 } if s > 22 { $mostsorts = SORTS * 4 } }
+$spot = 0                                              # the cells of the examples are scattered over the bits: then two pictures that differ do so in the first word already
 $cells = 0 $all = 0 $words = 0 $known = 0 $lastbits = 0 $want = 0 $mixed = 0
-$tests = 0 $tbits = 0 $tthought = alloc(8 * MOSTTESTS) $tvalue = alloc(8 * MOSTTESTS) $tequal = alloc(8 * MOSTTESTS) $tother = alloc(8 * MOSTTESTS) $tcost = alloc(8 * MOSTTESTS)
-$sources = 0 $sbits = 0 $sthought = alloc(8 * MOSTSOURCES) $scost = alloc(8 * MOSTSOURCES)
-$nseen = 0 $seent = alloc(8 * MOSTSEEN) $seenr = alloc(8 * MOSTSEEN) $seenc = alloc(8 * MOSTSEEN) $seenn = alloc(8 * MOSTSEEN) $seenm = alloc(8 * MOSTSEEN)
+$tests = 0 $tbits = 0 $tthought = alloc(8 * TESTSPACE) $tvalue = alloc(8 * TESTSPACE) $tequal = alloc(8 * TESTSPACE) $tother = alloc(8 * TESTSPACE) $tcost = alloc(8 * TESTSPACE)
+$sources = 0 $sbits = 0 $sthought = alloc(8 * SOURCESPACE) $scost = alloc(8 * SOURCESPACE)
+$nseen = 0 $seent = alloc(8 * SEENSPACE) $seenr = alloc(8 * SEENSPACE) $seenc = alloc(8 * SEENSPACE) $seenn = alloc(8 * SEENSPACE) $seenm = alloc(8 * SEENSPACE)
 
 fn ones(x) {
   x = x - (x >> 1 & 0x5555555555555555) x = (x & 0x3333333333333333) + (x >> 2 & 0x3333333333333333) ret (x + (x >> 4) & 0x0f0f0f0f0f0f0f0f) * 0x0101010101010101 >> 56
@@ -996,78 +1118,214 @@ fn question_size(t) { h = 0 i = $shown while i < $pairs { g = t[ITS + i] h = h *
 fn row_of(t) {
   r = room($all + 8) p = r i = 0 while i < $pairs { g = t[ITS + i] q = g + CELLS e = q + g[WIDE] * g[HIGH] while q < e { poke8(p, peek8(q)) p = p + 1 q = q + 1 } i = i + 1 } ret r
 }
-fn add_test(b, t, value, equal, other, cost) {         # the bits at b are already there. Only if it says yes somewhere and no somewhere, and no cheaper one says the same
-  w = 0 h = 7 some = 0 less = 0
-  while w < $words { x = b[w] h = (h ^ x) * 0x1E3779B97F4A7C15 h = h ^ h >> 29 if w < $known { m = -1 if w == $known - 1 { m = $lastbits } some = some | x & m less = less | (x ^ -1) & m } w = w + 1 }
-  if !some || !less || $tests >= MOSTTESTS - 1 || !is_new(h | 1, $sorts, SORTS) { ret 0 }
+fn add_test(b, t, value, equal, other, cost) {         # the bits at b are already there. Only if it says yes somewhere and no somewhere, and at most two cheaper ones say the same about the examples
+  w = 0 h = 7 h2 = 5 some = 0 less = 0
+  while w < $words { x = b[w] h = (h ^ x) * 0x1E3779B97F4A7C15 h = h ^ h >> 29 if w < $known { m = -1 if w == $known - 1 { m = $lastbits } some = some | x & m less = less | (x ^ -1) & m h2 = (h2 ^ x & m) * 0x1E3779B97F4A7C15 h2 = h2 ^ h2 >> 29 } w = w + 1 }
+  if !some || !less || $tests >= $mosttests - 1 || is_in(h | 1, $sorts, $mostsorts) || !is_new(h2 | 1, $sorts, $mostsorts) && !is_new(h2 * 3 | 1, $sorts, $mostsorts) { ret 0 } is_new(h | 1, $sorts, $mostsorts)
   $tthought[$tests] = t $tvalue[$tests] = value $tequal[$tests] = equal $tother[$tests] = other $tcost[$tests] = cost $tests = $tests + 1 ret 1
 }
-fn add_both(b, t, value, equal, cost) {                # the bits, and their opposite
-  if add_test(b, t, value * 2, equal, 0, cost) { b = b + $words * 8 w = 0 while w < $words { b[w] = b[w - $words] w = w + 1 } }
-  w = 0 while w < $words { b[w] = b[w] ^ -1 w = w + 1 } add_test(b, t, value * 2 + 1, equal, 0, cost + 8)
+$edge = 0                                              # the cells from which a thought does not look beyond the edge, or 0 if there is no other
+fn add_both(b, t, value, equal, cost) {                # the bits, and their opposite: without what is beyond the edge, and with it
+  if add_test(b, t, value * 8, equal, 0, cost) { b = b + $words * 8 w = 0 while w < $words { b[w] = b[w - $words] w = w + 1 } }
+  w = 0 while w < $words { b[w] = b[w] ^ -1 w = w + 1 } if !$edge || value == 255 { ret add_test(b, t, value * 8 + 1, equal, 0, cost + 8) }
+  z = b + $words * 8 w = 0 while w < $words { z[w] = b[w] b[w] = b[w] & $edge[w] w = w + 1 } if add_test(b, t, value * 8 + 2, equal, 0, cost + 8) { b = z } else { w = 0 while w < $words { b[w] = z[w] w = w + 1 } } add_test(b, t, value * 8 + 1, equal, 0, cost + 24)
 }
-$counts = alloc(8 * 256)
+const ATLEAST = 3, LESS = 4, SOMELESS = 5, RANGECOST = 8
+$below = 0                                             # where the value is smaller than the one that is looked at now
+fn start_ranges(t, n) { $below = 0 if t[KIND] != PICTURE && n > 3 { $below = room($words * 8) $nothing = room($words * 8) w = 0 while w < $words { $below[w] = 0 $nothing[w] = 0 w = w + 1 } } }
+fn add_ranges(b, t, v, cost) {                         # b: where the value is v. At least so much, less, or less but not nothing
+  if !$below { ret 0 } same = room($words * 8) w = 0 while w < $words { same[w] = b[w] w = w + 1 } add_both(b, t, v, 0, cost) b = $tbits + $tests * $words * 8
+  if v && $tests + 3 < $mosttests * 3 / 4 {
+    w = 0 while w < $words { b[w] = $below[w] ^ -1 w = w + 1 } if add_test(b, t, v * 8 + ATLEAST, 0, 0, cost + RANGECOST) { b = b + $words * 8 }
+    w = 0 while w < $words { b[w] = $below[w] & ($nothing[w] ^ -1) w = w + 1 } if add_test(b, t, v * 8 + SOMELESS, 0, 0, cost + RANGECOST) { b = b + $words * 8 }
+    w = 0 while w < $words { b[w] = $below[w] w = w + 1 } add_test(b, t, v * 8 + LESS, 0, 0, cost + RANGECOST) }
+  w = 0 while w < $words { $below[w] = $below[w] | same[w] if !v { $nothing[w] = same[w] } w = w + 1 } ret 1
+}
+$nothing = 0
+$counts = alloc(8 * 256) $where = alloc(8 * 256)
 fn get_to_know(t) {                                    # one more thought that has the right size
-  if $nseen == MOSTSEEN { ret 0 } row = row_of(t) i = 0 while i < 256 { $counts[i] = 0 i = i + 1 } i = 0 while i < $all { v = peek8(row + i) $counts[v] = $counts[v] + 1 i = i + 1 }
+  if $nseen == $mostseen { ret 0 } row = row_of(t) i = 0 while i < 256 { $counts[i] = 0 i = i + 1 } i = 0 while i < $all { v = peek8(row + i) $counts[v] = $counts[v] + 1 i = i + 1 }
   m = room(256) n = 0 v = 0 while v < 256 { poke8(m + v, 255) if $counts[v] { poke8(m + v, n) n = n + 1 } v = v + 1 }
-  k = $nseen $nseen = k + 1 $seent[k] = t $seenr[k] = row $seenn[k] = n $seenm[k] = m
+  k = $nseen $nseen = k + 1 $seent[k] = t $seenr[k] = row $seenn[k] = n $seenm[k] = m $seenx[k] = 0 $seenf[k] = 0 $seenl[k] = 256
   if t[KIND] == PICTURE { add_source(t, row, 0, t[COST] + 8) } if n < 2 || n > KINDS { ret 0 }
   c = room($cells + 8) $seenc[k] = c i = 0 j = 0 while i < $cells { poke8(c + i, peek8(m + peek8(row + j))) j = (j + 7919) % $cells i = i + 1 }
-  cost = t[COST] + bits(n) v = 0
-  while v < 256 { if $counts[v] && $tests + 2 < MOSTTESTS * 3 / 4 {
-      b = $tbits + $tests * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } i = 0 while i < $all { if peek8(row + i) == v { b[i >> 6] = b[i >> 6] | 1 << (i & 63) } i = i + 1 }
-      add_both(b, t, v, 0, cost) } v = v + 1 }
-  ret 1
+  cost = t[COST] + bits(n) $edge = 0 if t[KIND] == PICTURE && $counts[255] { e = room($words * 8) w = 0 while w < $words { e[w] = -1 w = w + 1 } i = 0 while i < $all { if peek8(row + i) == 255 { k = $spot[i] e[k >> 6] = e[k >> 6] ^ 1 << (k & 63) } i = i + 1 } $edge = e } v = 0 start_ranges(t, n)
+  z = room(n * $words * 8) i = 0 while i < n * $words { z[i] = 0 i = i + 1 } while v < 256 { $where[v] = z if $counts[v] { z = z + $words * 8 } v = v + 1 } i = 0 while i < $all { z = $where[peek8(row + i)] k = $spot[i] z[k >> 6] = z[k >> 6] | 1 << (k & 63) i = i + 1 } v = 0
+  while v < 256 { if $counts[v] && $tests + 3 < $mosttests * 3 / 4 {
+      b = $tbits + $tests * $words * 8 z = $where[v] w = 0 while w < $words { b[w] = z[w] w = w + 1 }
+      if !add_ranges(b, t, v, cost) { add_both(b, t, v, 0, cost) } } v = v + 1 }
+  $edge = 0 ret 1
 }
 fn compare_seen() {                                    # where do two pictures agree?
-  i = 0 n = 0 while i < $nseen && n < 14 { if $seent[i][KIND] == PICTURE { n = n + 1 j = 0 while j < i { if $seent[j][KIND] == PICTURE && $tests + 2 < MOSTTESTS * 3 / 4 {
-          a = $seenr[i] c = $seenr[j] b = $tbits + $tests * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } k = 0 while k < $all { if peek8(a + k) == peek8(c + k) { b[k >> 6] = b[k >> 6] | 1 << (k & 63) } k = k + 1 }
+  i = 0 n = 0 while i < $nseen && n < 14 { if $seent[i][KIND] == PICTURE { n = n + 1 j = 0 while j < i { if $seent[j][KIND] == PICTURE && $tests + 3 < $mosttests * 3 / 4 {
+          a = $seenr[i] c = $seenr[j] b = $tbits + $tests * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } k = 0 while k < $all { if peek8(a + k) == peek8(c + k) { z = $spot[k] b[z >> 6] = b[z >> 6] | 1 << (z & 63) } k = k + 1 }
           add_both(b, $seent[i], EQUAL, $seent[j], $seent[i][COST] + $seent[j][COST] + 16) } j = j + 1 } } i = i + 1 }
 }
+const FEWER = 6, NOTFEWER = 7
+fn compare_amounts() {                                 # only so many cells of a row, a column or the whole picture: the place is smaller than an amount
+  z = room($words * 8) i = 0 m = 0
+  while i < $nseen && m < 12 { s = $seent[i] if s[KIND] != PICTURE && $code[s[STEP]] == 81 { m = m + 1 j = 0
+      while j < $nseen { t = $seent[j] o = t[STEP] if t[KIND] != PICTURE && $code[o] == 72 && ($arg[o] < 4 || $arg[o] == 49) && $tests + 3 < $mosttests * 3 / 4 {
+          a = $seenr[j] c = $seenr[i] b = $tbits + $tests * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } k = 0 while k < $all { if peek8(a + k) + 1 < peek8(c + k) { x = $spot[k] b[x >> 6] = b[x >> 6] | 1 << (x & 63) } k = k + 1 }
+          w = 0 while w < $words { z[w] = b[w] ^ -1 w = w + 1 } cost = s[COST] + 48 if add_test(b, t, EQUAL * 8 + FEWER, s, 0, cost) { b = b + $words * 8 } w = 0 while w < $words { b[w] = z[w] w = w + 1 } add_test(b, t, EQUAL * 8 + NOTFEWER, s, 0, cost) }
+        j = j + 1 } } i = i + 1 }
+}
 fn add_source(t, row, c, cost) {                       # row 0: always colour c
-  if $sources == MOSTSOURCES { ret 0 } b = $sbits + $sources * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } n = 0
-  i = 0 while i < $cells { if row { c = peek8(row + i) } if c == peek8($want + i) { b[i >> 6] = b[i >> 6] | 1 << (i & 63) n = n + 1 } i = i + 1 }
-  if !n { ret 0 } $sthought[$sources] = t $scost[$sources] = cost $sources = $sources + 1 ret 1
+  if $sources == $mostsources { ret 0 } b = $sbits + $sources * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } n = 0
+  i = 0 while i < $cells { if row { c = peek8(row + i) if c == 255 { c = 0 } } if c == peek8($want + i) { k = $spot[i] b[k >> 6] = b[k >> 6] | 1 << (k & 63) n = n + 1 } i = i + 1 }
+  if !n { ret 0 } i = 0 m = 0 while i < $sources && m < ALIKE { r = $sbits + i * $words * 8 w = 0 while w < $known && !(b[w] & (r[w] ^ -1)) { w = w + 1 } m = m + (w == $known) i = i + 1 } if m == ALIKE { ret 0 }      # cheaper ones are right wherever it is
+  $sthought[$sources] = t $scost[$sources] = cost $sources = $sources + 1 ret 1
 }
 
 # ---------- programs ----------
-# What a program is: n rules, and what applies if none does; then for each rule two conditions (picture, value, whether it must not be so, the picture
-# to compare with; the second one can be missing: 0) and what to put there. What to put is a thought or, below 16, a colour.
+# What a program is: n rules, and what applies if none does; then for each rule two conditions (picture, value, whether it must not be so: 2 if
+# there has to be something else, 1 if beyond the edge is fine too, the picture to compare with; the second one can be missing: 0) and what to put there. What to put is a thought or, below 16, a colour.
 # With n = -1 it is a table: one or two thoughts, their values as numbers from 0, and the colour for each pair of them.
 const RULESAT = 2, RULESIZE = 9
 fn value_at(t, pair, place) { if t < 16 { ret t } ret peek8(t[ITS + pair] + CELLS + place) }
-fn holds(q, pair, place) { v = value_at(q[0], pair, place) if q[1] == EQUAL { ret (v == value_at(q[3], pair, place)) != q[2] } ret (v == q[1]) != q[2] }
-fn by_program(p, pair) {                               # what it makes of a pair
-  if !p[0] && p[1] > 15 { ret p[1][ITS + pair] }
-  g = p[1] if g < 16 { g = p[RULESAT] } g = g[ITS + pair] r = grid(g[WIDE], g[HIGH]) e = g[WIDE] * g[HIGH] i = 0
-  if p[0] < 0 { while i < e { a = peek8(p[4] + value_at(p[1], pair, i)) b = 0 if p[2] { b = peek8(p[5] + value_at(p[2], pair, i)) } poke8(r + CELLS + i, peek8(p[3] + a * 32 + b)) i = i + 1 } ret r }
-  while i < e { c = p[1] k = 0 while k < p[0] { q = p + 8 * (RULESAT + RULESIZE * k) if holds(q, pair, i) && (!q[4] || holds(q + 32, pair, i)) { c = q[8] k = p[0] } k = k + 1 } poke8(r + CELLS + i, value_at(c, pair, i)) i = i + 1 } ret r
+fn holds(q, pair, place) { v = value_at(q[0], pair, place) if q[2] > 2 { if q[2] >= FEWER { ret (v + 1 < value_at(q[3], pair, place)) == (q[2] == FEWER) } if q[2] == ATLEAST { ret v >= q[1] } ret v < q[1] && (v || q[2] == LESS) } not = q[2] > 0 if q[1] == EQUAL { ret (v == value_at(q[3], pair, place)) != not } if v == 255 && q[2] == 2 { ret 0 } ret (v == q[1]) != not }
+fn decided(p, pair, i) {                               # the colour of one cell
+  k = 0 while k < p[0] { q = p + 8 * (RULESAT + RULESIZE * k) if holds(q, pair, i) && (!q[4] || holds(q + 32, pair, i)) { ret value_at(q[8], pair, i) } k = k + 1 } ret value_at(p[1], pair, i)
 }
-fn say(p, cost) { a = room(8 * MOSTPAIRS) i = $shown while i < $pairs { a[i - $shown] = by_program(p, i) i = i + 1 } answer(cost, p, a) }
+$beyond = 0
+fn only_colours(g) {                                   # what comes from beyond the edge is black
+  i = CELLS e = CELLS + g[WIDE] * g[HIGH] while i < e && peek8(g + i) < 10 { i = i + 1 } if i == e { ret g } $beyond = 1 r = copy_of(g) while i < e { if peek8(r + i) > 9 { poke8(r + i, 0) } i = i + 1 } ret r
+}
+fn by_program(p, pair) { ret only_colours(made_by(p, pair)) }
+fn made_by(p, pair) {                                  # what it makes of a pair
+  if !p[0] && p[1] > 15 { ret p[1][ITS + pair] }         # without rules and with a colour: this one everywhere, in the size of the thought that follows
+  g = p[1] if g < 16 { g = p[RULESAT] } g = g[ITS + pair] m = find_growing(p) if m { ret grow(p, pair, m, g[WIDE], g[HIGH]) } r = grid(g[WIDE], g[HIGH]) e = g[WIDE] * g[HIGH] i = 0
+  if p[0] < 0 { while i < e { a = peek8(p[4] + value_at(p[1], pair, i)) b = 0 if p[2] { b = peek8(p[5] + value_at(p[2], pair, i)) } poke8(r + CELLS + i, peek8(p[3] + a * 32 + b)) i = i + 1 } ret r }
+  while i < e { poke8(r + CELLS + i, decided(p, pair, i)) i = i + 1 } ret r
+}
+
+# ---------- what grows ----------
+# Here a rule may also look at the answer itself, at the lines before the one that it is about: so it can say how a pattern goes on.
+# For the examples the answer is known, for the questions it is worked out line by line, in one of four directions: down, up, to the right,
+# to the left. $ahead and $aside say which cell of the lines before is looked at; number 12 is the cell before it in its own line. The last
+# ones look at the picture instead, at what is next to it or still ahead.
+const GROWS = 18, GROWN = 90
+$ahead = alloc(8 * GROWS) $aside = alloc(8 * GROWS) $growprice = alloc(8 * GROWS) $firstgrown = 0 $growing = alloc(8 * 64) $looks = alloc(8 * 128) $grow = 0
+fn grows(k, a, b, price) { $ahead[k] = a $aside[k] = b $growprice[k] = price }
+grows(0, 1, 0, 16) grows(1, 1, -1, 22) grows(2, 1, 1, 22) grows(3, 2, 0, 28) grows(4, 1, -2, 36) grows(5, 1, 2, 36) grows(6, 2, -1, 36) grows(7, 2, 1, 36) grows(8, 3, 0, 36) grows(9, 2, -2, 36) grows(10, 2, 2, 36) grows(11, 4, 0, 44) grows(12, 0, -1, 20) grows(13, -1, 0, 26) grows(14, -1, -1, 32) grows(15, -1, 1, 32) grows(16, 0, -1, 30) grows(17, 0, 1, 30)
+const OFPICTURE = 13
+fn side_of(d, k) { if k == 12 && (d == 1 || d == 2) { ret 1 } ret $aside[k] }
+fn cell_at(d, l, c, w, h) { if !d { ret l * w + c } if d == 1 { ret (h - 1 - l) * w + c } if d == 2 { ret c * w + l } ret c * w + w - 1 - l }
+fn before(g, d, k) {                                   # the answer g, but in each cell the one that is looked at from there; 255 beyond the edge
+  w = g[WIDE] h = g[HIGH] r = grid(w, h) lines = h wide = w if d > 1 { lines = w wide = h } a = $ahead[k] s = side_of(d, k)
+  l = 0 while l < lines { c = 0 while c < wide { v = 255 if l >= a && l - a < lines && c + s >= 0 && c + s < wide { v = peek8(g + CELLS + cell_at(d, l - a, c + s, w, h)) } poke8(r + CELLS + cell_at(d, l, c, w, h), v) c = c + 1 } l = l + 1 } ret r
+}
+fn know_growing(d, as) {                               # thoughts about the answer. For the questions they are only filled in when a program runs
+  k = 0
+  while k < GROWS && !$full { t = room(8 * (ITS + $pairs)) t[COST] = $growprice[k] t[FROM] = $origin t[STEP] = $firstgrown + d * GROWS + k t[KIND] = PICTURE t[NEXT] = 0
+    ok = 1 i = 0 while i < $pairs { g = as[ITS + i] if k < OFPICTURE { if i < $shown { g = $out[i] } } else { f = $in[i] if f[WIDE] != g[WIDE] || f[HIGH] != g[HIGH] { ok = 0 } g = f } t[ITS + i] = before(g, d, k) i = i + 1 } if ok { get_to_know(t) } k = k + 1 }
+}
+fn find_growing(p) {                                   # which thoughts of a program are about the answer
+  n = add_thoughts(p, $looks, 0) m = 0 i = 0
+  while i < n { t = $looks[i] if t > 15 && $code[t[STEP]] == GROWN && $arg[t[STEP]] % GROWS < OFPICTURE { j = 0 while j < m && $growing[j] != t { j = j + 1 } if j == m { $growing[m] = t m = m + 1 } } i = i + 1 } ret m
+}
+fn grow(p, pair, m, w, h) {                            # line by line, and each line is seen by those after it
+  d = $arg[$growing[0][STEP]] / GROWS r = grid(w, h) lines = h wide = w if d > 1 { lines = w wide = h } side = side_of(d, 12)
+  i = 0 while i < m { b = grid(w, h) j = 0 while j < w * h { poke8(b + CELLS + j, 255) j = j + 1 } $growing[i][ITS + pair] = b i = i + 1 }
+  l = 0 while l < lines {
+    j = 0 while j < wide { c = j if side == 1 { c = wide - 1 - j } e = cell_at(d, l, c, w, h) v = decided(p, pair, e) if v > 9 { v = 0 $beyond = 1 } poke8(r + CELLS + e, v)
+      i = 0 while i < m { t = $growing[i] k = $arg[t[STEP]] % GROWS u = l + $ahead[k] z = c - side_of(d, k) if u < lines && z >= 0 && z < wide { poke8(t[ITS + pair] + CELLS + cell_at(d, u, z, w, h), v) } i = i + 1 } j = j + 1 }
+    l = l + 1 }
+  ret r
+}
+fn grown_said(d, k) -> str {
+  s = "the answer" if k >= OFPICTURE { s = "the picture" } a = $ahead[k] b = side_of(d, k) if a { if a < 0 { a = -a d = d ^ 1 } s = s + how_many(a) if !d { s = s + "above it" } if d == 1 { s = s + "below it" } if d == 2 { s = s + "to its left" } if d == 3 { s = s + "to its right" } }
+  if b { if a { s = s + " and" } n = b if n < 0 { n = -n } s = s + how_many(n) if d < 2 { if b < 0 { s = s + "to its left" } else { s = s + "to its right" } } else if b < 0 { s = s + "above it" } else { s = s + "below it" } } ret s
+}
+fn how_many(n) -> str { if n == 1 { ret " one " } if n == 2 { ret " two " } if n == 3 { ret " three " } ret " four " }
+
+fn shown_beyond(p) {                                   # do the examples show what a rule does that looks beyond the edge?
+  i = 0 while i < $shown { g = $out[i] e = g[WIDE] * g[HIGH] j = 0 while j < e { if p[0] < 0 { a = peek8(p[4] + value_at(p[1], i, j)) b = 0 if p[2] { b = peek8(p[5] + value_at(p[2], i, j)) } v = peek8(p[3] + a * 32 + b) } else { v = decided(p, i, j) } if v > 9 { ret 1 } j = j + 1 } i = i + 1 } ret 0
+}
+fn say(p, cost) {
+  if $deeds { ret say_deeds(p, cost) } if $grow && !find_growing(p) { ret 0 } $beyond = 0 a = room(8 * MOSTPAIRS) i = $shown while i < $pairs { a[i - $shown] = by_program(p, i) i = i + 1 }
+  if $beyond && !shown_beyond(p) { cost = cost + DOUBT } answer(cost, p, a)
+}
 
 # ---------- tables ----------
-$table2 = alloc(8 * 32 * 32) $stamp = 0
+const FOLDCOST = 24
+$folds = 1 $seenx = alloc(8 * SEENSPACE) $seenf = alloc(8 * SEENSPACE) $seenl = alloc(8 * SEENSPACE)      # what an entry costs besides its thought, by what its numbers are divided, and how many of them are looked at
+$table2 = alloc(8 * 32 * 32) $inpair = alloc(8 * 32 * 32) $stamp = 0
 fn try_table(i, j) {                                   # do the values of thought i, or of i and j, decide the colour?
   $stamp = $stamp + 1 s = $stamp a = $seenc[i] b = a if j >= 0 { b = $seenc[j] } k = 0 n = $cells one = j < 0 m = 0
   while k < n { x = peek8(a + k) * 32 if !one { x = x + peek8(b + k) } v = $table2[x] c = peek8($mixed + k) if v >> 8 == s { if (v & 255) != c { ret 0 } } else { m = m + 1 if m > 64 { ret 0 } $table2[x] = s << 8 | c } k = k + 1 }
   ret 1
 }
 fn take_table(i, j) {
-  ta = $seent[i] tb = 0 cost = ta[COST] + 20 if j >= 0 { tb = $seent[j] cost = cost + tb[COST] + 4 }
-  a = 0 while a < 256 { ca = peek8($seenm[i] + a) if ca != 255 { b = 0 while b < 256 { cb = 0 if tb { cb = peek8($seenm[j] + b) } if cb != 255 && (tb || !b) {
+  ta = $seent[i] tb = 0 cost = ta[COST] + 20 + $seenx[i] m = 1 if j >= 0 { tb = $seent[j] cost = cost + tb[COST] + 4 + $seenx[j] m = $seenl[j] }
+  a = 0 while a < $seenl[i] { ca = peek8($seenm[i] + a) if ca != 255 { b = 0 while b < m { cb = 0 if tb { cb = peek8($seenm[j] + b) } if cb != 255 && (tb || !b) {
           v = $table2[ca * 32 + cb] if v >> 8 == $stamp { c = v & 255 if ta[KIND] == PICTURE && c == a { cost = cost + 3 } else if tb && tb[KIND] == PICTURE && c == b { cost = cost + 6 } else { cost = cost + 28 } } } b = b + 1 } } a = a + 1 }
   if cost >= $enough { ret 0 } k = $cells
   while k < $all { a = peek8($seenr[i] + k) x = peek8($seenm[i] + a) * 32 b = 0 if tb { b = peek8($seenr[j] + k) x = x + peek8($seenm[j] + b) }      # what never came up in the examples stays as it is
     if $table2[x] >> 8 != $stamp { if ta[KIND] == PICTURE { c = a } else if tb && tb[KIND] == PICTURE { c = b } else { ret 0 } $table2[x] = $stamp << 8 | c cost = cost + 20 } k = k + 1 }
+  k = 0 while k < 1024 { $inpair[k] = 0 k = k + 1 } k = 0 again = 0 q = 0
+  while q < $shown && !again { e = k + $out[q][WIDE] * $out[q][HIGH] while k < e { x = peek8($seenm[i] + peek8($seenr[i] + k)) * 32 if tb { x = x + peek8($seenm[j] + peek8($seenr[j] + k)) } if $inpair[x] && $inpair[x] != q + 1 { again = 1 } $inpair[x] = q + 1 k = k + 1 } q = q + 1 }
+  if !again { cost = cost + 120 }                      # no line of the table was confirmed by a second example: it only learned them by heart
   if cost >= $enough { ret 0 }
-  p = room(56) p[0] = -1 p[1] = ta p[2] = tb t = room(1024) known = room(1024) p[3] = t p[4] = $seenm[i] p[5] = 0 if tb { p[5] = $seenm[j] } p[6] = known x = 0 while x < 1024 { v = $table2[x] c = 0 on = v >> 8 == $stamp if on { c = v & 255 } poke8(t + x, c) poke8(known + x, on) x = x + 1 }
+  p = room(88) p[7] = $seenl[i] p[8] = m p[9] = $seenf[i] p[10] = 0 if tb { p[10] = $seenf[j] } p[0] = -1 p[1] = ta p[2] = tb t = room(1024) known = room(1024) p[3] = t p[4] = $seenm[i] p[5] = 0 if tb { p[5] = $seenm[j] } p[6] = known x = 0 while x < 1024 { v = $table2[x] c = 0 on = v >> 8 == $stamp if on { c = v & 255 } poke8(t + x, c) poke8(known + x, on) x = x + 1 }
   say(p, cost) ret 1
 }
 $paired = 70
+fn from_one(t) { c = $code[t[STEP]] ret c == 70 || c == 71 || c == 77 || c > 79 && c < 83 }        # 0 is nothing, and 1 is the number 0
+fn fold_numbers() {                                    # numbers also by whether they are even, or by what is left of them without threes
+  i = 0 n = $nseen while i < n && now() < $until && !$full { t = $seent[i] if t[KIND] != PICTURE && $seenn[i] <= KINDS && t[COST] + FOLDCOST < $enough { one = from_one(t) f = 2 while f < 4 { if $seenn[i] > f + one && $nseen < $mostseen {
+          k = $nseen $nseen = k + 1 $seent[k] = t $seenr[k] = $seenr[i] $seenx[k] = FOLDCOST $seenf[k] = f $seenl[k] = f + one $seenn[k] = f + one m = room(256) v = 0 while v < 256 { if one { x = 0 if v { x = 1 + (v - 1) % f } } else { x = v % f } if v == 255 { x = f + 1 } poke8(m + v, x) v = v + 1 } $seenm[k] = m
+          c = room($cells + 8) $seenc[k] = c row = $seenr[i] j = 0 l = 0 while l < $cells { poke8(c + l, peek8(m + peek8(row + j))) j = (j + 7919) % $cells l = l + 1 } } f = f + 1 } } i = i + 1 }
+}
 fn tables() {
-  ok = room(8 * MOSTSEEN) i = 0
+  if $folds { fold_numbers() }
+  ok = room(8 * $mostseen) i = 0
   while i < $nseen { n = $seenn[i] ok[i] = n > KINDS if n <= KINDS && n > 1 && $seent[i][COST] < $enough && try_table(i, -1) { ok[i] = 1 take_table(i, -1) } if n < 2 { ok[i] = 1 } i = i + 1 }      # what is enough by itself needs no partner
   i = 0 while i < $nseen && i < $paired && now() < $until { if !ok[i] { c = $seent[i][COST] + 24 j = i + 1 while j < $nseen { if !ok[j] && c + $seent[j][COST] < $enough && try_table(i, j) { take_table(i, j) } j = j + 1 } } i = i + 1 }
+}
+
+# ---------- layers ----------
+# The answer as pictures on top of each other: where the first one has a colour that is the answer, else where the second one has, and so on; the
+# last one counts everywhere. All thoughts of the right size take part, not only the first ones.
+const LAYERS = 4, PILES = 12, PILESIZE = 3 + LAYERS
+$wantbits = 0 $lgood = 0 $lseen = 0 $lthought = 0 $nlayers = 0 $piles = alloc(8 * PILES) $newpiles = alloc(8 * PILES) $npiles = 0
+fn know_layers(size) {                                 # for each picture: where it has a colour, and where it is right
+  $lgood = room($cands * $known * 8) $lseen = room($cands * $known * 8) $lthought = room($cands * 8) $nlayers = 0 if $full { ret 0 } k = 0
+  while k < $cands && now() < $until {
+    t = $cand[k] k = k + 1
+    if t[KIND] == PICTURE && question_size(t) == size {
+      g = $lgood + $nlayers * $known * 8 s = $lseen + $nlayers * $known * 8 w = 0 while w < $known { g[w] = 0 s[w] = 0 w = w + 1 } j = 0 i = 0
+      while i < $shown { q = t[ITS + i] n = q[WIDE] * q[HIGH] q = q + CELLS p = 0 while p < n { c = peek8(q + p) if c { s[j >> 6] = s[j >> 6] | 1 << (j & 63) } if c == peek8($want + j) { g[j >> 6] = g[j >> 6] | 1 << (j & 63) } j = j + 1 p = p + 1 } i = i + 1 }
+      $lthought[$nlayers] = t $nlayers = $nlayers + 1 } }
+}
+fn say_pile(p, last, cost) {                           # a complete pile as rules
+  n = p[2] r = room(8 * (RULESAT + RULESIZE * n)) r[0] = n r[1] = 0 if last >= 0 { r[1] = $lthought[last] }
+  i = 0 while i < n { t = $lthought[p[3 + i]] q = r + 8 * (RULESAT + RULESIZE * i) q[0] = t q[1] = 0 q[2] = 1 q[3] = 0 q[4] = 0 q[8] = t i = i + 1 } say(r, cost)
+}
+fn pile_up(size) {
+  know_layers(size) if $full { ret 0 } last = $known - 1 i = 0 while i < PILES { $piles[i] = room(8 * (PILESIZE + $known)) $newpiles[i] = room(8 * (PILESIZE + $known)) i = i + 1 }
+  # a pile: cost, how it is judged, how many layers, which, and the cells that are still open
+  p = $piles[0] p[0] = 8 p[1] = 0 p[2] = 0 u = p + 8 * PILESIZE w = 0 while w < $known { u[w] = -1 w = w + 1 } u[last] = $lastbits $npiles = 1 depth = 0
+  while depth < LAYERS && $npiles && now() < $until {
+    new = 0 i = 0
+    while i < $npiles { p = $piles[i] u = p + 8 * PILESIZE k = 0
+      while k < $nlayers {
+        g = $lgood + k * $known * 8 s = $lseen + k * $known * 8 c = p[0] + $lthought[k][COST] + 8
+        if c < $enough {
+          w = 0 some = 0 while w <= last { x = u[w] & s[w] if x & (g[w] ^ -1) { w = last + 2 } else { some = some | x w = w + 1 } }
+          if w == last + 1 && some {                   # never wrong where it is on top
+            left = 0 w = 0 while w <= last { left = left + ones(u[w] & (s[w] ^ -1) & $wantbits[w]) w = w + 1 } score = c + $leftcost * bits(left + 1) / 8 j = new
+            if new == PILES { j = 0 m = 1 while m < PILES { if $newpiles[m][1] > $newpiles[j][1] { j = m } m = m + 1 } if $newpiles[j][1] <= score { j = -1 } }
+            m = 0 while m < new && j >= 0 { if $newpiles[m][1] == score { e = $newpiles[m] + 8 * PILESIZE w = 0 while w <= last && e[w] == (u[w] & (s[w] ^ -1)) { w = w + 1 } if w > last { j = -1 } } m = m + 1 }
+            if j >= 0 { q = $newpiles[j] q[0] = c q[1] = score q[2] = p[2] + 1 m = 0 while m < p[2] { q[3 + m] = p[3 + m] m = m + 1 } q[3 + p[2]] = k e = q + 8 * PILESIZE w = 0 while w <= last { e[w] = u[w] & (s[w] ^ -1) w = w + 1 } if j == new { new = new + 1 } } } }
+        k = k + 1 }
+      i = i + 1 }
+    i = 0 while i < PILES { x = $piles[i] $piles[i] = $newpiles[i] $newpiles[i] = x i = i + 1 } $npiles = new depth = depth + 1
+    # what can lie at the bottom: black, or any picture that is right wherever nothing is on top
+    i = 0
+    while i < $npiles { p = $piles[i] u = p + 8 * PILESIZE left = 0 w = 0 while w <= last { left = left | u[w] & $wantbits[w] w = w + 1 } if !left && p[0] + 8 < $enough { say_pile(p, -1, p[0] + 8) } k = 0
+      while k < $nlayers && left { g = $lgood + k * $known * 8 c = p[0] + $lthought[k][COST] if c < $enough { w = 0 while w <= last && !(u[w] & (g[w] ^ -1)) { w = w + 1 } if w > last { say_pile(p, k, c) } } k = k + 1 }
+      i = i + 1 } }
 }
 
 # ---------- sets of rules ----------
@@ -1083,7 +1341,7 @@ fn finish(q, test, source, cost, base) { say(program_of(q, test, source, base), 
 fn program_of(q, test, source, base) {                 # with one more rule, or test -1: without
   n = q[NRULES] + (test >= 0) p = room(8 * (RULESAT + RULESIZE * n)) p[0] = n p[1] = $sthought[base] i = 0
   while i < n { a = test b = source if i < q[NRULES] { a = q[NRULE + 2 * i] b = q[NRULE + 1 + 2 * i] } r = p + 8 * (RULESAT + RULESIZE * i) k = 0
-    while k < 2 { r[0] = 0 if a >= 0 { r[0] = $tthought[a] r[1] = $tvalue[a] >> 1 r[2] = $tvalue[a] & 1 r[3] = $tequal[a] a = $tother[a] - 1 } r = r + 32 k = k + 1 } r[0] = $sthought[b] i = i + 1 }
+    while k < 2 { r[0] = 0 if a >= 0 { r[0] = $tthought[a] r[1] = $tvalue[a] >> 3 r[2] = $tvalue[a] & 7 r[3] = $tequal[a] a = $tother[a] - 1 } r = r + 32 k = k + 1 } r[0] = $sthought[b] i = i + 1 }
   ret p
 }
 const HALVES = 16
@@ -1096,7 +1354,7 @@ fn note_half(q, base) {
 fn second_thoughts() {                                 # go on thinking from what they make of the puzzle
   i = 0 while i < $halves && !$full {
     p = $half[3 * i + 2] t = room(8 * (ITS + $pairs + 1)) j = 0 while j < $pairs { t[ITS + j] = by_program(p, j) j = j + 1 } t[ITS + $pairs] = p t[COST] = $half[3 * i] * 2 / 3 t[FROM] = $origin t[STEP] = $byrules t[KIND] = PICTURE t[NEXT] = 0
-    if is_new(digest(t, PICTURE), $table, TABLE) { if right_size(t) && $cands < MOSTCANDS { $cand[$cands] = t $cands = $cands + 1 } if t[COST] < $low { t[COST] = $low } wait_with(t) } i = i + 1 }
+    if is_new(digest(t, PICTURE), $table, TABLE) { if right_size(t) { prefer(t) } if t[COST] < $low { t[COST] = $low } wait_with(t) } i = i + 1 }
 }
 fn say_halves() { i = 0 while i < $halves { say($half[3 * i + 2], $half[3 * i] + 240) i = i + 1 } }       # better than no answer at all
 fn keep(cost, left, q, test, source) {                 # one more set of rules to go on with, if it is among the best
@@ -1114,62 +1372,296 @@ fn go_on(q, base) {                                    # every rule that can com
   while t < all {
     b = $tbits + t * $words * 8 w = 0 some = 0 while w <= last { x = b[w] & u[w] $hit[w] = x some = some | x & (rs[w] ^ -1) w = w + 1 }
     if some { c = q[NCOST] + $tcost[t] + $rulecost - rebate(q, bt, t)
-      if c < $enough { s = 0 found = 0
+      if c < $enough {                                 # the three cheapest things to put there
+        s = 0 best = $enough best2 = best best3 = best at = 0 at2 = 0 at3 = 0
         while s < $sources {
           r = $sbits + s * $words * 8 w = 0 while w <= last && !($hit[w] & (r[w] ^ -1)) { w = w + 1 }
-          if w > last { d = c + source_cost(q, bt, t, s)
-            if !found { left = 0 w = 0 while w <= last { left = left + ones(u[w] & (b[w] ^ -1) & (rs[w] ^ -1)) w = w + 1 } }
-            if d < $enough { if left { keep(d, left, q, t, s) } else { finish(q, t, s, d, base) } } found = found + 1 if found == 3 { s = $sources } }
-          s = s + 1 } } }
+          if w > last { d = c + source_cost(q, bt, t, s) if d < best { best3 = best2 at3 = at2 best2 = best at2 = at best = d at = s } else if d < best2 { best3 = best2 at3 = at2 best2 = d at2 = s } else if d < best3 { best3 = d at3 = s } }
+          s = s + 1 }
+        if best < $enough { left = 0 w = 0 while w <= last { left = left + ones(u[w] & (b[w] ^ -1) & (rs[w] ^ -1)) w = w + 1 }
+          if left { keep(best, left, q, t, at) if best2 < $enough { keep(best2, left, q, t, at2) } if best3 < $enough { keep(best3, left, q, t, at3) } } else { finish(q, t, at, best, base) if best2 < $enough { finish(q, t, at2, best2, base) } if best3 < $enough { finish(q, t, at3, best3, base) } } } } }
     t = t + 1 }
 }
 const FIRSTS = 10
 $firsts = alloc(8 * FIRSTS) $marks = alloc(8 * FIRSTS)
+fn in_bytes(x) { x = (x & 0x00ff00ff00ff00ff) + (x >> 8 & 0x00ff00ff00ff00ff) ret (x * 0x0001000100010001) >> 48 & 0xffff }      # the sum of the eight bytes
 fn two_conditions(q, base) {                           # a test that is right nearly everywhere, and a second one that takes care of the rest
-  u = q + NOPEN * 8 rs = $sbits + base * $words * 8 last = $known - 1 bt = $sthought[base] s = 0 all = $tests lefts = 0 w = 0 while w <= last { lefts = lefts + ones(u[w] & (rs[w] ^ -1)) w = w + 1 }
+  u = q + NOPEN * 8 rs = $sbits + base * $words * 8 last = $known - 1 bt = $sthought[base] s = 0 all = $tests size = $words * 8 lefts = 0 w = 0 while w <= last { lefts = lefts + ones(u[w] & (rs[w] ^ -1)) w = w + 1 }
+  no = $hit + size bad = no + size
   while s < $sources && s < 20 && now() < $until {
-    r = $sbits + s * $words * 8 need = 0 w = 0 while w <= last { x = u[w] & r[w] & (rs[w] ^ -1) $hit[w] = x need = need + ones(x) w = w + 1 }
-    if need {
-      n = 0 t = 0
-      while t < all { if $tcost[t] < $enough { b = $tbits + t * $words * 8 good = 0 bad = 0 w = 0 while w <= last { good = good + ones(b[w] & $hit[w]) bad = bad + ones(b[w] & u[w] & (r[w] ^ -1)) w = w + 1 }
-          if bad && good * 3 > need { v = $tcost[t] + $leftcost * bits(need - good + 1) / 8 + bits(bad) / 2 i = n if n == FIRSTS { i = 0 k = 1 while k < n { if $marks[k] > $marks[i] { i = k } k = k + 1 } if $marks[i] <= v { i = -1 } } else { n = n + 1 } if i >= 0 { $marks[i] = v $firsts[i] = t } } } t = t + 1 }
+    r = $sbits + s * size need = 0 w = 0 while w <= last { x = u[w] & r[w] & (rs[w] ^ -1) $hit[w] = x no[w] = u[w] & (r[w] ^ -1) need = need + ones(x) w = w + 1 }
+    if need * 4 >= lefts {
+      n = 0 t = 0 h0 = $hit[0] n0 = no[0] if ones(h0) < 9 { h0 = -1 }                              # the first word is a sample of all cells: what does not show up there is not worth counting
+      b = $tbits
+      while t < all { if b[0] & h0 && $tcost[t] < $enough {
+          x = b[0] & $hit[0] x = x - (x >> 1 & 0x5555555555555555) x = (x & 0x3333333333333333) + (x >> 2 & 0x3333333333333333) good = x + (x >> 4) & 0x0f0f0f0f0f0f0f0f w = 1
+          sum = 0 while w <= last { x = b[w] & $hit[w] x = x - (x >> 1 & 0x5555555555555555) x = (x & 0x3333333333333333) + (x >> 2 & 0x3333333333333333) good = good + (x + (x >> 4) & 0x0f0f0f0f0f0f0f0f) w = w + 1 if !(w & 15) { sum = sum + in_bytes(good) good = 0 } }
+          good = sum + in_bytes(good)
+          if good * 3 > need { wrong = 0 w = 0 while w <= last { x = b[w] & no[w] if x { wrong = wrong + ones(x) } w = w + 1 }
+            if wrong { v = $tcost[t] + $leftcost * bits(need - good + 1) / 8 + bits(wrong) / 2 i = n if n == FIRSTS { i = 0 k = 1 while k < n { if $marks[k] > $marks[i] { i = k } k = k + 1 } if $marks[i] <= v { i = -1 } } else { n = n + 1 } if i >= 0 { $marks[i] = v $firsts[i] = t } } } } t = t + 1 b = b + size }
       i = 0
-      while i < n { f = $firsts[i] p = $tbits + f * $words * 8 cf = q[NCOST] + $tcost[f] + $rulecost + 8 - rebate(q, bt, f) t = 0
-        while t < all { b = $tbits + t * $words * 8 w = 0 some = 0 while w <= last { x = p[w] & b[w] if x & u[w] & (r[w] ^ -1) { w = last + 1 some = 0 } else { some = some | x & $hit[w] w = w + 1 } }
+      while i < n { f = $firsts[i] p = $tbits + f * size cf = q[NCOST] + $tcost[f] + $rulecost + 8 - rebate(q, bt, f) w = 0 b0 = 0 while w <= last { bad[w] = p[w] & no[w] w = w + 1 } t = 0 b = $tbits
+        while t < all { if !(b[0] & bad[0]) { w = 0 some = 0 while w <= last { x = b[w] if x & bad[w] { w = last + 1 some = 0 } else { some = some | x & p[w] & $hit[w] w = w + 1 } }
           if some && w == last + 1 { c = cf + $tcost[t] - rebate(q, bt, t) if $tthought[t] == $tthought[f] && !paid(q, bt, $tthought[t]) { c = c - $tthought[t][COST] }
-            if c < $enough && $tests < MOSTTESTS - 1 {
-              m = $tests z = $tbits + m * $words * 8 w = 0 while w < $words { z[w] = p[w] & b[w] w = w + 1 } $tthought[m] = $tthought[f] $tvalue[m] = $tvalue[f] $tequal[m] = $tequal[f] $tother[m] = t + 1 $tcost[m] = $tcost[f] + $tcost[t] + 8
+            if c < $enough && $tests < $mosttests - 1 {
+              m = $tests z = $tbits + m * size w = 0 while w < $words { z[w] = p[w] & b[w] w = w + 1 } $tthought[m] = $tthought[f] $tvalue[m] = $tvalue[f] $tequal[m] = $tequal[f] $tother[m] = t + 1 $tcost[m] = $tcost[f] + $tcost[t] + 8
               c = c + source_cost(q, bt, m, s) left = 0 w = 0 while w <= last { left = left + ones(u[w] & (z[w] ^ -1) & (rs[w] ^ -1)) w = w + 1 }
-              if c < $enough { if left { if keep(c, left, q, m, s) { $tests = m + 1 } } else { finish(q, m, s, c, base) } } } }
-          t = t + 1 }
+              if c < $enough { if left { if keep(c, left, q, m, s) { $tests = m + 1 } } else { finish(q, m, s, c, base) } } } } }
+          t = t + 1 b = b + size }
         i = i + 1 } }
     s = s + 1 }
 }
-$bases = 12 $deepbases = 4
-fn rules_for(size) {                                   # with all thoughts that have the right size for the examples, and this one for the questions
-  $tests = 0 $sources = 0 $nseen = 0 $all = 0 t = 0 i = 0 while i < $cands && !t { if question_size($cand[i]) == size { t = $cand[i] } i = i + 1 }
-  i = 0 while i < $pairs { g = t[ITS + i] $all = $all + g[WIDE] * g[HIGH] i = i + 1 } $words = $all + 63 >> 6
-  $tbits = room(MOSTTESTS * $words * 8) $sbits = room(MOSTSOURCES * $words * 8) $hit = room($words * 8) i = 0 while i < SORTS { $sorts[i] = 0 i = i + 1 }
-  if $full { ret 0 } c = 0 while c < 10 { add_source(c, 0, c, 28) c = c + 1 }
-  i = 0 while i < $cands && !$full { t = $cand[i] if question_size(t) == size { get_to_know(t) } i = i + 1 if now() > $until { i = $cands } }
-  if $full { ret 0 } compare_seen() tables()
-  i = 0 while i < BEAM { $beam[i] = room(NOPEN * 8 + $words * 8) $next[i] = room(NOPEN * 8 + $words * 8) i = i + 1 }
-  # what applies where no rule does: the best guesses first
+$bases = 12 $deepbases = 4 $growwith = 60 $growshare = 30
+fn search(bases, deep) {                               # what applies where no rule does: the best guesses first
   tried = room(8 * $sources + 8) i = 0 while i < $sources { left = $cells r = $sbits + i * $words * 8 w = 0 while w < $known { left = left - ones(r[w]) w = w + 1 } tried[i] = ($scost[i] + $leftcost * bits(left + 1) / 8) << 16 | i i = i + 1 }
   sort_words(tried, $sources) k = 0
-  while k < $sources && k < $bases && now() < $until {
+  while k < $sources && k < bases && now() < $until {
     base = tried[k] & 65535 q = $beam[0] q[NCOST] = $scost[base] q[NRULES] = 0 u = q + NOPEN * 8 w = 0 while w < $known { u[w] = -1 w = w + 1 } u[$known - 1] = $lastbits $inbeam = 1 depth = 0
     while depth < MOSTRULES - 1 && $inbeam && now() < $until {
-      $innext = 0 i = 0 while i < $inbeam && now() < $until { go_on($beam[i], base) if k < $deepbases && (!depth || depth == 1 && i < 3) { two_conditions($beam[i], base) } i = i + 1 }
+      $innext = 0 i = 0 while i < $inbeam && now() < $until { go_on($beam[i], base) if k < deep && (!depth || i < 3 && (depth == 1 || $grow)) { two_conditions($beam[i], base) } i = i + 1 }
       i = 0 while i < BEAM { x = $beam[i] $beam[i] = $next[i] $next[i] = x i = i + 1 } $inbeam = $innext depth = depth + 1 i = 0 while i < $inbeam { note_half($beam[i], base) i = i + 1 } }
     k = k + 1 }
 }
+fn rules_for(size) {                                   # with all thoughts that have the right size for the examples, and this one for the questions
+  $tests = 0 $sources = 0 $nseen = 0 $all = 0 t = 0 i = 0 while i < $cands && !t { if question_size($cand[i]) == size { t = $cand[i] } i = i + 1 }
+  i = 0 while i < $pairs { g = t[ITS + i] $all = $all + g[WIDE] * g[HIGH] i = i + 1 } $words = $all + 63 >> 6 as = t $spot = room(8 * $all) i = 0 j = 0 while i < $all { if i < $cells { $spot[j] = i j = (j + 7919) % $cells } else { $spot[i] = i } i = i + 1 }
+  $tbits = room($mosttests * $words * 8) $sbits = room($mostsources * $words * 8) $hit = room(3 * $words * 8) i = 0 while i < $mostsorts { $sorts[i] = 0 i = i + 1 }
+  if $full { ret 0 } c = 0 while c < 10 { add_source(c, 0, c, 28) c = c + 1 } c = peek8($want) i = 1 while i < $cells && peek8($want + i) == c { i = i + 1 } if i == $cells { p = room(8 * (RULESAT + 1)) p[0] = 0 p[1] = c p[RULESAT] = t say(p, 40) } until = $until $until = until - (until - now()) * $growshare / 100
+  m = 0 n = 0 tests = 0 i = 0 while i < $cands && !$full { t = $cand[i] if question_size(t) == size { get_to_know(t) n = n + 1 if n <= $growwith { tests = $tests seen = $nseen sources = $sources } } i = i + 1 if $nseen == $mostseen || now() > $until { m = i i = $cands } }
+  $until = now() + (until - now()) / 10 while m && m < $cands && $sources < $mostsources && now() < $until && !$full { t = $cand[m] if t[KIND] == PICTURE && question_size(t) == size { add_source(t, row_of(t), 0, t[COST] + 8) } m = m + 1 } $until = until - (until - now()) * $growshare / 100
+  if $full { ret 0 } i = 0 while i < BEAM { $beam[i] = room(NOPEN * 8 + $words * 8) $next[i] = room(NOPEN * 8 + $words * 8) i = i + 1 }
+  pile_up(size) compare_seen() compare_amounts() tables() search($bases, $deepbases)
+  # the same with the best of these thoughts and those about the answer itself
+  $until = until $grow = 1 while $grow < 5 && now() < until && !$full { $tests = tests $nseen = seen $sources = sources know_growing($grow - 1, as) search(3, 2) $grow = $grow + 1 } $grow = 0
+}
 fn find_rules() {
+  by_price()
   $cells = 0 i = 0 while i < $shown { g = $out[i] $cells = $cells + g[WIDE] * g[HIGH] i = i + 1 } $known = $cells + 63 >> 6 $lastbits = -1 if $cells & 63 { $lastbits = (1 << ($cells & 63)) - 1 } $want = room($cells + 8) p = $want
   i = 0 while i < $shown { g = $out[i] q = g + CELLS e = q + g[WIDE] * g[HIGH] while q < e { poke8(p, peek8(q)) p = p + 1 q = q + 1 } i = i + 1 }
+  $wantbits = room($known * 8) i = 0 while i < $known { $wantbits[i] = 0 i = i + 1 } i = 0 while i < $cells { if peek8($want + i) { $wantbits[i >> 6] = $wantbits[i >> 6] | 1 << (i & 63) } i = i + 1 }
   $mixed = room($cells + 8) i = 0 j = 0 while i < $cells { poke8($mixed + i, peek8($want + j)) j = (j + 7919) % $cells i = i + 1 }
   $halves = 0 done = 0 i = 0 tried = 0 while i < $cands && tried < 2 && now() < $until { h = question_size($cand[i]) if h != done { if $cand[i][KIND] == PICTURE { rules_for(h) if tried { i = $cands } done = h tried = tried + 1 } } i = i + 1 }
 }
+# ---------- what is always around something ----------
+# Around every cell of one colour the answers may always look the same: then this is what belongs around such cells, wherever they are.
+# Learned for the puzzle itself and for other simple pictures, such as "only the middle of each thing". Colour 0 means: around any colour.
+const FAR = 30, ROW = 61, STAMPS = 90, MOSTANCHORS = 60, OWN = 10
+$always = alloc(8 * ROW * ROW) $often = alloc(8 * ROW * ROW) $unseen = alloc(8 * ROW * ROW) $rim = alloc(8 * ROW * ROW) $rims = 0
+const DOUBT = 160
+fn goes_on(t, c) {                                     # does a question have room for more of it than the examples have ever shown?
+  i = $shown while i < $pairs && $rims { g = t[ITS + i] w = g[WIDE] h = g[HIGH] y = 0
+    while y < h { x = 0 while x < w { e = px(g, x, y) if e && (!c || e == c) { k = 0 while k < $rims { j = $rim[k] u = x + j % ROW - FAR v = y + j / ROW - FAR if u >= 0 && v >= 0 && u < w && v < h { ret 1 } k = k + 1 } } x = x + 1 } y = y + 1 } i = i + 1 } ret 0
+}
+fn stamp(t, c, least) {                                # what is there in all examples, and at least so many times
+  i = 0 while i < ROW * ROW { $always[i] = -1 $often[i] = 0 i = i + 1 } n = 0 i = 0
+  while i < $shown { g = t[ITS + i] want = $out[i] w = g[WIDE] h = g[HIGH] y = 0
+    while y < h { x = 0 while x < w { e = px(g, x, y) if e && (!c || e == c) { n = n + 1 if n > MOSTANCHORS { ret 0 } v = 0
+          while v < h { u = 0 q = $always + 8 * ((v - y + FAR) * ROW - x + FAR) o = $often + 8 * ((v - y + FAR) * ROW - x + FAR) p = want + CELLS + v * w
+            while u < w { s = q[u] if s != -2 { a = peek8(p + u) if s < 0 { if !c && a == e { a = OWN } q[u] = a } else if s != a && (s != OWN || a != e) { q[u] = -2 } o[u] = o[u] + 1 } u = u + 1 } v = v + 1 } } x = x + 1 } y = y + 1 } i = i + 1 }
+  if n < 2 { ret 0 } i = 0 while i < ROW * ROW { $unseen[i] = $always[i] == -1 if $always[i] < 1 || $often[i] < least { $always[i] = 0 } $often[i] = 0 i = i + 1 } $rims = 0
+  m = 0 $stack[0] = FAR * ROW + FAR $often[FAR * ROW + FAR] = 1 k = 1          # only what hangs together with the anchor
+  while k { k = k - 1 i = $stack[k] y = -1 while y < 2 { x = -1 while x < 2 { j = i + y * ROW + x if j >= 0 && j < ROW * ROW && $always[j] && !$often[j] { $often[j] = 1 m = m + 1 $stack[k] = j k = k + 1 } else if j >= 0 && j < ROW * ROW && $unseen[j] { $unseen[j] = 0 $rim[$rims] = j $rims = $rims + 1 } x = x + 1 } y = y + 1 } }
+  if !m { ret 0 } i = 0 while i < ROW * ROW { if !$often[i] { $always[i] = 0 } i = i + 1 }
+  r = room(8 * (ITS + $pairs)) r[COST] = t[COST] + 30 + bits(m) + 224 * (least < 2) + 8 * !c + DOUBT * goes_on(t, c) r[FROM] = t r[STEP] = $stamps + c + 10 * (least < 2) r[KIND] = PICTURE r[NEXT] = 0 i = 0 if $full { ret 0 }
+  while i < $pairs { g = t[ITS + i] w = g[WIDE] h = g[HIGH] f = grid(w, h) r[ITS + i] = f y = 0
+    while y < h { x = 0 while x < w { e = px(g, x, y) if e && (!c || e == c) { v = 0 while v < h { u = 0 q = $always + 8 * ((v - y + FAR) * ROW - x + FAR) while u < w { s = q[u] if s > 0 { if s == OWN { s = e } put(f, u, v, s) } u = u + 1 } v = v + 1 } } x = x + 1 } y = y + 1 }
+    s = $always[FAR * ROW + FAR] y = 0 while y < h && s { x = 0 while x < w { e = px(g, x, y) if e && (!c || e == c) { if s != OWN { e = s } put(f, x, y, e) } x = x + 1 } y = y + 1 } i = i + 1 }          # what the cells themselves become lies on top
+  if $full || !is_new(digest(r, PICTURE), $table, TABLE) { ret 0 } prefer(r) if right(r) { answer_with(r) } if r[COST] < $low { r[COST] = $low } wait_with(r) ret 1
+}
+fn stamp_all(share) {
+  if $shape { ret 0 } until = now() + ($until - now()) * share / 100 n = 0 i = 0 all = $cands
+  while i < all && n < STAMPS && now() < until && !$full { t = $cand[i] i = i + 1 if t[KIND] == PICTURE && right_size(t) && question_size(t) == question_size($origin) { n = n + 1 c = 0 while c < 10 { if !c || $hasin[c] { stamp(t, c, 2) stamp(t, c, 1) } c = c + 1 } } } ret n
+}
+
+# ---------- what things do ----------
+# The same search one level up: not "which cell gets which colour" but "which thing does what". What a thing can do is a deed: it stays, vanishes,
+# goes in some direction until it touches something, goes to a colour, gets in line with it, is mirrored at it, changes its colour, turns, and
+# whatever goes somewhere can leave a copy or a trail behind. A deed is right for a thing of an example if the answer shows it like that. The
+# conditions are what the thoughts say about the things. The picture that comes out is a new thought, so rules can add what is still missing.
+const MOSTTHINGS = 240, TPAIR = 0, TPIECE = 1, TPLACE = 2, TROOM = 3, TFREE = 4, TEDGE = 12, TSEES = 20, TNEAR = 30, TSIZE = 38
+const DWAY = 3, DWHAT = 4, DHOW = 5, DLEAVES = 6, DPAINT = 7, DEED = 8, STAYS = 0, VANISHES = 1, GOES = 2, TO_COLOUR = 3, FROM_COLOUR = 4, SHIFTED = 5, IN_LINE = 6, FLIPPED = 7, INTO_ROOM = 8, BECOMES = 9, TURNS = 10
+$thing = alloc(8 * MOSTTHINGS) $things = 0 $shownthings = 0 $base = 0 $kindof = 0 $deeds = 0 $deedcost = 48 $cbox = alloc(8 * 4 * 10 * MOSTPAIRS)
+$mx = 0 $my = 0 $md = 0 $mn = 0 $mt = 0 $mc = 0
+
+fn look_around(t, g, me) {                             # how far a thing can go in each direction, and which colours it sees from there, the closest first; straight ones before diagonal ones
+  w = g[WIDE] h = g[HIGH] q = t[TPIECE] c = 0 while c < 10 { t[TSEES + c] = -1 c = c + 1 } d = 0
+  while d < 8 {
+    free = 99 edge = 99 near = 0 y = 0
+    while y < q[HIGH] { x = 0 while x < q[WIDE] { if px(q, x, y) {
+          a = q[LEFT] + x + $dx[d] b = q[TOP] + y + $dy[d] k = 0 met = 0
+          while a >= 0 && b >= 0 && a < w && b < h {
+            c = peek8(g + CELLS + b * w + a)
+            if c && $lab[b * w + a] != me { if !met { met = 1 if k < free { free = k near = c } } s = t[TSEES + c] if s < 0 || (s & 63) > k && (d < 4 || s > 255) { t[TSEES + c] = d * 64 + k } }
+            k = k + 1 a = a + $dx[d] b = b + $dy[d] }
+          if !met && k < free { free = k near = 0 } if k < edge { edge = k } } x = x + 1 } y = y + 1 }
+    t[TFREE + d] = free t[TNEAR + d] = near t[TEDGE + d] = edge d = d + 1 }
+}
+fn know_things(how) {                                  # all things of all pairs, those of the examples first. 0 if there are none, or too many
+  $things = 0 i = 0
+  while i < $pairs && !$full {
+    if i == $shown { $shownthings = $things } g = $base[ITS + i] l = pieces(g, how) if !l || $things + l[0] > MOSTTHINGS { ret 0 }
+    c = 0 while c < 40 { $cbox[i * 40 + c] = -1 c = c + 1 } y = 0
+    while y < g[HIGH] { x = 0 while x < g[WIDE] { c = px(g, x, y) b = $cbox + 8 * (i * 40 + c * 4) if b[0] < 0 { b[0] = x b[1] = y b[2] = x b[3] = y } if x < b[0] { b[0] = x } if x > b[2] { b[2] = x } if y > b[3] { b[3] = y } x = x + 1 } y = y + 1 }
+    k = 0 while k < l[0] { t = room(8 * TSIZE) q = l[k + 1] q[LEFT] = $cx0[k] q[TOP] = $cy0[k] t[TPAIR] = i t[TPIECE] = q t[TROOM] = 0 x = 0 while !px(q, x, 0) { x = x + 1 } t[TPLACE] = q[TOP] * g[WIDE] + q[LEFT] + x look_around(t, g, k) $thing[$things] = t $things = $things + 1 k = k + 1 }
+    rooms = pieces(g, 4) k = 0 while rooms && k < l[0] { t = $thing[$things - l[0] + k] j = rooms[0] while j { if same_shape(rooms[j], t[TPIECE]) { t[TROOM] = rooms[j] } j = j - 1 } k = k + 1 }
+    i = i + 1 }
+  ret $shownthings > 1 && !$full
+}
+fn where_to(t, a) {                                    # where it goes: how far across and down, in which direction and how many steps, how it turns, its colour. 0 if it vanishes
+  $mx = 0 $my = 0 $md = 0 $mn = 0 $mt = 0 $mc = -1 k = a[DWAY] v = a[DWHAT] how = a[DHOW] q = t[TPIECE] if k == VANISHES { ret 0 }
+  if k >= GOES && k <= FROM_COLOUR {
+    d = v s = 0 if k != GOES { s = t[TSEES + v % 10] if s < 0 || s > 255 && v < 10 { ret 1 } d = s >> 6 if k == FROM_COLOUR { d = d ^ 1 } }
+    n = 1 if !how { n = t[TFREE + d] if k == TO_COLOUR { n = s & 63 } } if how == 1 { n = t[TEDGE + d] } if how == 2 { n = q[WIDE] if d == 2 || d == 3 { n = q[HIGH] } }
+    $md = d $mn = n $mx = n * $dx[d] $my = n * $dy[d] ret 1 }
+  if k == SHIFTED { $mx = v $my = how ret 1 } if k == BECOMES { if v < 10 { $mc = v ret 1 } if v < 14 { c = t[TNEAR + v - 10] } else { c = 0 d = 0 far = 99 while d < 4 * (v - 13) { if t[TNEAR + d] && t[TFREE + d] < far { far = t[TFREE + d] c = t[TNEAR + d] } d = d + 1 } } if c { $mc = c } ret 1 } if k == TURNS { $mt = v ret 1 }
+  if k == INTO_ROOM { r = t[TROOM] if r { $mx = r[LEFT] - q[LEFT] $my = r[TOP] - q[TOP] } ret 1 }
+  if k == IN_LINE { b = $cbox + 8 * (t[TPAIR] * 40 + v * 4) if b[0] < 0 { ret 1 }
+    if how == 0 { $my = b[1] - q[TOP] } if how == 1 { $my = b[3] - q[TOP] - q[HIGH] + 1 } if how == 2 { $my = (b[1] + b[3] - 2 * q[TOP] - q[HIGH] + 1) / 2 }
+    if how == 3 { $mx = b[0] - q[LEFT] } if how == 4 { $mx = b[2] - q[LEFT] - q[WIDE] + 1 } if how == 5 { $mx = (b[0] + b[2] - 2 * q[LEFT] - q[WIDE] + 1) / 2 } if $mx { $md = $mx < 0 $mn = $mx if $mx < 0 { $mn = -$mx } } if $my { $md = 2 + ($my < 0) $mn = $my if $my < 0 { $mn = -$my } } ret 1 }
+  if k == FLIPPED { s = t[TSEES + v] if s < 0 || s > 255 { ret 1 } d = s >> 6 n = q[WIDE] $mt = 1 if d > 1 { n = q[HIGH] $mt = 2 } n = n + 1 + 2 * (s & 63) $mx = n * $dx[d] $my = n * $dy[d] }
+  ret 1
+}
+$cut = 0 $own = 0                                      # whether a thing may stick out over the edge, and the thing that covers its own trail
+fn show_as(q, x, y, c, r, want) {                      # a thing at another place: drawn into r, or, without r, compared with the answer
+  g = r if !r { g = want } w = g[WIDE] h = g[HIGH] b = 0
+  while b < q[HIGH] { a = 0 while a < q[WIDE] { e = px(q, a, b) if e { if c >= 0 { e = c } u = x + a v = y + b if $own && see($own, u - $own[LEFT], v - $own[TOP]) > 0 { } else if u < 0 || v < 0 || u >= w || v >= h { if !r && !$cut { ret 0 } } else if r { put(r, u, v, e) } else if px(want, u, v) != e { ret 0 } } a = a + 1 } b = b + 1 }
+  ret 1
+}
+fn does(t, a, r) {                                     # one thing does one deed: into the picture r, or, if there is none, is it right?
+  if a[DWAY] == GOES && a[DWHAT] > 7 { v = a[DWHAT] d = 0 if v == 9 { d = 2 } if v == 11 { d = 4 } e = 2 if v > 8 { e = 4 } if v > 10 { e = 8 } ok = 1 while d < e && ok { a[DWHAT] = d ok = does(t, a, r) d = d + 1 } a[DWHAT] = v ret ok }
+  q = t[TPIECE] want = 0 if !r { want = $out[t[TPAIR]] } x = q[LEFT] y = q[TOP]
+  if !where_to(t, a) { if r { ret 1 } b = 0 while b < q[HIGH] { c = 0 while c < q[WIDE] { e = px(q, c, b) if e && px(want, x + c, y + b) == e { ret 0 } c = c + 1 } b = b + 1 } ret 1 }
+  if a[DLEAVES] == 3 { $cut = 1 ok = 1 n = 0 while n < 30 && ok && ($mx || $my) { u = x + n * $mx v = y + n * $my if u < -q[WIDE] || v < -q[HIGH] || u > 30 || v > 30 { n = 30 } else { ok = show_as(q, u, v, $mc, r, want) } n = n + 1 } $cut = 0 ret ok }
+  if a[DLEAVES] == 4 { $own = q ok = 1 n = 1 while n <= $mn && ok { ok = show_as(q, x + n * $dx[$md], y + n * $dy[$md], a[DPAINT], r, want) n = n + 1 } $own = 0 if !ok { ret 0 } ret show_as(q, x, y, -1, r, want) }
+  if a[DLEAVES] > 1 { n = 0 while n <= $mn { if !show_as(q, x + n * $dx[$md], y + n * $dy[$md], $mc, r, want) { ret 0 } n = n + 1 } ret 1 }
+  if a[DLEAVES] && !show_as(q, x, y, -1, r, want) { ret 0 } if $mt { q = turned(q, $mt) } ret show_as(q, x + $mx, y + $my, $mc, r, want)
+}
+fn new_deed(way, what, how, leaves, paint) { a = room(8 * DEED) a[COST] = 0 a[FROM] = 0 a[STEP] = 0 a[DWAY] = way a[DWHAT] = what a[DHOW] = how a[DLEAVES] = leaves a[DPAINT] = paint ret a }
+fn add_deed(way, what, how, cost) {                    # if it is right for some thing that does not just stay as it is
+  if $sources == $mostsources || $full { ret 0 } a = new_deed(way, what, how, 0, 0) b = $sbits + $sources * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 }
+  i = 0 n = 0 while i < $shownthings { if does($thing[i], a, 0) { b[i >> 6] = b[i >> 6] | 1 << (i & 63) if way == STAYS || !($sbits[i >> 6] >> (i & 63) & 1) { n = n + 1 } } i = i + 1 }
+  if !n && way != STAYS { ret 0 } same = 0 k = 0 while k < $sources { e = $sbits + k * $words * 8 w = 0 while w < $known && e[w] == b[w] { w = w + 1 } same = same + (w == $known) k = k + 1 } if same > 3 { ret 0 }
+  $sthought[$sources] = a $scost[$sources] = cost $sources = $sources + 1 ret 1
+}
+# Gifts: a copy or a trail. Whoever leaves one stays as well, so "it stays" is never wrong there. A gift has to explain cells that have changed
+const GIFTS = 240
+$gift = alloc(8 * GIFTS) $giftcost = alloc(8 * GIFTS) $gifts = 0 $gright = 0 $gneeded = 0
+$changed = 0 $nchanged = 0 $cwords = 0 $gcover = 0 $firstcell = alloc(8 * MOSTPAIRS)
+fn know_changes() {                                    # where is the answer different? One bit for each cell of the examples
+  n = 0 i = 0 while i < $shown { g = $base[ITS + i] $firstcell[i] = n n = n + g[WIDE] * g[HIGH] i = i + 1 } $cwords = n + 63 >> 6 $changed = room($cwords * 8) $gcover = room(GIFTS * $cwords * 8) if $full { ret 0 } i = 0 while i < $cwords { $changed[i] = 0 i = i + 1 }
+  $nchanged = 0 i = 0 while i < $shown { g = $base[ITS + i] want = $out[i] j = 0 e = g[WIDE] * g[HIGH] while j < e { if peek8(g + CELLS + j) != peek8(want + CELLS + j) { k = $firstcell[i] + j $changed[k >> 6] = $changed[k >> 6] | 1 << (k & 63) $nchanged = $nchanged + 1 } j = j + 1 } i = i + 1 } ret 1
+}
+fn explains(t, a, cover) {                             # how many cells does it put where the answer has something new? They are noted in cover
+  if a[DWAY] != GOES || a[DWHAT] < 8 { if !where_to(t, a) || !$mx && !$my && !$mn { ret 0 } } i = t[TPAIR] g = $base[ITS + i] want = $out[i] mark = $heap r = grid(g[WIDE], g[HIGH]) if $full { ret 0 } does(t, a, r) $heap = mark
+  n = 0 j = 0 e = g[WIDE] * g[HIGH] while j < e { c = peek8(r + CELLS + j) if c && c == peek8(want + CELLS + j) && c != peek8(g + CELLS + j) { n = n + 1 k = $firstcell[i] + j cover[k >> 6] = cover[k >> 6] | 1 << (k & 63) } j = j + 1 } ret n
+}
+fn add_gift(way, what, how, leaves, paint, cost) {
+  if $gifts == GIFTS || $full { ret 0 } a = new_deed(way, what, how, leaves, paint) b = $gright + $gifts * $words * 8 c = $gneeded + $gifts * $words * 8 w = 0 while w < $words { b[w] = 0 c[w] = 0 w = w + 1 }
+  v = $gcover + $gifts * $cwords * 8 w = 0 while w < $cwords { v[w] = 0 w = w + 1 }
+  i = 0 n = 0 while i < $shownthings { if does($thing[i], a, 0) { b[i >> 6] = b[i >> 6] | 1 << (i & 63) if explains($thing[i], a, v) { c[i >> 6] = c[i >> 6] | 1 << (i & 63) n = n + 1 } } i = i + 1 }
+  if !n { ret 0 } $gift[$gifts] = a $giftcost[$gifts] = cost $gifts = $gifts + 1 ret 1
+}
+$shifts = alloc(8 * 61 * 61)
+fn know_deeds() {
+  $gifts = 0 $gright = room(GIFTS * $words * 8) $gneeded = room(GIFTS * $words * 8) if !know_changes() || $full { ret 0 }
+  add_deed(STAYS, 0, 0, 4) add_deed(VANISHES, 0, 0, 12)
+  d = 0 while d < 8 { c = 14 + 8 * (d > 3) h = 0 while h < 3 { add_deed(GOES, d, h, c + 6 * h) h = h + 1 } d = d + 1 }
+  c = 0 while c < 10 { if $hasin[c] { add_deed(TO_COLOUR, c, 0, 24) add_deed(TO_COLOUR, c, 1, 32) add_deed(TO_COLOUR, c + 10, 0, 36) add_deed(TO_COLOUR, c + 10, 3, 40) add_deed(TO_COLOUR, c, 3, 32) add_deed(FROM_COLOUR, c, 0, 32) add_deed(FROM_COLOUR, c, 1, 34) add_deed(FLIPPED, c, 0, 32) h = 0 while h < 6 { add_deed(IN_LINE, c, h, 36) h = h + 1 } } c = c + 1 }
+  c = 0 while c < 10 { if $hasout[c] { add_deed(BECOMES, c, 0, 24) } c = c + 1 } c = 10 while c < 16 { add_deed(BECOMES, c, 0, 24) c = c + 1 } add_deed(INTO_ROOM, 0, 0, 24) k = 1 while k < 8 { add_deed(TURNS, k, 0, 28) k = k + 1 }
+  # copies, trails in its own colour, trails in another one
+  paint = 0
+  while paint < 10 { if !paint || $hasout[paint] { l = 1 if paint { l = 4 } while l < 3 || l == 4 { p = 8 + 20 * (paint > 0) + 6 * (l == 1)
+        d = 0 while d < 8 { c = p + 14 + 8 * (d > 3) h = 0 while h < 3 { add_gift(GOES, d, h, l, paint, c + 6 * h) h = h + 1 } d = d + 1 } if l != 1 { d = 8 while d < 13 { add_gift(GOES, d, 0, l, paint, p + 26) add_gift(GOES, d, 1, l, paint, p + 32) d = d + 1 } }
+        c = 0 while c < 10 { if $hasin[c] { add_gift(TO_COLOUR, c, 0, l, paint, p + 24) add_gift(TO_COLOUR, c, 1, l, paint, p + 32) add_gift(TO_COLOUR, c + 10, 0, l, paint, p + 36) add_gift(FROM_COLOUR, c, 0, l, paint, p + 32) add_gift(FROM_COLOUR, c, 1, l, paint, p + 34) if l == 1 { add_gift(FLIPPED, c, 0, l, 0, p + 32) h = 0 while h < 6 { add_gift(IN_LINE, c, h, l, 0, p + 36) h = h + 1 } } else { add_gift(IN_LINE, c, 2, l, paint, p + 36) add_gift(IN_LINE, c, 5, l, paint, p + 36) } } c = c + 1 }
+        l = l + 1 } } paint = paint + 1 }
+  d = 0 while d < 8 { add_gift(GOES, d, 2, 3, 0, 36 + 8 * (d > 3)) d = d + 1 } add_gift(INTO_ROOM, 0, 0, 1, 0, 32)
+  # always the same way: how often would each one be right?
+  i = 0 while i < 61 * 61 { $shifts[i] = 0 i = i + 1 } i = 0
+  while i < $shownthings { t = $thing[i] q = t[TPIECE] want = $out[t[TPAIR]] y = 0 while y <= want[HIGH] - q[HIGH] { x = 0 while x <= want[WIDE] - q[WIDE] { if show_as(q, x, y, -1, 0, want) { k = (y - q[TOP] + 30) * 61 + x - q[LEFT] + 30 $shifts[k] = $shifts[k] + 1 } x = x + 1 } y = y + 1 } i = i + 1 }
+  $shifts[30 * 61 + 30] = 0 i = 0
+  while i < 10 { b = 0 k = 1 while k < 61 * 61 { if $shifts[k] > $shifts[b] { b = k } k = k + 1 } if $shifts[b] < 2 { i = 10 } else { $shifts[b] = 0 x = b % 61 - 30 y = b / 61 - 30 c = 24 if x { c = c + 8 + bits(x * x) / 2 } if y { c = c + 8 + bits(y * y) / 2 } add_deed(SHIFTED, x, y, c) add_gift(SHIFTED, x, y, 1, 0, c + 8) add_gift(SHIFTED, x, y, 3, 0, c + 8) } i = i + 1 }
+}
+fn covers(a, b, n) { w = 0 while w < n { if b[w] & (a[w] ^ -1) { ret 0 } w = w + 1 } ret 1 }        # is all of b in a?
+const WHO = 12
+$who = alloc(8 * WHO) $whos = 0 $some = alloc(8 * 128) $everybody = 0
+fn who_gives(g) {                                      # the cheapest conditions that are true for all who have to leave this gift, and only for those for whom it is right. How many there are for two at once is also noted
+  ok = $gright + g * $words * 8 must = $gneeded + g * $words * 8 $whos = 0 n = 0 t = 0
+  while t < $tests { if !$tother[t] { b = $tbits + t * $words * 8 if covers(b, must, $known) { w = 0 while w < $known && !(b[w] & $everybody[w] & (ok[w] ^ -1)) { w = w + 1 }
+        if w < $known { if n < 128 { $some[n] = t n = n + 1 } } else { i = $whos if i == WHO { i = 0 j = 1 while j < WHO { if $tcost[$who[j]] > $tcost[$who[i]] { i = j } j = j + 1 } if $tcost[$who[i]] <= $tcost[t] { i = -1 } } else { $whos = i + 1 } if i >= 0 { $who[i] = t } } } } t = t + 1 }
+  ret n
+}
+fn give() {                                            # who leaves which gift
+  $everybody = room($known * 8) last = $known - 1 w = 0 while w < last { $everybody[w] = -1 w = w + 1 } $everybody[last] = $lastbits whole = room(8 * GIFTS) if $full { ret 0 }
+  g = 0 while g < $gifts { c = $gcover + g * $cwords * 8 whole[g] = covers(c, $changed, $cwords) if whole[g] && covers($gright + g * $words * 8, $everybody, $known) { p = room(8 * RULESAT) p[0] = 0 p[1] = $gift[g] say(p, $giftcost[g]) } g = g + 1 }
+  g = 0 while g < $gifts && now() < $until { if whole[g] { who_gives(g) i = 0 while i < $whos { say_gift(g, $who[i], -1, -1, 0) i = i + 1 } } g = g + 1 }          # one gift that explains everything
+  # two gifts that explain everything together
+  g = 0 while g < $gifts && now() < $until && !$full { h = 0 a = $gcover + g * $cwords * 8 while h < g && !whole[g] { b = $gcover + h * $cwords * 8 w = 0 while w < $cwords && !($changed[w] & ((a[w] | b[w]) ^ -1)) { w = w + 1 } if w == $cwords && !whole[h] { two_gifts(g, h) two_gifts(h, g) } h = h + 1 } g = g + 1 }
+  # one gift, two conditions
+  g = 0 while g < $gifts && now() < $until && !$full { if whole[g] { n = who_gives(g) ok = $gright + g * $words * 8 i = 1
+      while i < n { a = $tbits + $some[i] * $words * 8 j = 0 while j < i { b = $tbits + $some[j] * $words * 8 w = 0 while w < $known && !(a[w] & b[w] & $everybody[w] & (ok[w] ^ -1)) { w = w + 1 } if w == $known { say_gift(g, $some[i], $some[j], -1, 0) } j = j + 1 } i = i + 1 } } g = g + 1 }
+  # those that explain only a part: go on thinking from there
+  k = 0 while k < 4 && !$full { b = -1 most = $nchanged / 4 g = 0 while g < $gifts { if !whole[g] { c = $gcover + g * $cwords * 8 n = 0 w = 0 while w < $cwords { n = n + ones(c[w]) w = w + 1 } if n > most { most = n b = g } } g = g + 1 }
+    if b < 0 { k = 4 } else { whole[b] = 1 if covers($gright + b * $words * 8, $everybody, $known) { p = room(8 * RULESAT) p[0] = 0 p[1] = $gift[b] say(p, $giftcost[b] + 24) } else { who_gives(b) t = -1 i = 0 while i < $whos { if t < 0 || $tcost[$who[i]] < $tcost[t] { t = $who[i] } i = i + 1 } if t >= 0 { say_gift(b, t, -1, -1, 0) } } } k = k + 1 }
+}
+fn two_gifts(g, h) {                                   # first come those who leave gift g, all others who have to leave h
+  who_gives(g) n = $whos a = room(8 * WHO) if $full { ret 0 } i = 0 while i < n { a[i] = $who[i] i = i + 1 } must = $gneeded + h * $words * 8 ok = $gright + h * $words * 8 i = 0
+  while i < n { b = $tbits + a[i] * $words * 8 w = 0 while w < $known && !(b[w] & must[w]) { w = w + 1 }
+    if w == $known { w = 0 while w < $known && !($everybody[w] & (b[w] ^ -1) & (ok[w] ^ -1)) { w = w + 1 } if w == $known { say_gift(g, a[i], -1, h, 0) } if !i { who_gives(h) } j = 0 while j < $whos { say_gift(g, a[i], -1, h, $who[j] + 1) j = j + 1 } } i = i + 1 } ret 1
+}
+fn put_condition(q, t) { q[0] = $tthought[t] q[1] = $tvalue[t] >> 3 q[2] = $tvalue[t] & 7 q[3] = $tequal[t] ret 1 }
+fn say_gift(g, t, u, h, v) {                           # where t, and u if there is one: gift g; and if h is one: gift h, where v - 1, or for all others
+  cost = $giftcost[g] + $tcost[t] + $rulecost + 4 n = 1 if u >= 0 { cost = cost + $tcost[u] + 8 } if h >= 0 { cost = cost + $giftcost[h] if v { n = 2 cost = cost + $tcost[v - 1] + $rulecost } } if cost > DEAREST { ret 0 }
+  p = room(8 * (RULESAT + 2 * RULESIZE)) p[0] = n p[1] = $sthought[0] if h >= 0 && !v { p[1] = $gift[h] } q = p + 8 * RULESAT put_condition(q, t) q[4] = 0 if u >= 0 { put_condition(q + 32, u) } q[8] = $gift[g]
+  if n == 2 { q = q + 8 * RULESIZE put_condition(q, v - 1) q[4] = 0 q[8] = $gift[h] } say(p, cost)
+}
+fn know_trait(t) {                                     # what a thought says about the things, if it says one thing about each
+  row = room($things + 8) hi = room($things + 8) lo = room($things + 8) plain = 1 i = 0 if $full { ret 0 }
+  while i < $things { a = $thing[i] g = t[ITS + a[TPAIR]] q = a[TPIECE] v = peek8(g + CELLS + a[TPLACE]) h = v l = v y = 0 while y < q[HIGH] { x = 0 while x < q[WIDE] { if px(q, x, y) { c = px(g, q[LEFT] + x, q[TOP] + y) if c > h { h = c } if c < l { l = c } } x = x + 1 } y = y + 1 } if h != l { plain = 0 if t[KIND] == PICTURE { ret 0 } } poke8(row + i, v) poke8(hi + i, h) poke8(lo + i, l) i = i + 1 }
+  if plain { ret trait_tests(t, row) } trait_tests(in_things(t, hi, 0), hi) ret trait_tests(in_things(t, lo, 1), lo)
+}
+fn in_things(t, row, k) {                              # a thought that says one thing about each thing; only its first cell is filled in
+  r = room(8 * (ITS + $pairs)) r[COST] = t[COST] + 14 r[FROM] = t r[STEP] = $inthings + k r[KIND] = t[KIND] r[NEXT] = 0 i = 0 while i < $pairs { g = $base[ITS + i] r[ITS + i] = grid(g[WIDE], g[HIGH]) i = i + 1 }
+  i = 0 while i < $things && !$full { a = $thing[i] poke8(r[ITS + a[TPAIR]] + CELLS + a[TPLACE], peek8(row + i)) i = i + 1 } ret r
+}
+fn trait_tests(t, row) {
+  if $full { ret 0 } i = 0 while i < 256 { $counts[i] = 0 i = i + 1 } i = 0 while i < $things { v = peek8(row + i) $counts[v] = $counts[v] + 1 i = i + 1 } n = 0 v = 0 while v < 256 { n = n + ($counts[v] > 0) v = v + 1 } if n < 2 || n > KINDS { ret 0 } v = 0 $edge = 0 start_ranges(t, n)
+  while v < 256 { if $counts[v] && $tests + 3 < $mosttests * 3 / 4 { b = $tbits + $tests * $words * 8 w = 0 while w < $words { b[w] = 0 w = w + 1 } i = 0 while i < $things { if peek8(row + i) == v { b[i >> 6] = b[i >> 6] | 1 << (i & 63) } i = i + 1 } if !add_ranges(b, t, v, t[COST] + bits(n)) { add_both(b, t, v, 0, t[COST] + bits(n)) } } v = v + 1 }
+  ret 1
+}
+fn deed_of(p, t) {                                     # what a program says that a thing does
+  i = t[TPAIR] e = t[TPLACE] k = 0 while k < p[0] { q = p + 8 * (RULESAT + RULESIZE * k) if holds(q, i, e) && (!q[4] || holds(q + 32, i, e)) { ret q[8] } k = k + 1 } ret p[1]
+}
+fn played(p, pair) {                                   # the picture after everything has happened: first those that stay, then those that move
+  g = $base[ITS + pair] r = grid(g[WIDE], g[HIGH]) late = 0 while late < 2 { i = 0 while i < $things { t = $thing[i] if t[TPAIR] == pair { a = deed_of(p, t) if (a[DWAY] > VANISHES) == late { does(t, a, r) } } i = i + 1 } late = late + 1 } ret r
+}
+fn say_deeds(p, cost) {
+  t = room(8 * (ITS + $pairs + 2)) j = 0 while j < $pairs { t[ITS + j] = played(p, j) j = j + 1 } t[ITS + $pairs] = p t[ITS + $pairs + 1] = $kindof t[COST] = cost + $base[COST] + $deedcost t[FROM] = $base t[STEP] = $bythings t[KIND] = PICTURE t[NEXT] = 0
+  if $full || !is_new(digest(t, PICTURE), $table, TABLE) { ret 0 } prefer(t) if right(t) { answer_with(t) } if t[COST] < $low { t[COST] = $low } wait_with(t) ret 1
+}
+fn things_do(how) {                                    # one way to tell things apart
+  $kindof = how $halves = 0 if !know_things(how) { ret 0 }
+  $cells = $shownthings $known = $cells + 63 >> 6 $lastbits = -1 if $cells & 63 { $lastbits = (1 << ($cells & 63)) - 1 } $all = $things $words = $all + 63 >> 6 $tests = 0 $sources = 0 $nseen = 0
+  $tbits = room($mosttests * $words * 8) $sbits = room($mostsources * $words * 8) $hit = room(3 * $words * 8) i = 0 while i < $mostsorts { $sorts[i] = 0 i = i + 1 } i = 0 while i < BEAM { $beam[i] = room(NOPEN * 8 + $words * 8) $next[i] = room(NOPEN * 8 + $words * 8) i = i + 1 }
+  if $full { ret 0 } know_deeds() if $sources < 2 && !$gifts { ret 0 } h = question_size($base) i = 0 while i < $cands && i < 400 && now() < $until { if question_size($cand[i]) == h { know_trait($cand[i]) } i = i + 1 }
+  $deeds = 1 enough = $enough $enough = DEAREST i = 0 while i < $sources { b = $sbits + i * $words * 8 w = 0 while w < $known - 1 && b[w] == -1 { w = w + 1 } if w == $known - 1 && b[w] == $lastbits { p = room(8 * RULESAT) p[0] = 0 p[1] = $sthought[i] say(p, $scost[i]) } i = i + 1 }      # one deed for all of them
+  give() if $sources > 1 { search(8, 4) } i = 0 while i < $halves { say_deeds($half[3 * i + 2], $half[3 * i] * 2 / 3) i = i + 1 } $deeds = 0 if enough < $enough { $enough = enough } ret 1
+}
+fn what_things_do(share) {                             # with a share of the time that is left for each way to tell things apart
+  if $shape || !$base { ret 0 } until = $until i = 0 while i < 4 && !$full { $until = now() + (until - now()) * share / 100 how = 1 if i == 1 { how = 3 } if i == 2 { how = 0 } if i == 3 { how = 2 } things_do(how) i = i + 1 } $until = until ret 1
+}
+fn deed(a) -> str {
+  k = a[DWAY] v = a[DWHAT] h = a[DHOW] if k == STAYS { ret "it stays" } if k == VANISHES { ret "it vanishes" } if k == BECOMES { if v < 10 { ret "it becomes " + hue(v) } if v < 14 { ret "it takes the colour that it sees " + to_side(v - 10) } if v == 14 { ret "it takes the closest colour that it sees" } ret "it takes the closest colour that it sees, also diagonally" } if k == TURNS { ret "it turns: " + str_at($named[$family[v]]) } s = "it goes"
+  if k == GOES { if v < 8 { s = s + " " + to_side(v) } if v == 8 { s = s + " left and right" } if v == 9 { s = s + " up and down" } if v == 10 { s = s + " in all four directions" } if v == 11 { s = s + " diagonally, all four ways" } if v == 12 { s = s + " in all eight directions" } } if k == TO_COLOUR { s = s + " to " + hue(v % 10) if v > 9 { s = s + ", also diagonally" } } if k == FROM_COLOUR { s = s + " away from " + hue(v) } if k == INTO_ROOM { s = s + " into the empty room of its shape" } if k == FLIPPED { s = "it is mirrored at " + hue(v) }
+  if k == IN_LINE { s = s + " in line with " + hue(v) if h == 0 { s = s + ", at its top" } if h == 1 { s = s + ", at its bottom" } if h == 2 { s = s + ", in the middle of its height" } if h == 3 { s = s + ", at its left" } if h == 4 { s = s + ", at its right" } if h == 5 { s = s + ", in the middle of its width" } }
+  if k == SHIFTED { if v { d = 0 if v < 0 { d = 1 v = -v } s = s + " " + str(v) + " " + to_side(d) } if h { if v { s = s + " and" } d = 2 if h < 0 { d = 3 h = -h } s = s + " " + str(h) + " " + to_side(d) } }
+  if k >= GOES && k <= FROM_COLOUR { if !h && k != TO_COLOUR { s = s + " until it touches something" } if h == 1 { s = s + " as far as the edge" } if h == 2 { s = s + " by its own length" } if h == 3 { s = s + ", one step" } }
+  if a[DLEAVES] == 1 { s = s + " and leaves a copy behind" } if a[DLEAVES] == 2 { s = s + " and leaves a trail" } if a[DLEAVES] == 4 { s = s + " and leaves a trail, " + hue(a[DPAINT]) } if a[DLEAVES] == 3 { s = s + ", again and again, up to the edge, and leaves copies behind" } ret s
+}
+fn told_of_things(t) -> str {
+  p = t[ITS + $pairs] h = t[ITS + $pairs + 1] s = "of each thing" if h & 2 { s = s + " of any colours" } if !(h & 1) { s = s + ", corners do not count" } s = s + ": " k = 0
+  while k < p[0] { q = p + 8 * (RULESAT + RULESIZE * k) s = s + "where " + condition(q) if q[4] { s = s + " and " + condition(q + 32) } s = s + ": " + deed(q[8]) + "; " k = k + 1 } if p[0] { s = s + "else " } ret s + deed(p[1])
+}
+
 # ---------- puzzles from a file ----------
 $at = 0 $sheet = alloc(4096) $puzzles = alloc(8 * 4096) $npuzzles = 0
 const NAME = 0, SHOWN = 1, ALLPAIRS = 2, SET = 3, FIRST = 4             # a puzzle; from FIRST on input and output of each pair, 0 if it is not known
@@ -1217,38 +1709,49 @@ fn guess_size(side, to) {                              # of the answers: the siz
   ret 0
 }
 fn roles() {                                           # colours by how common they are in each input, instead of the colours themselves. 0 if that is nothing new
-  zero = 0 i = 0 while i < $pairs { tally($in0[i]) b = 0 c = 1 while c < 10 { if $many[c] > $many[b] { b = c } c = c + 1 } zero = zero + (b == 0) i = i + 1 } zero = zero * 2 >= $pairs new = !zero
+  zero = 0 i = 0 while i < $pairs { tally($in0[i]) b = 0 c = 1 while c < 10 { if $many[c] > $many[b] { b = c } c = c + 1 } zero = zero + (b == 0 || $many[0] * 4 >= $in0[i][WIDE] * $in0[i][HIGH]) i = i + 1 } zero = zero * 2 >= $pairs new = !zero          # black is empty if it is the most common colour, or covers a quarter
   special = alloc(80) i = 0 while i < 10 { special[i] = 0 i = i + 1 } i = 0 while i < $shown { tally($out0[i]) c = 0 while c < 10 { $votes[c] = $many[c] c = c + 1 } tally($in0[i]) c = 0 while c < 10 { if $votes[c] && !$many[c] { special[c] = 1 } c = c + 1 } i = i + 1 }
   code = 9 c = 9 while c >= 0 { if special[c] { special[c] = code code = code - 1 } c = c - 1 }                                  # colours that only answers have keep one name for all pairs
   i = 0
   while i < $pairs {
     tally($in0[i]) c = 0 while c < 10 { $map[c] = -1 $names[i * 10 + c] = -1 c = c + 1 } n = 0 if zero { $map[0] = 0 $names[i * 10] = 0 $many[0] = 0 n = 1 } more = 1
-    while more { b = 0 c = 1 while c < 10 { if $many[c] > $many[b] { b = c } c = c + 1 } if b && $many[b] || !zero && !n { if n > code { ret 0 } $map[b] = n $names[i * 10 + n] = b $many[b] = 0 n = n + 1 } else { more = 0 } }
+    first_places($in0[i]) while more { b = 0 c = 1 while c < 10 { if $many[c] > $many[b] || $many[c] == $many[b] && $many[c] && $place[c] < $place[b] { b = c } c = c + 1 } if b && $many[b] || !zero && !n { if n > code { ret 0 } $map[b] = n $names[i * 10 + n] = b $many[b] = 0 n = n + 1 } else { more = 0 } }
     c = 0 while c < 10 { if special[c] && $map[c] < 0 { $map[c] = special[c] $names[i * 10 + special[c]] = c } c = c + 1 }
     c = 0 k = 0 while c < 10 { if $map[c] < 0 { while $names[i * 10 + k] >= 0 { k = k + 1 } $map[c] = k $names[i * 10 + k] = c } c = c + 1 }
     c = 0 while c < 10 { if i && $many2[c] != $map[c] { new = 1 } $many2[c] = $map[c] c = c + 1 }
     $in[i] = mapped($in0[i]) $out[i] = 0 if $out0[i] { $out[i] = mapped($out0[i]) } i = i + 1 }
   ret new
 }
-$many2 = alloc(80)
+$many2 = alloc(80) $place = alloc(80)
+fn first_places(g) { c = 0 while c < 10 { $place[c] = 1000 c = c + 1 } i = g[WIDE] * g[HIGH] while i { i = i - 1 $place[peek8(g + CELLS + i)] = i } }
 fn view(k) {                                           # start to think: 0 about the puzzle as it is, 1 about the roles of colours
   $view = k if k { if !roles() { ret 0 } } else { i = 0 while i < $pairs { $in[i] = $in0[i] $out[i] = $out0[i] i = i + 1 } }
-  $cands = 0 $low = 0 i = 0 while i < $pairs { $hid[i] = 0 i = i + 1 } i = 0 while i < TABLE { $table[i] = 0 i = i + 1 } i = 0 while i < BUCKETS { $bucket[i] = 0 i = i + 1 } i = 0 while i < 2 * $families { $order[i] = 0 i = i + 1 }
+  $nshapes = 0 $noutlines = 0 $cands = 0 $low = 0 i = 0 while i < $pairs { $hid[i] = 0 i = i + 1 } i = 0 while i < TABLE { $table[i] = 0 i = i + 1 } i = 0 while i < BUCKETS { $bucket[i] = 0 i = i + 1 } i = 0 while i < 3 * MOSTSTEPS { $order[i] = 0 i = i + 1 }
   i = 0 while i < 10 { $hasin[i] = 0 $hasout[i] = 0 i = i + 1 } i = 0
   while i < $pairs { tally($in[i]) b = 0 c = 0 while c < 10 { if $many[c] > $many[b] { b = c } $hasin[c] = $hasin[c] + ($many[c] > 0) c = c + 1 } $ground[i] = b
     if i < $shown { tally($out[i]) c = 0 while c < 10 { $hasout[c] = $hasout[c] + ($many[c] > 0) c = c + 1 } } i = i + 1 }
   o = 0 while o < $steps { $members[$family[o]] = 0 o = o + 1 }
-  o = 0 while o < $steps { on = 1 k = $code[o] c = $arg[o] & 15 if k == 2 && $arg[o] < 64 { if $arg[o] < 32 { on = $hasin[c] > 0 } else { on = $hasout[c] > 0 } } if k > 73 && k < 77 || k == 27 && $arg[o] > 31 && $arg[o] < 64 && c < 10 || k == 39 && ($arg[o] > 15 && $arg[o] < 32 || $arg[o] > 47) { on = $hasin[c] > 0 }
+  o = 0 while o < $steps { on = 1 k = $code[o] c = $arg[o] & 15 if k == 2 && $arg[o] < 64 { if $arg[o] < 32 { on = $hasin[c] > 0 } else { on = $hasout[c] > 0 } } if k > 73 && k < 77 || k == 84 || k == 85 || k == 27 && $arg[o] > 31 && $arg[o] < 64 && c < 10 || k == 39 && ($arg[o] > 15 && $arg[o] < 32 || $arg[o] > 47) { on = $hasin[c] > 0 } if k == 97 { on = !c || $hasin[c] > 0 }
     $open[o] = on $members[$family[o]] = $members[$family[o]] + on o = o + 1 }
   s = room(8 * (ITS + $pairs)) s[COST] = 16 * $view s[FROM] = 0 s[STEP] = 0 s[KIND] = PICTURE s[NEXT] = 0 i = 0 while i < $pairs { s[ITS + i] = $in[i] i = i + 1 }
-  $origin = s is_new(digest(s, PICTURE), $table, TABLE) if right_size(s) { $cand[0] = s $cands = 1 } wait_with(s) ret 1
+  i = 0 while i < $shown && !$shape { $wrongs[i] = wrong_cells(s[ITS + i], $out[i]) i = i + 1 }
+  $origin = s is_new(digest(s, PICTURE), $table, TABLE) $late = 0 if right_size(s) { $cand[0] = s $rated[0] = 0 $cands = 1 } wait_with(s) ret 1
 }
 fn ponder(start, time) {
-  think(start + time * 45 / 100) $until = start + time * 65 / 100 find_rules()
-  second_thoughts() think(start + time * 85 / 100) $until = start + time find_rules() if !$nanswers { say_halves() }
+  think(start + time * 45 / 100) $until = start + time * 65 / 100 stamp_all(8) $base = $origin what_things_do(10) find_rules()
+  second_thoughts() again() think(start + time * 85 / 100) $until = start + time find_rules() if !$nanswers { say_halves() }
 }
-fn solve(t, time) {
-  start = now() look_at(t) two = roles() view(0) if !two { ponder(start, time) } else { ponder(start, time * 6 / 10) if !$full && view(1) { ponder(start + time * 6 / 10, time * 4 / 10) } } best_answers()
+const AGAIN = 6
+fn again() {                                           # what can things do, and what is always around something, in the pictures that come close to the answer?
+  if $shape { ret 0 } until = $until start = now() left = until - start k = room(8 * AGAIN) n = 0 i = 0
+  by_price() while i < $cands && n < AGAIN { t = $cand[i] s = t[STEP] if t[KIND] == PICTURE && (s == $byrules || s == $bythings || $code[s] == 97) { k[n] = t n = n + 1 } i = i + 1 }
+  i = 0 while i < n && !$full { $until = now() + left / 12 $base = k[i] c = 0 while c < 10 { if !c || $hasin[c] { stamp($base, c, 2) } c = c + 1 } what_things_do(25) i = i + 1 } $until = until ret n
+}
+fn one_round(start, time, two) {                      # about the puzzle as it is, and then about the roles of its colours
+  make_use_of(time) view(0) if !two { ponder(start, time) } else { ponder(start, time * 6 / 10) if !$full && view(1) { ponder(start + time * 6 / 10, time * 4 / 10) } }
+}
+fn solve(t, time) {                                    # if there is time, first the obvious, quickly, and then once more with a wider view
+  start = now() look_at(t) two = roles() quick = 0 if time >= 2000000 { quick = time / 4 one_round(start, quick, two) new_round() } if !$full { one_round(start + quick, time - quick, two) } best_answers()
 }
 fn is_right(k) { i = $shown while i < $pairs { if !$out0[i] || !same($answers[k * ASIZE + 4][i - $shown], $out0[i]) { ret 0 } i = i + 1 } ret 1 }
 
@@ -1257,25 +1760,26 @@ const COLOURS = "black  blue   red    green  yellow grey   pink   orange sky    
 $roles = 0
 fn hue(c) -> str { if $roles { ret "colour " + str(c) } s = cut(COLOURS, c * 7, c * 7 + 7) ret cut(s, 0, find(s, " ")) }
 fn way(t) -> str {
-  if !t[FROM] { ret "the picture" } o = t[STEP] if o == $byrules { ret "{" + in_words(t[ITS + $pairs], $roles) + "}" } s = str_at($named[$family[o]]) a = $arg[o]
+  if !t[FROM] { ret "the picture" } o = t[STEP] if o == $byrules { ret "{" + in_words(t[ITS + $pairs], $roles) + "}" } if o == $bythings { ret way(t[FROM]) + " > {" + told_of_things(t) + "}" } s = str_at($named[$family[o]]) a = $arg[o] if $code[o] == GROWN { ret s }
   if $members[$family[o]] > 1 { if $code[o] == 12 { s = s + " (" + str(a % 5 - 2) + " across, " + str(a / 5 - 2) + " down)" } else if $code[o] == 27 && a > 63 { s = s + " (" + to_side(a - 60) + ")" } else { s = s + " (" + hue(a & 15) + ")" } }
   ret way(t[FROM]) + " > " + s
 }
 fn thing(t) -> str { if t < 16 { ret hue(t) } ret "[" + way(t) + "]" }
 fn value(t, v) -> str {                                # as people would say it: colours by name, numbers from 0, yes or no
-  if t[KIND] == PICTURE { ret hue(v) } o = t[STEP] c = $code[o] a = $arg[o] k = a >> 6
+  if t[KIND] == PICTURE { if v == 255 { ret "beyond the edge" } ret hue(v) } o = t[STEP] c = $code[o] a = $arg[o] k = a >> 6
   if c == 72 && (a > 19 && a < 24 || a == 31 || a == 32) || c == 74 || c == 76 || c == 79 { if v { ret "yes" } ret "no" }
   if c == 70 || c == 71 || c == 77 || c > 79 && c < 83 { if !v { ret "nothing" } v = v - 1 if c == 70 && (k == 17 || k == TRAITS || (a >> 3 & 7) == 3) { if v { ret "yes" } ret "no" } } ret str(v)
 }
+fn modulo(f) -> str { if f { ret " modulo " + str(f) } ret "" }
 fn condition(q) -> str {
-  v = "[" + way(q[0]) + "] is " if q[2] { v = v + "not " } if q[1] == EQUAL { ret v + "like [" + way(q[3]) + "]" } ret v + value(q[0], q[1])
+  v = "[" + way(q[0]) + "] is " if q[2] == FEWER { ret v + "less than [" + way(q[3]) + "]" } if q[2] == NOTFEWER { ret v + "at least [" + way(q[3]) + "]" } if q[2] == ATLEAST { ret v + "at least " + value(q[0], q[1]) } if q[2] == LESS { ret v + "less than " + value(q[0], q[1]) } if q[2] == SOMELESS { ret v + "something, but less than " + value(q[0], q[1]) } if q[2] { v = v + "not " } if q[1] == EQUAL { ret v + "like [" + way(q[3]) + "]" } v = v + value(q[0], q[1]) if q[2] == 1 && q[0] > 15 && $code[q[0][STEP]] == GROWN && q[1] != 255 { v = v + " or beyond the edge" } ret v
 }
 fn in_words(p, view) -> str {
   s = "" $roles = view if view { s = "by how common the colours are: " }
-  if !p[0] { ret s + way(p[1]) }
+  if !p[0] { if p[1] < 16 { ret s + "everything is " + hue(p[1]) + ", as large as " + way(p[RULESAT]) } ret s + way(p[1]) }
   if p[0] == -2 { ret s + "as in the example where this looks the same: " + way(p[1]) }
-  if p[0] < 0 { s = s + "by [" + way(p[1]) + "]" if p[2] { s = s + " and [" + way(p[2]) + "]" } s = s + ":" a = 0 n = 0
-    while a < 256 { i = peek8(p[4] + a) if i != 255 { b = 0 while b < 256 { j = 0 if p[2] { j = peek8(p[5] + b) }
+  if p[0] < 0 { s = s + "by [" + way(p[1]) + "]" + modulo(p[9]) if p[2] { s = s + " and [" + way(p[2]) + "]" + modulo(p[10]) } s = s + ":" a = 0 n = 0
+    while a < p[7] { i = peek8(p[4] + a) if i != 255 { b = 0 while b < p[8] { j = 0 if p[2] { j = peek8(p[5] + b) }
           if j != 255 && (p[2] || !b) && peek8(p[6] + i * 32 + j) { n = n + 1 if n == 13 { s = s + " and so on" } if n < 13 { if n > 1 { s = s + "," } s = s + " " + value(p[1], a) if p[2] { s = s + " + " + value(p[2], b) } s = s + " = " + hue(peek8(p[3] + i * 32 + j)) } } b = b + 1 } } a = a + 1 } ret s }
   k = 0 while k < p[0] { q = p + 8 * (RULESAT + RULESIZE * k) s = s + "where " + condition(q) if q[4] { s = s + " and " + condition(q + 32) } s = s + ": " + thing(q[8]) + "; " k = k + 1 } ret s + "else " + thing(p[1])
 }
@@ -1293,12 +1797,12 @@ fn add_thoughts(p, all, na) {                          # that a program looks at
   ret na
 }
 fn steps_of(p) {                                       # the steps of a program, each once: $used gets the family before it and its own
-  n = 0 seen = alloc(8 * 256) m = 0 all = alloc(8 * 128) na = add_thoughts(p, all, 0)
-  k = 0 while k < na { t = all[k] while t > 15 && t[FROM] { i = 0 while i < m && seen[i] != t { i = i + 1 } if i < m || m == 250 { t = 0 } else { seen[m] = t m = m + 1 if t[STEP] == $byrules && na < 40 { na = add_thoughts(t[ITS + $pairs], all, na) } $used[n] = $family[t[FROM][STEP]] << 16 | $family[t[STEP]] n = n + 1 t = t[FROM] } } k = k + 1 }
+  n = 0 seen = alloc(8 * 256) m = 0 all = alloc(8 * 128) na = add_thoughts(p, all, 0) if !p[0] && p[1] < 16 { all[na] = p[RULESAT] na = na + 1 }      # one colour, as large as this thought
+  k = 0 while k < na { t = all[k] while t > 15 && t[FROM] { i = 0 while i < m && seen[i] != t { i = i + 1 } if i < m || m == 250 { t = 0 } else { seen[m] = t m = m + 1 if (t[STEP] == $byrules || t[STEP] == $bythings) && na < 40 { na = add_thoughts(t[ITS + $pairs], all, na) } $used[n] = $family[t[FROM][STEP]] << 16 | $family[t[STEP]] n = n + 1 t = t[FROM] } } k = k + 1 }
   ret n
 }
 fn remember(shape, pair, n) {
-  a = pair >> 16 b = pair & 65535 $once[b] = $once[b] + n $onces = $onces + n i = shape * MOSTSTEPS + b $told[i] = $told[i] + n $tolds[shape] = $tolds[shape] + n i = a * MOSTSTEPS + b $after[i] = $after[i] + n $afters[a] = $afters[a] + n
+  a = pair >> 16 b = pair & 65535 $once[b] = $once[b] + n $onces = $onces + n i = shape * MOSTSTEPS + b $told[i] = $told[i] + n $tolds[shape] = $tolds[shape] + n i = a * MOSTSTEPS + b $after[i] = $after[i] + n $afters[a] = $afters[a] + n if $cuts[a] || $puts[b] { $apart[b] = $apart[b] + n $aparts = $aparts + n }
 }
 fn family_of(name: str) { i = 0 while i < $families { if str_at($named[i]) == name { ret i } i = i + 1 } ret -1 }
 $known = alloc(8 << 13) $nknown = 0                      # for each puzzle it has solved: its name, its shape, how many steps helped, and each with the one before it
@@ -1323,15 +1827,24 @@ fn save_memory(file: str) {
 }
 
 # ---------- many puzzles, on all processors ----------
-const SLOT = 40960, DONE = 0, RIGHT = 1, PRICE = 2, TOOK = 3, MADE = 4, NUSED = 5, OFSHAPE = 6, NTEXT = 7, FOUND = 8, USED = 9, WORDSAT = 2560, SAIDAT = 6144
+const SLOT = 40960, DONE = 0, RIGHT = 1, PRICE = 2, TOOK = 3, MADE = 4, NUSED = 5, OFSHAPE = 6, NTEXT = 7, FOUND = 8, USED = 9, TRUST = 310, WORDSAT = 2560, SAIDAT = 6144
+const SURE = 20 * 8, UNSURE = 40 * 8                    # what the first answer costs: of 400 new puzzles 92 % of those under 20 bits were right, 74 % of those under 40, and 1 % of the others
+fn trust(price) -> str { if price < SURE { ret " (sure)" } if price < UNSURE { ret " (fairly sure)" } ret " (a guess)" }
 $shared = 0 $chosen = alloc(8 * 4096) $nchosen = 0 $time = 1000000 $workers = cpus() $tell = 0
 fn note(slot, t) {                                     # what came out
   k = 0 while k < 2 && k < $nanswers && !slot[RIGHT] { if is_right(k) { slot[RIGHT] = k + 1 } k = k + 1 } slot[MADE] = $thoughts slot[OFSHAPE] = $shape
-  if $nanswers { k = slot[RIGHT] - 1 if k < 0 { k = 0 } p = $answers[k * ASIZE + 3] slot[PRICE] = $answers[k * ASIZE + 1] slot[FOUND] = $answers[k * ASIZE + 6] n = steps_of(p) i = 0 while i < n && i < 300 { slot[USED + i] = $used[i] i = i + 1 } slot[NUSED] = i
+  slot[TRUST] = UNSURE if $nanswers { slot[TRUST] = $answers[1] k = slot[RIGHT] - 1 if k < 0 { k = 0 } p = $answers[k * ASIZE + 3] slot[PRICE] = $answers[k * ASIZE + 1] slot[FOUND] = $answers[k * ASIZE + 6] n = steps_of(p) i = 0 while i < n && i < 300 { slot[USED + i] = $used[i] i = i + 1 } slot[NUSED] = i
     s = in_words(p, $answers[k * ASIZE + 5]) n = len(s) if n > SAIDAT - WORDSAT { n = SAIDAT - WORDSAT } i = 0 while i < n { poke8(slot + WORDSAT + i, s[i]) i = i + 1 } slot[NTEXT] = n }
   a = slot + SAIDAT k = 0
   while k < 2 { i = 0 while i < $pairs - $shown { if k < $nanswers { g = $answers[k * ASIZE + 4][i] n = CELLS + (g[WIDE] * g[HIGH] + 7 & -8) if a + n < slot + SLOT - 8 { j = 0 while j < n { poke(a + j, peek(g + j)) j = j + 8 } a = a + n } } i = i + 1 } k = k + 1 }
   slot[DONE] = 1 + ($nanswers > 0)
+}
+fn how_long(most) {                                    # each step takes, seen from the first pictures of a few puzzles
+  $arenasize = 2 << 30 $arena = sys(9, 0, $arenasize, 3, 0x4022, -1, 0) n = $nchosen if n > most { n = most } weigh() i = 0 all = 0
+  while i < n { look_at($puzzles[$chosen[i * $nchosen / n]]) roles() view(0) o = 1
+    while o < $steps { if $takes[o] == PICTURE { mark = $heap sys(228, 1, $clock) a = $clock[0] * 1000000000 + $clock[1] step(o, PICTURE, $in[0], 0) sys(228, 1, $clock) $slow[o] = $slow[o] + $clock[0] * 1000000000 + $clock[1] - a $heap = mark } o = o + 1 } i = i + 1 }
+  o = 1 while o < $steps { t = $slow[o] / n + 1000 if $takes[o] != PICTURE { t = 4000 } if t > 100000 { t = 100000 } $slow[o] = t all = all + t o = o + 1 } all = bits(all / $steps)
+  o = 1 while o < $steps { $slow[o] = (bits($slow[o]) - all) * $hurry / 8 o = o + 1 }
 }
 fn run() {
   weigh() i = 0 while i < $nchosen * SLOT / 8 { $shared[i] = 0 i = i + 1 }
@@ -1349,13 +1862,14 @@ fn run() {
 fn percent(a, b) -> str { ret str(a * 1000 / b / 10) + "." + str(a * 1000 / b % 10) + " %" }
 fn solutions_known(t) { i = t[SHOWN] while i < t[ALLPAIRS] { if !t[FIRST + 1 + 2 * i] { ret 0 } i = i + 1 } ret 1 }
 fn report(name: str) {
-  one = 0 two = 0 said = 0 lost = 0 open = 0 after = alloc(8 * $nchosen) i = 0
-  while i < $nchosen { s = $shared + i * SLOT t = $puzzles[$chosen[i]] one = one + (s[RIGHT] == 1) if s[RIGHT] { after[two] = s[FOUND] two = two + 1 } said = said + (s[DONE] == 2) lost = lost + !s[DONE] known = solutions_known(t) open = open + !known
+  one = 0 two = 0 said = 0 lost = 0 open = 0 sure = 0 good = 0 after = alloc(8 * $nchosen) i = 0
+  while i < $nchosen { s = $shared + i * SLOT t = $puzzles[$chosen[i]] one = one + (s[RIGHT] == 1) if s[TRUST] < UNSURE { sure = sure + 1 good = good + (s[RIGHT] == 1) } if s[RIGHT] { after[two] = s[FOUND] two = two + 1 } said = said + (s[DONE] == 2) lost = lost + !s[DONE] known = solutions_known(t) open = open + !known
     if $tell == 1 && s[RIGHT] || $tell == 2 && !s[RIGHT] || $tell == 3 {
       v = "wrong" if s[RIGHT] { v = "right" if s[RIGHT] > 1 { v = "right with the second answer" } } if !known { v = "answered" } if s[DONE] < 2 { v = "no answer" }
       if s[NTEXT] { v = v + ", " + str(s[PRICE] / 8) + " bits: " + str(s + WORDSAT, s[NTEXT]) } pt str_at(t[NAME]) + ": " + v }
     i = i + 1 }
   v = name + ": " + str($nchosen) + " puzzles, " if open { v = v + str(said) + " answered (the file does not have all solutions)" } else { v = v + str(two) + " right (" + percent(two, $nchosen) + "), " + str(one) + " of them with the first answer" if two { sort_words(after, two) v = v + "; half of them came up within " + str(after[two / 2]) + " thoughts" } }
+  v = v + "; sure or fairly sure of " + str(sure) if !open { v = v + ", and " + str(good) + " of these are right" }
   pt v if lost { pt "brain:", lost, "puzzles were not finished" }
 }
 fn write_answers(file: str) {                          # as the ARC Prize wants them: two attempts for each question
@@ -1400,9 +1914,9 @@ load(arg(1)) if memory != "" { load_memory(memory) }
 i = 0 n = 0 while i < $npuzzles { t = $puzzles[i] if which == "" || str_at(t[SET]) == which || str_at(t[NAME]) == which { if n % parts == part { $chosen[$nchosen] = i $nchosen = $nchosen + 1 } n = n + 1 } i = i + 1 }
 if !$nchosen { stop("there is no puzzle " + which) }
 if $nchosen == 1 && !rounds && answers == "" {
-  $arenasize = 2 << 30 $arena = sys(9, 0, $arenasize, 3, 0x4022, -1, 0) t = $puzzles[$chosen[0]] weigh() solve(t, $time) k = 0 if !$nanswers { pt "no answer after", $thoughts, "thoughts" }
-  while k < 2 && k < $nanswers { v = "answer " + str(k + 1) if solutions_known(t) { if is_right(k) { v = v + ", right" } else { v = v + ", wrong" } } q = $answers + k * 8 * ASIZE pt v + ": " + in_words(q[3], q[5]) i = 0 while i < $pairs - $shown { draw(q[4][i]) pt "" i = i + 1 } k = k + 1 } }
-else {
+  how_long(1) t = $puzzles[$chosen[0]] weigh() solve(t, $time) k = 0 if !$nanswers { pt "no answer after", $thoughts, "thoughts" }
+  while k < 2 && k < $nanswers { v = "answer " + str(k + 1) if solutions_known(t) { if is_right(k) { v = v + ", right" } else { v = v + ", wrong" } } if !k { v = v + trust($answers[1]) } q = $answers + k * 8 * ASIZE pt v + ": " + in_words(q[3], q[5]) i = 0 while i < $pairs - $shown { draw(q[4][i]) pt "" i = i + 1 } k = k + 1 } }
+else { how_long(8) sys(11, $arena, $arenasize)
   if which == "" { which = arg(1) } $shared = sys(9, 0, SLOT * $nchosen, 3, 0x21, -1, 0) run() report(which) r = 0
   while r < rounds {
     i = 0 while i < $nchosen { q = $shared + i * SLOT if q[RIGHT] { keep_in_mind(str_at($puzzles[$chosen[i]][NAME]), q[OFSHAPE], q + 8 * USED, q[NUSED]) } i = i + 1 }

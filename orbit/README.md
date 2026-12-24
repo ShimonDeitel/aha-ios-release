@@ -52,7 +52,7 @@ unless marked:
 
 `a[i]` is the i-th 8-byte integer at address `a`; it can be read or assigned.
 Operators: `+ - * / % == != < <= > >= && || ! & | ^ << >>`. `#` starts a comment.
-Functions and structs may be defined in any order. `'a'` is the number of a character.
+Functions and structs may be defined in any order, but only once in one file. `'a'` is the number of a character.
 
     const SIZE = 64 << 10, LAST = SIZE - 1, GREETING = "hello"
 
@@ -178,9 +178,9 @@ found in its own code this way is part of it now. On fresh runs of these problem
 `brain.orb` gets a few examples of a puzzle, finds the rule behind them and answers a new case. Nobody
 tells it what the puzzle is about, and it says in words what it has found:
 
-    ./orbit run brain.orb examples/puzzle.json
+    ./orbit run brain.orb examples/puzzle.json memory=brain.mem
 
-    answer 1, right: where [the picture > the closed rooms] is blue: yellow; else [the picture]
+    answer 1, right (sure): where [the picture > does the empty room touch the edge] is no: yellow; else [the picture]
       1 1 0 1 1 0 0 0 0
       1 0 0 0 1 0 0 0 0
       1 0 0 0 1 0 0 0 0
@@ -191,14 +191,16 @@ tells it what the puzzle is about, and it says in words what it has found:
 
 The puzzles are those of the [ARC Prize](https://arcprize.org/arc-agi), a test of abstract thinking for
 people and machines: a few pairs of small pictures in ten colours, then a picture without its answer,
-and two attempts. The brain knows more than 600 small steps, such as "mirror left-right" or "how far
+and two attempts. The brain knows more than 800 small steps, such as "mirror left-right" or "how far
 from the edge". It thinks in chains of them, tries every thought on all examples at once, follows the
-likeliest first, and looks for the shortest rules that explain every cell. The beginning of `brain.orb`
-says more, `./orbit run brain.orb help` lists the options.
+likeliest first, and looks for the shortest rules that explain every cell. It also looks for what each
+thing in the picture does: "it goes to green and leaves a trail". The beginning of `brain.orb` says
+more, `./orbit run brain.orb help` lists the options.
 
 **It learns.** For each puzzle that it has solved it remembers which step helped after which, and tries
 such steps earlier the next time. `brain.mem` is what it has learned from the 400 puzzles that the ARC
-Prize has made for this, a text file with a line for each. This makes a memory of your own:
+Prize has made for this, a text file with a line for each. Before learning, half of its right answers
+there take it more than 6,000 thoughts, afterwards fewer than 600. This makes a memory of your own:
 
     ./orbit run brain.orb PUZZLES.json memory=my.mem learn=2
 
@@ -210,25 +212,33 @@ answered right within two attempts, for people within three:
 |---|---|
 | people, [on average](https://arxiv.org/abs/2409.01374) | 64.2 % |
 | the winner of the 2020 competition, [also a search program](https://arcprize.org/blog/introducing-arc-agi-public-leaderboard) | 39 % |
-| `brain.orb` with `brain.mem`, 1 second for each puzzle | 30.0 % |
-| `brain.orb` without memory | 27.5 % |
+| `brain.orb` with `brain.mem`, 10 seconds for each puzzle | 38.5 % |
+| the same with 1 second | 35 % |
+| the same without its memory | 33.5 % |
 | GPT-4o [in 2024](https://arcprize.org/blog/openai-o1-results-arc-prize) | 9 % |
 
 So it is far from people, and further from the best AI models: OpenAI's o3 reached 75.7 % at the end of
 2024, on [a similar set](https://arcprize.org/blog/oai-o3-pub-breakthrough) that is not public. The brain
-is one file of about 1,400 lines, runs on a normal processor and thinks for a second.
+is one file of about 1,900 lines and runs on a normal processor. Two runs differ by about one per cent.
 
-These puzzles were not used to make it. It gets them without the solutions, and of its results only the
-total was looked at. But an AI wrote its steps, and that AI may have seen these puzzles in its own training.
-Of the 400 puzzles that it has learned from it solves 62 %, 58 % before learning, in 3 seconds each.
+**It knows when it knows.** With each answer it says how sure it is. In this test, with 1 second,
+its first answer was right 96 times out of 103 when it was sure, 34 times out of 47 when it was fairly
+sure, and 7 times out of 250 when it had only a guess or nothing.
+
+How fair is that? It gets these puzzles without the solutions, and they were not used to make it: ideas
+came from the 400 puzzles for learning and from 233 newer ones of the ARC Prize (those for learning of
+ARC-AGI-2 that have nothing in common with this test). But the totals of the test were looked at about 20
+times on the way. By mistake one step was once tried on a puzzle of the test, and one wrong answer to
+another was seen; nothing followed from either. And an AI wrote the steps, which may have seen these
+puzzles in its own training. Of the 233 newer puzzles, which are harder, it solves about 13 % in 1 second,
+although some of its ideas come from them.
 
 What to know:
 
 - It can do this one thing: puzzles with pictures of up to 30 by 30 cells in ten colours. It cannot talk,
   read or act, and it is not an artificial general intelligence.
 - Its steps are built in. It learns which ones to try, and it combines them, but it does not invent new ones.
-- If it finds no rule it says the likeliest thing that it has. The price in bits tells how sure it
-  is: the cheaper, the surer.
+- If it finds no rule it says the likeliest thing that it has, and calls it a guess.
 
 ### Broken code: `--force`
 
@@ -279,7 +289,7 @@ can also be run alone:
 - `tests/better.py`: the improver finds what it should, keeps to the functions it was given, and
   does not lose a rare case. Its versions stay locked in, and every program in this folder is the
   same machine code after it has read and written it.
-- `tests/brain.py`: the brain solves puzzles with 14 rules that it was never told, and answers without
+- `tests/brain.py`: the brain solves puzzles with 28 rules that it was never told, and answers without
   knowing the solutions. What it learns helps and is not lost. Each of its steps is tried on 2,000
   pictures of all sizes, and it is given puzzles without a rule and 300 damaged files.
 - `tests/selfhost.py`: `orbit.orb` compiles itself to the same bytes, gives the same answers

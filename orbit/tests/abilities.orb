@@ -22,6 +22,9 @@ while k < rounds {
   pieces_of = alloc(8 * 64) np = 0 mark = $heap o = 1
   while o < $steps { if $takes[o] == PICTURE { r = step(o, PICTURE, g, 0) done = done + 1 if r { made = made + 1 sensible(o, r, $gives[o], k) if $gives[o] == PIECES && np < 60 { pieces_of[np] = r np = np + 1 } } if !same(g, before) { wrong(o, "changed what it looked at", k) p = 0 while p < g[WIDE] * g[HIGH] { poke8(g + CELLS + p, peek8(before + CELLS + p)) p = p + 1 } } } o = o + 1 }
   # what takes pieces, and pictures one piece at a time
-  p = 0 while p < np { l = pieces_of[p] o = 1 while o < $steps { if $takes[o] == PIECES || $takes[o] == PICTURE && $gives[o] == PICTURE && o % 5 == k % 5 { r = step(o, PIECES, l, 0) done = done + 1 if r { made = made + 1 kind = $gives[o] if $takes[o] == PICTURE { kind = PIECES } sensible(o, r, kind, k) } } o = o + 1 } p = p + 1 }
+  p = 0 while p < np { l = pieces_of[p] $fitted = 0 if l[0] < 9 { $fitted = l[0] i = 0 while i < $fitted { $fitting[i] = (i + k) % $fitted i = i + 1 } } o = 1 while o < $steps { if $takes[o] == PIECES || $takes[o] == PICTURE && $gives[o] == PICTURE && o % 5 == k % 5 { r = step(o, PIECES, l, 0) done = done + 1 if r { made = made + 1 kind = $gives[o] if $takes[o] == PICTURE { kind = PIECES } sensible(o, r, kind, k) } } o = o + 1 } p = p + 1 }
   if $full { pt "memory full at picture", k } k = k + 1 }
+# what a rule takes from beyond the edge is no colour, and must not get into an answer
+$heap = base t = alloc(8 * (ITS + 1)) t[STEP] = 1 t[KIND] = PICTURE t[ITS] = grid(3, 3) poke8(t[ITS] + CELLS + 4, 255) poke8(t[ITS] + CELLS + 5, 7) p = alloc(8 * (RULESAT + RULESIZE)) p[1] = t q = p + 8 * RULESAT q[0] = t q[2] = 1 q[8] = t
+k = 0 while k < 2 { p[0] = k r = by_program(p, 0) if px(r, 1, 1) != 0 || px(r, 2, 1) != 7 { wrong(1, "beyond the edge", k) } k = k + 1 }
 pt done, "times something was done,", made, "times something came out,", $wrongs, "wrong"
