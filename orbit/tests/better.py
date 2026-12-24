@@ -24,8 +24,9 @@ def code(path):
 @test
 def reads_and_writes_every_program():
     """every function of every program here goes through its tree and back into the file, and the compiler makes the same code of it"""
-    names = [f for f in ['orbit.orb', 'better.orb'] + sorted(f'{p}/{f}' for p in ('examples', 'goals', 'tests') for f in os.listdir(f'{root}/{p}')) if f.endswith('.orb') and os.path.basename(f) not in ('broken.orb', 'self.orb')]
+    names = [f for f in ['orbit.orb', 'better.orb', 'brain.orb'] + sorted(f'{p}/{f}' for p in ('examples', 'goals', 'tests') for f in os.listdir(f'{root}/{p}')) if f.endswith('.orb') and os.path.basename(f) not in ('broken.orb', 'self.orb')]
     d = folder(); shutil.copy(better, f'{d}/better.orb'); texts = [open(f'{root}/{n}').read() for n in names]
+    mind = texts[names.index('brain.orb')]; texts[names.index('tests/abilities.orb')] = mind[:mind.index('learn_steps() if arg(1)')] + texts[names.index('tests/abilities.orb')]          # a part of a program, see brain.py
     ops = '|| && | ^ & == != < <= > >= << >> + - * / %'.split(); pairs = [e for a in ops for b in ops for e in (f'(a {a} b) {b} c', f'a {a} (b {b} c)', f'!(a {a} -b)', f'-(a {a} !b) {b} c')]
     names.append('all pairs of operators'); texts.append(''.join(f'fn p{i}(a, b, c) {{ ret {e} }}\n' for i, e in enumerate(pairs)) + 'pt p0(1, 2, 3)\n')
     for i, s in enumerate(texts): put(d, **{f'old{i}': s, f'new{i}': s})

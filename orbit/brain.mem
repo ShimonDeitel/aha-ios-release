@@ -1,0 +1,247 @@
+780d0b14	1	start	one cell for each field between empty lines
+d90796e8	0	start	how many sides touch a colour	start	each thing in the closest other colour
+22eb0ac0	0	start	join equal colours across
+0520fde7	1	start	at the top left, of the size of the answer	start	at the bottom right, of the size of the answer
+23b5c85d	1	start	what is in the box around the rarest colour
+d9fac9be	1	start	what is in the largest frame
+9ecd008a	1	start	what is behind the part that is hidden
+2dc579da	1	what is between the lines	all on top of each other	start	what is between the lines
+007bbfb7	2	start	itself for each coloured cell
+c3e719e8	2	start	itself for each cell of its most common colour
+b94a9452	1	without empty rows and columns	exchange the two colours	start	without empty rows and columns
+5c0a986e	0	start	a ray out of one corner of each thing	start	a ray out of one corner of each thing
+90c28cc7	1	the nearest colour	equal rows and columns once	start	the nearest colour
+963e52fc	2	start	its pattern goes on to the size of the answer
+e9614598	0	only the middle of each colour	a line around, without corners	start	only the middle of each colour
+f25fbde4	1	without empty rows and columns	2 times as large	start	without empty rows and columns
+e8593010	0	start	number of cells of the empty room
+8be77c9e	2	start	with its mirror image below
+bb43febb	0	start	only the inside
+c3f564a4	0	start	continue its pattern
+c444b776	0	start	every field with what the others have
+60b61512	0	start	fill the box around each thing
+46f33fce	2	one cell for every 2 by 2	4 times as large	start	one cell for every 2 by 2
+d406998b	0	start	every second column from the right
+22168020	0	start	join equal colours across
+00d62c1b	0	start	the closed rooms
+913fb3ed	0	start	a line around
+83302e8f	0	start	symmetry of the empty room
+2013d3e2	1	without empty rows and columns	at the top left, of the size of the answer	start	without empty rows and columns
+28bf18c6	1	twice side by side	without empty rows and columns	start	twice side by side
+a79310a0	0	start	move by one down, around the edge
+e9afcf9a	0	start	a chessboard in its thing	start	move by one down, around the edge
+54d82841	0	start	coloured cells in its column	start	how far from the bottom
+7b7f7511	1	start	the smallest part that it repeats
+d631b094	3	start	a row for each colour, as long as it is common
+4258a5f9	0	start	a line around
+6e02f1e3	0	start	squareness, corners do not count
+a48eeaf7	0	start	all things go to the largest one
+50cb2852	0	start	how many sides touch a colour
+c59eb873	2	start	2 times as large
+11852cab	0	the box around each colour full of it	a chessboard in its thing	start	the box around each colour full of it
+bdad9b1f	0	start	what ends in a tip grows on from there	start	each column in the colour of its top
+6d0aefbc	2	start	with its mirror image to the right
+5614dbcf	1	start	shrunk to the size of the answer, empty cells count too
+a85d4709	0	start	each row in the colour of its left end	start	each row in the colour of its right end
+7b6016b9	0	start	the closed rooms
+a5f85a15	0	start	every second column
+8d510a79	0	start	colours run down	start	colours run up
+d2abd087	0	start	number of cells, corners do not count
+ea786f4a	0	start	diagonal lines
+f25ffba3	0	start	make it symmetric up-down
+32597951	0	what is in the box around the rarest colour	back to its place	start	what is in the box around the rarest colour
+b8825c91	0	start	repair the pattern, whatever hides it
+3bdb4ada	0	start	a chessboard in its thing	start	without the inside
+a740d043	1	start	crop
+7fe24cdd	2	start	four quarter turns
+d364b489	0	start	which sides touch a colour
+29623171	0	start	rank of its field by coloured cells	start	fill the rooms with their colour
+3bd67248	0	start	quarter turn	start	on a diagonal of the picture
+c8f0f002	0
+1e32b0e9	0	start	every field with what the others have
+be94b721	1	start	what is in the box around the most common colour
+ded97339	0	start	join equal colours
+1c786137	1	start	what is in the largest frame
+ce4f8723	1	start	at the top left, of the size of the answer	start	bottom half
+7468f01a	1	without empty rows and columns	mirror left-right	start	without empty rows and columns
+e50d258f	1	the things	the one with the most cells of one colour	start	the things
+7f4411dc	0	start	how many sides touch a colour
+95990924	0	start	which neighbours have a colour
+746b3537	1	start	equal rows and columns once
+4347f46a	0	start	without the inside
+681b3aeb	1	the things of one colour	fitted together without gaps	start	the things of one colour
+de1cd16c	1	start	at the bottom right, of the size of the answer
+f8b3ba0a	1	its colours in a column	at the bottom right, of the size of the answer	start	its colours in a column
+3428a4f5	1	start	bottom half	start	at the top left, of the size of the answer
+eb5a1d5d	1	start	equal rows and columns once
+1e0a9b12	0	start	fall down
+4093f84a	0	start	all things go to the largest one
+6455b5f5	0	start	the largest empty rectangle	start	rank of the empty room from the smallest
+29c11459	0	start	each row in the colour of its left end	start	in the middle column or row	start	the nearest colour
+b2862040	0	start	closed rooms, corners do not count
+d4469b4b	1	start	continue its pattern
+d511f180	0	start	single cells like their neighbours
+e98196ab	1	what is between the lines	all on top of each other	start	what is between the lines
+662c240a	1	the thirds from top to bottom	the one with the least symmetry	start	the thirds from top to bottom
+445eab21	1	start	full of its most common colour, of the size of the answer
+b230c067	0	start	others of its shape, corners do not count
+1f642eb9	0	start	each cell in the colour that it faces
+794b24be	0	start	fall right
+ec883f72	0	start	fill the box around each thing	start	rays out of all corners of each thing
+1b60fb0c	0	sort its rows, the fullest on top	rank by size, corners do not count	start	sort its rows, the fullest on top	start	complete its quarter turns
+56ff96f3	0	start	the box around each colour full of it
+694f12f3	0	only the inside	rank by size, corners do not count	start	only the inside
+73251a56	0	make it symmetric across the diagonal	colours run up to the left	start	make it symmetric across the diagonal
+6e19193c	0	start	rays out of the missing corners of each thing
+72ca375d	1	the things of one colour	the one with the most symmetry	start	the things of one colour
+6fa7a44f	2	start	with its mirror image below
+137eaa0f	1	the things	on top of each other, with the colour they share in one place	start	the things
+d13f3404	2	at the top left, of the size of the answer	colours run down to the right	start	at the top left, of the size of the answer
+d10ecb37	1	start	at the top left, of the size of the answer
+9dfd6313	0	start	mirror across the diagonal
+6773b310	1	start	one cell for each field: its coloured cells
+c9f8e694	0	start	each row in the colour of its left end
+ce602527	1	join equal colours across	what is in the box around the rarest colour	start	join equal colours across
+67e8384a	2	start	with mirror images all around
+a416b8f3	2	start	its pattern goes on to the size of the answer
+ba97ae07	0	start	how many sides touch a colour	start	each thing in the closest other colour
+ce22a75a	0	start	a line around
+4c5c2cf0	0	start	mirrored at the middle of one colour
+3af2c5a8	2	start	with mirror images all around
+dc0a314f	1	start	what is behind the part that is hidden
+1f876c06	0	start	join equal colours diagonally
+017c7c7b	2	start	its pattern goes on to the size of the answer
+4c4377d9	2	start	with its mirror image above
+6d75e8bb	0	start	fill the box around each thing
+8d5021e8	2	3 by 3 times around the middle, mirrored	at the top left, of the size of the answer	start	3 by 3 times around the middle, mirrored
+8efcae92	1	the boxes around things of one colour	the one with the most cells of other colours	start	the boxes around things of one colour
+3aa6fb7a	0	start	fill the box around each thing
+3c9b0459	0	start	half turn
+68b16354	0	start	mirror up-down
+2dee498d	1	start	at the top left, of the size of the answer
+2bee17df	0	start	coloured cells in its column	start	coloured cells in its row
+67385a82	0	start	without single cells, corners do not count
+42a50994	0	start	without single cells	start	without things up to 2 cells
+a61f2674	0	start	rank by size, corners do not count	start	rank from the smallest, corners do not count
+e40b9e2f	0	start	complete its quarter turns
+44f52bb0	1	start	what joins equal colours across
+54d9e175	0	start	fill the rooms with their colour
+c1d99e64	0	start	fields like its own
+ea32f347	0	start	rank by size, corners do not count
+e3497940	1	make it symmetric left-right	left half	start	make it symmetric left-right
+484b58aa	0	start	continue its pattern
+3eda0437	0	start	the largest empty rectangle that is not just a line
+46442a0e	2	start	four quarter turns
+27a28665	1	start	how many sides touch a colour
+88a62173	1	the things of one colour	the one with the least others of its shape	start	the things of one colour
+c9e6f938	2	start	with its mirror image to the right
+a68b268e	1	what is between the lines	all on top of each other	start	what is between the lines
+ac0a08a4	2	start	as many times as large as it has colours
+834ec97d	0	start	every second column from one with a colour	start	on which side there are rows with a colour	start	move by one down, around the edge
+c909285e	1	start	what is in the box around the rarest colour
+fafffa47	1	the top and the bottom half	all on top of each other	start	the top and the bottom half
+2281f1f4	0	start	the next colour up	start	the next colour to the right
+44d8ac46	0	start	symmetry of the empty room
+0dfd9992	0	start	continue its pattern
+ff805c23	1	start	what is behind the part that is hidden
+6f8cd79b	0	start	how far from the edge
+47c1f68c	1	make it symmetric	without rows and columns of one colour	exchange the two colours	make it symmetric	start	exchange the two colours
+6150a2bd	0	start	half turn
+dc1df850	0	start	next to a colour, corners too
+99b1bc43	1	start	at the top left, of the size of the answer	start	bottom half
+25ff71a9	0	start	move by one down, around the edge
+ae4f1146	1	the things, corners do not count	the one with the most cells of one colour	start	the things, corners do not count
+b190f7f5	2	the squares	the second for each cell of the first	start	the squares	the squares	the first for each cell of the second
+d8c310e9	0	left half	its pattern goes on to the size of the answer	start	left half
+cf98881b	1	what is between the lines	all on top of each other	start	what is between the lines
+6430c8c4	1	what is between the lines	all on top of each other	start	what is between the lines
+9565186b	0
+25d8a9c8	0	start	size of its box, corners do not count
+3631a71a	0	start	repair the pattern, whatever hides it
+253bf280	0	start	what joins equal colours
+a87f7484	1	start	what is in the box around the most common colour
+9af7a82c	2	start	a column for each colour, as high as it is common
+d687bc17	0	start	things go to the largest one of their colour or vanish	start	move by one to the right, around the edge
+e26a3af2	0	start	clean stripes
+7ddcd7ec	0	start	what ends in a tip grows on from there
+beb8660c	0	fall right	sort its rows, the emptiest on top	start	fall right
+d037b0a7	0	start	colours run down
+08ed6ac7	0	start	rank by size, corners do not count
+cce03e0d	2	start	3 times as large	start	its pattern goes on to the size of the answer
+aedd82e4	0	start	without single cells, corners do not count
+f8ff0b80	1	start	its colours in a column
+88a10436	0	start	the largest thing again at every single cell
+67a423a3	0	start	how many corners touch a colour	start	how many sides touch a colour
+9f236235	1	one cell for each field	mirror left-right	start	one cell for each field
+810b9b61	0	start	closed rooms, corners do not count
+f76d97a5	0	start	each thing in the closest other colour
+fcb5c309	1	each thing in the other colour of its box	the largest frame	start	each thing in the other colour of its box
+aabf363d	0
+63613498	0	start	others of its shape, corners do not count	start	which quarter of the picture
+178fcbfb	0	start	lines across	start	lines up and down
+1f85a75f	1	start	what is in the box around the rarest colour
+ff28f65a	3	start	a column for each colour, as high as it is common
+a699fb00	0	start	what joins equal colours across
+29ec7d0e	0	start	continue its pattern
+e76a88a6	0	start	every plain box like the one with many colours
+ed36ccf7	0	start	quarter turn
+bbc9ae5d	2	colours run down to the right	top half	its rows or columns as a square	colours run down to the right	start	its rows or columns as a square
+623ea044	0	start	diagonal lines
+1190e5a7	1	start	one cell for each field
+05269061	0	start	continue its pattern
+5117e062	1	the one with the most colours	each thing in its most common colour	the things	the one with the most colours	start	the things
+776ffc46	0	start	rank by likeness, corners do not count	start	rank by size, corners do not count
+5582e5ca	0	start	full of its most common colour, of the size of the answer
+2204b7a8	0	start	each thing in the closest other colour
+1cf80156	1	start	without empty rows and columns
+3de23699	1	what is in the box around the rarest colour	without its outer cells	exchange the two colours	what is in the box around the rarest colour	start	exchange the two colours
+dae9d2b5	1	the left and the right half	all on top of each other	start	the left and the right half
+a5313dff	0	start	the closed rooms
+d23f8c26	0	start	in the middle column or row
+39a8645d	1	the things of one colour	the one with the most others of its shape	start	the things of one colour
+67a3c6ac	0	start	mirror left-right
+4938f0c2	0	start	mirrored at the middle of the rarest colour
+9172f3a0	2	start	3 times as large
+40853293	0	join equal colours up and down	the box around each colour full of it	start	join equal colours up and down
+ce9e57f2	0	only the middle of each thing	the next colour up	start	only the middle of each thing
+f2829549	1	what is between the lines	all on top of each other	start	what is between the lines
+ddf7fa4f	0	start	each thing in the closest other colour	start	rank from the left, corners do not count
+91714a58	0	start	rank by size, corners do not count	start	how many sides touch its own colour
+62c24649	2	start	with mirror images all around
+dbc1a6ce	0	start	what joins equal colours
+6e82a1ae	0	start	rank by size, corners do not count
+b1948b0a	0
+8f2ea7aa	0	without empty rows and columns	itself for each coloured cell	start	without empty rows and columns
+6cdd2623	0	start	each column in the colour of its top	start	each row in the colour of its left end
+0d3d703e	0
+b6afb2da	0	start	how many sides touch a colour
+23581191	0	start	lines across, up and down	start	sides with a colour
+c0f76784	0	start	width of the empty room
+543a7ed5	0	start	closed rooms, corners do not count	start	next to a colour, corners too
+d5d6de2d	0	start	the closed rooms
+d0f5fe59	1	the things of one colour	one cell for each diagonally	start	the things of one colour
+b60334d2	0	start	how many sides touch a colour	start	a line around
+53b68214	2	start	its pattern goes on to the size of the answer	start	full of its most common colour, of the size of the answer	at the top left, of the size of the answer	colours run down to the right	start	at the top left, of the size of the answer	at the top left, of the size of the answer	which cell of its 2 by 2
+4be741c5	1	clean stripes	equal rows and columns once	start	clean stripes
+3618c87e	0	start	the next colour up
+3906de3d	0	start	fall up
+94f9d214	1	the top and the bottom half	all on top of each other	start	the top and the bottom half
+496994bd	0	start	make it symmetric up-down
+74dd1130	0	start	mirror across the diagonal
+b91ae062	2	start	as many times as large as it has colours
+0b148d64	1	start	what is in the box around the rarest colour
+ba26e723	0	start	every third column
+b9b7f026	1	what joins equal colours across	its colours in a column	start	what joins equal colours across
+6c434453	0	start	the closed rooms	start	rank by size, corners do not count	start	how many corners touch a colour
+1b2d62fb	1	what is between the lines	all on top of each other	start	what is between the lines
+48d8fb45	1	the one with the most colours	at the bottom right, of the size of the answer	the things	the one with the most colours	start	the things
+239be575	1	what is in the box around the rarest colour	at the top left, of the size of the answer	start	what is in the box around the rarest colour
+3ac3eb23	0	start	every second step from the next colour	the next colour up	a line around	start	the next colour up
+b27ca6d3	0	without single cells, corners do not count	a line around	start	without single cells, corners do not count
+0ca9ddb6	0	start	a line around	start	every third step from the next colour
+caa06a1f	0	what is in the box around the rarest colour	its pattern goes on to the size of the answer	each thing in the closest other colour	what is in the box around the rarest colour	start	each thing in the closest other colour
+b0c4d837	1	without its outer cells	its pattern goes on to the size of the answer	crop	without its outer cells	start	crop
+228f6490	0	fill the box around each thing	rank by size, corners do not count	start	fill the box around each thing
+af902bf9	0	what joins equal colours	the closed rooms	start	what joins equal colours
+e21d9049	0	start	each row in the colour of its left end	start	continue its pattern	start	coloured cells in its column	start	coloured cells in its row
+97999447	0	start	colours run to the right	start	every second step from the next colour

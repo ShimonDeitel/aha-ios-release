@@ -1,0 +1,27 @@
+# Part of tests/brain.py, which puts it in place of the main part of brain.orb: every ability on every kind of picture.
+# A result has a size from 1 by 1 to 30 by 30, a picture has only colours, and nobody changes what they look at.
+$seed = 12345
+fn chance(n) { $seed = $seed * 6364136223846793005 + 1442695040888963407 ret ($seed >> 33 & 0x3fffffff) % n }
+fn some_picture(k) {
+  w = 1 + chance(30) h = 1 + chance(30) if k % 7 == 0 { w = 30 h = 30 } if k % 7 == 1 { w = 1 } if k % 7 == 2 { h = 1 } if k % 7 == 3 { w = 30 } if k % 7 == 4 { w = 3 h = 3 } if k == 5 { w = 1 h = 1 } g = grid(w, h) how = k / 7 % 9 colours = 1 + chance(9) i = 0
+  while i < w * h { x = i % w y = i / w c = 0
+    if how == 0 { c = chance(10) } if how == 1 { c = 1 + chance(9) } if how == 2 { if !chance(8) { c = 1 + chance(colours) } } if how == 3 { c = 5 } if how == 5 { c = (x * 3 + y * 5) % 7 } if how == 6 { if x % 4 == 3 || y % 4 == 3 { c = 5 } else if !chance(3) { c = 1 + chance(3) } }
+    if how == 7 { if x + y & 1 { c = 2 } } if how == 8 { a = x if w - 1 - x < a { a = w - 1 - x } b = y if h - 1 - y < b { b = h - 1 - y } c = (a * b + a + b) % 10 if x > w / 2 && x < w / 2 + 4 && y < 4 { c = 3 } }
+    poke8(g + CELLS + i, c) i = i + 1 } ret g
+}
+fn wrong(o, what: str, k) { pt "WRONG:", str_at($named[$family[o]]), $code[o], $arg[o], what, "picture", k $wrongs = $wrongs + 1 if $wrongs > 30 { sys(60, 1) } }
+$wrongs = 0
+fn sensible(o, r, gives, k) {
+  if gives == PIECES { if r[0] < 1 || r[0] > 900 { wrong(o, "number of pieces " + str(r[0]), k) ret 0 } i = 1 while i <= r[0] { sensible(o, r[i], PICTURE, k) i = i + 1 } ret 0 }
+  if r[WIDE] < 1 || r[WIDE] > 30 || r[HIGH] < 1 || r[HIGH] > 30 { wrong(o, "size " + str(r[WIDE]) + " by " + str(r[HIGH]), k) ret 0 }
+  if gives == PICTURE { i = 0 while i < r[WIDE] * r[HIGH] { if peek8(r + CELLS + i) > 9 { wrong(o, "colour " + str(peek8(r + CELLS + i)), k) ret 0 } i = i + 1 } }
+}
+learn_steps() base = sys(9, 0, 1 << 30, 3, 0x4022, -1, 0) k = 0 done = 0 made = 0 $asks = 1 rounds = number(arg(1))
+while k < rounds {
+  $heap = base $ceiling = base + (1 << 30) $full = 0 g = some_picture(k) before = copy_of(g) $in[0] = g $hid[0] = 0 $askw[0] = 1 + chance(30) $askh[0] = 1 + chance(30) if k % 3 == 0 { $askw[0] = g[WIDE] * 2 $askh[0] = g[HIGH] * 2 if g[WIDE] > 15 || g[HIGH] > 15 { $askw[0] = g[WIDE] / 2 + 1 $askh[0] = g[HIGH] / 2 + 1 } } $ground[0] = commonest(g)
+  pieces_of = alloc(8 * 64) np = 0 mark = $heap o = 1
+  while o < $steps { if $takes[o] == PICTURE { r = step(o, PICTURE, g, 0) done = done + 1 if r { made = made + 1 sensible(o, r, $gives[o], k) if $gives[o] == PIECES && np < 60 { pieces_of[np] = r np = np + 1 } } if !same(g, before) { wrong(o, "changed what it looked at", k) p = 0 while p < g[WIDE] * g[HIGH] { poke8(g + CELLS + p, peek8(before + CELLS + p)) p = p + 1 } } } o = o + 1 }
+  # what takes pieces, and pictures one piece at a time
+  p = 0 while p < np { l = pieces_of[p] o = 1 while o < $steps { if $takes[o] == PIECES || $takes[o] == PICTURE && $gives[o] == PICTURE && o % 5 == k % 5 { r = step(o, PIECES, l, 0) done = done + 1 if r { made = made + 1 kind = $gives[o] if $takes[o] == PICTURE { kind = PIECES } sensible(o, r, kind, k) } } o = o + 1 } p = p + 1 }
+  if $full { pt "memory full at picture", k } k = k + 1 }
+pt done, "times something was done,", made, "times something came out,", $wrongs, "wrong"

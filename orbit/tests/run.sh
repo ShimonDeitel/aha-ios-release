@@ -36,6 +36,8 @@ check "strings, globals, float literals" "$(tail -5 $tmp/values.log)" "values ok
 grep -v '^rewrite tests ok' $tmp/rewrite.log; check "programs that rewrite themselves" "$(tail -1 $tmp/rewrite.log)" "rewrite tests ok"
 python3 tests/better.py > $tmp/better.log 2>&1                                   # these need the processors for themselves
 grep -v '^better tests ok' $tmp/better.log; check "the program that improves programs" "$(tail -1 $tmp/better.log)" "better tests ok"
+python3 tests/brain.py > $tmp/brain.log 2>&1
+grep -v '^brain tests ok' $tmp/brain.log; check "the program that finds rules by itself" "$(tail -1 $tmp/brain.log)" "brain tests ok"
 # orbit.orb, the compiler in its own language: its own tests, then all of the above with the compiler that it has built of itself
 if [ -z "$SELF" ]; then
   python3 tests/selfhost.py > $tmp/self.log 2>&1
