@@ -95,13 +95,13 @@ for src, message in {
     'fn f(x: float) { ret 1 }\nf(\n"a")': 'this is a string, not a number', 'pt 1\nx = nope(1)': "function 'nope' is never defined", 'pt 1\nret': 'ret outside a function', 'x = 5\nx.y = 1': "'.' needs a struct value", 'struct P { a }\nx = P(1, 2)': "'P' takes 0 or 1 values",
     'x = 1.5\nx = x % 2': "'%' needs integers", 'pt 1\nrewrite 5': 'rewrite needs a string of Orbit source',
     'pt "a" - "b"': "'-' needs numbers, not strings", 'pt "a" && 1': 'this is a string, not a number', 'x = "a" x = 5': 'this needs a string; convert with str(x)',
-    'pt cut("abc", 1)': 'cut takes 3 argument(s)', 'pt len(5)': 'this needs a string; convert with str(x)', 'fn len(x) { }': "'len' is built in", 'if "a" { }': 'this is a string, not a number',
+    'pt cut("abc", 1)': 'cut takes 3 argument(s)', 'pt len(5)': 'this needs a string; convert with str(x)', 'fn len(x) { }': "'len' is built in", 'pt f()\nfn f() { ret 1 }\nfn g() { }\nfn f() { ret 2 }': "'f' is already defined in line 2", 'if "a" { }': 'this is a string, not a number',
     's = "a\\\nb\n\\\\"\npt nowhere': "unknown variable 'nowhere'", 'fn f() { s = "\\\n{\n" ret \'"\'}\nconst A = 1\npt later() + "a"\nfn later() -> str { ret "b" }\nconst A = 2': "'A' has another value since line 4",
     '$s: str = "s"\npt $s\nconst C = len($s)': "'C' needs a value that is known when it is compiled", '$s: str = "s" $f: float fn f() -> str { ret $s }\npt f() + str(later($f)) + $later\nfn later(x: float) -> str { ret "l" } $later: str\nconst A = 1, B = later($f), C = $later.x': "'B' needs a value that is known when it is compiled",
     'rewrite 5': 'rewrite needs a string of Orbit source', 'pt "abc"["x"]': 'this is a string, not a number', '$x.y = 5': "'.' needs a struct value"}.items():
     mistake(src, message)
 mistake('$a = 1\n$a: str', "'$a' holds strings since line 2, not integers", 1); mistake('pt 1\nif "a" {\n}', 'this is a string, not a number', 2)
-mistake('fn f(a) { ret 1 }\nx = f(1)\nfn f(a, b)\n{ ret 1 }', "'f' has a different argument count elsewhere", 3)
+mistake('fn f(a) { ret 1 }\nx = f(1)\nfn f(a, b)\n{ ret 1 }', "'f' is already defined in line 1", 3)
 # ---------- 4) constants, characters, the command line ----------
 check('constants', orbit('''
 pt SIZE, HALF, TEXT, LETTER, MORE, twice(SIZE)               # they count from the start of the file

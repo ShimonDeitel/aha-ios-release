@@ -117,7 +117,7 @@ enum { E_SYNTAX = 1, E_TYPE, E_CHANGED, E_UNDEFINED, E_LIMIT, E_WRONG, E_CRASH, 
 static int kind_of(const char *fmt) {
     static const struct { const char *has; int code; } k[] = {
         {"too many",E_LIMIT}, {"too large",E_LIMIT}, {"too deep",E_LIMIT},
-        {"different argument count",E_CHANGED}, {"another value",E_CHANGED}, {"written in C",E_CHANGED}, {"other types",E_CHANGED}, {"already exists",E_CHANGED}, {"is fixed",E_CHANGED}, {"is built in",E_CHANGED},
+        {"different argument count",E_CHANGED}, {"another value",E_CHANGED}, {"written in C",E_CHANGED}, {"other types",E_CHANGED}, {"already exists",E_CHANGED}, {"already defined",E_CHANGED}, {"is fixed",E_CHANGED}, {"is built in",E_CHANGED},
         {"never defined",E_UNDEFINED}, {"unknown variable",E_UNDEFINED}, {"unknown type",E_UNDEFINED}, {"no field",E_UNDEFINED},
         {"needs a",E_TYPE}, {"needs integers",E_TYPE}, {"needs numbers",E_TYPE}, {"not a number",E_TYPE}, {"different struct",E_TYPE}, {"takes ",E_TYPE},
         {"uses types",E_TYPE}, {"holds ",E_TYPE},
@@ -1172,6 +1172,7 @@ static void function(void) {
     Params p; signature(&p);
     int f = fn_slot(name,nl); Fn *F = &fns[f];
     if (F->builtin) die("'%.*s' is built in", nl, name);
+    if (F->defined && tab[f] >= CODE_BASE+base.len) die("'%.*s' is already defined in line %d", nl, name, F->line);   /* in this unit; only a later one may replace it */
     if (F->defined && F->fixed) die("'%.*s' is fixed and cannot be replaced", nl, name);
     if (F->arity>=0 && F->arity!=p.count) die("'%.*s' has a different argument count elsewhere", nl, name);
     if (F->arity>=0 && !same_types(F,&p))

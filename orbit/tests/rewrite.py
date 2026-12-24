@@ -256,6 +256,22 @@ def A3_why_names_the_line_of_the_mistake():
     q = lambda s: s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
     both('struct P { a }\nfn f(a) { ret a } $n = 1\nfn attempt(s: str) { e = rewrite s pt e, why() }\n' + ''.join(f'attempt("{q(s)}")\n' for s, _ in cases), '\n'.join(w for _, w in cases))
 @test
+def A3_no_function_is_defined_twice_in_one_text():
+    """the second one would silently win; a later text may replace a function as often as it likes, and undo() goes back one text at a time"""
+    both('''fn f() { ret 1 } fixed fn keep() { ret 7 }
+fn attempt(s: str) { e = rewrite s pt e, why(), "|", f(), keep() }
+attempt("fn f() { ret 2 }\\nfn g() { ret f() }\\nfn f() { ret 3 }") attempt("fn f() { ret 2 }") attempt("fn f() { ret 3 }")
+attempt("fn g() { ret 1 }\\nx = g()\\n\\nfn g() { ret 2 }") attempt("fixed fn h() { ret 1 }\\nfixed fn h() { ret 1 }") attempt("fixed fn keep() { ret 8 }")
+undo() pt f() undo() pt f()
+''', '''3 line 3: 'f' is already defined in line 1 | 1 7
+0  | 2 7
+0  | 3 7
+3 line 4: 'g' is already defined in line 1 | 3 7
+3 line 2: 'h' is already defined in line 1 | 3 7
+3 line 1: 'keep' is fixed and cannot be replaced | 3 7
+2
+1''')
+@test
 def A3_as_a_statement_it_complains_and_goes_on():
     both('fn f() { ret 1 }\nrewrite "fn f() { ret }"\npt f()', '1', 'orbit: rewrite refused: line 1: expected a value\n')
 @test
@@ -296,7 +312,7 @@ pt resident() - before < 5000000, f()
 5 line 1: too many variables 1
 1 line 1: unknown symbol 1
 0  1
-5 line 1: too many functions 1
+3 line 1: 'f' is already defined in line 1 1
 1 1''')
 @test
 def A3_out_of_code_memory():

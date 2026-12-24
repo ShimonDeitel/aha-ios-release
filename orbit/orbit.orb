@@ -1268,6 +1268,7 @@ fn function() {                                        # fn name(a, b: type) -> 
   s = $s n = $n line = $errline next() if !signature() { ret 0 }
   P = $params count = P[0] f = fn_slot(s, n) F = fnp(f) if $failed { ret 0 }
   if F.builtin { ret die2(E_CHANGED, "'%.' is built in", s, n) }
+  if F.defined && F.entry >= runs_at($base_here) { ret die3(E_CHANGED, "'%.' is already defined in line %d", s, n, F.line) }      # in this unit; only a later one may replace it
   if F.fix && (F.defined || text - $text >= $added) { ret die2(E_CHANGED, "'%.' is fixed and cannot be replaced", s, n) }
   if F.arity >= 0 && F.arity != count { ret die2(E_CHANGED, "'%.' has a different argument count elsewhere", s, n) }
   if F.arity >= 0 && !same_types(F) {
